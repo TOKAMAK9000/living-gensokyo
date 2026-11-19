@@ -1,0 +1,295 @@
+/* 
+ * 幻想乡生长 —— 优雅和风像素 UI 样式表
+ * 色调：漆器深墨色底 (#18121e) + 朱印红 (#c9373b) + 宣纸米白 (#f3ead8) + 神社金 (#e2b45a)
+ */
+
+:root {
+  --bg-void: #0f0a16;
+  --lacquer: rgba(24, 17, 32, 0.92);
+  --lacquer-solid: #1b1324;
+  --parchment: #f4ebd9;
+  --parchment-dim: #bfae94;
+  --vermilion: #c9373b;
+  --vermilion-bright: #e34c50;
+  --gold: #e4b65c;
+  --gold-dim: #8c6b32;
+  --jade: #5ab57a;
+  --amber: #e69d45;
+  --font-ui: "Hiragino Mincho ProN", "Songti SC", "Noto Serif CJK SC", "MS PGothic", serif;
+  --font-mono: "JetBrains Mono", "Menlo", "Monaco", monospace;
+}
+
+* {
+  box-sizing: border-box;
+  user-select: none;
+}
+
+html, body, #app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-void);
+  color: var(--parchment);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: none;
+}
+
+canvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* 像素风双层金朱边框面板 */
+.pixel-panel {
+  background: var(--lacquer);
+  border: 2px solid var(--gold);
+  box-shadow:
+    inset 0 0 0 2px var(--vermilion),
+    0 6px 0 rgba(0, 0, 0, 0.65);
+  padding: 12px 14px;
+}
+
+.pixel-btn {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--parchment);
+  background: #2b1d38;
+  border: 2px solid var(--gold-dim);
+  box-shadow: 0 3px 0 #0b0711;
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: transform 0.06s, border-color 0.1s, background 0.1s;
+}
+.pixel-btn:hover {
+  border-color: var(--gold);
+  background: #3b274d;
+}
+.pixel-btn:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 #0b0711;
+}
+.pixel-btn.primary {
+  background: var(--vermilion);
+  border-color: var(--gold);
+}
+.pixel-btn.primary:hover {
+  background: var(--vermilion-bright);
+}
+.pixel-btn.danger {
+  background: #5a1c24;
+  border-color: #d95b5b;
+}
+
+.pixel-select, .pixel-input {
+  font-family: var(--font-ui);
+  font-size: 14px;
+  color: var(--parchment);
+  background: #140d1d;
+  border: 2px solid var(--gold-dim);
+  padding: 7px 10px;
+  outline: none;
+  user-select: text;
+}
+.pixel-select:focus, .pixel-input:focus {
+  border-color: var(--gold);
+}
+
+/* ───────── 标题画面（绘卷式选作） ───────── */
+.title-backdrop {
+  position: fixed;
+  inset: 0;
+  background: radial-gradient(circle at 50% 35%, rgba(28, 16, 42, 0.45), rgba(10, 6, 16, 0.88));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+  padding: 20px;
+}
+
+.title-card {
+  width: min(880px, 95vw);
+  max-height: 92vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.title-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 2px solid var(--vermilion);
+  padding-bottom: 8px;
+}
+.title-main {
+  font-size: 26px;
+  font-weight: 900;
+  color: var(--gold);
+  text-shadow: 2px 2px 0 #000;
+  letter-spacing: 2px;
+}
+.title-sub {
+  font-size: 13px;
+  color: var(--parchment-dim);
+}
+
+.game-synopsis-box {
+  background: rgba(12, 8, 18, 0.72);
+  border: 1px solid var(--gold-dim);
+  padding: 12px 14px;
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 14px;
+}
+@media (max-width: 720px) {
+  .game-synopsis-box { grid-template-columns: 1fr; }
+}
+
+.tag-pill {
+  display: inline-block;
+  font-size: 11px;
+  padding: 2px 7px;
+  margin: 2px 4px 2px 0;
+  background: #2b1d3a;
+  border: 1px solid var(--gold-dim);
+  color: var(--gold);
+}
+
+/* ───────── 游玩中顶部与侧边 HUD ───────── */
+.hud-top-left {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: auto;
+  max-width: 340px;
+}
+
+.hud-top-right {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 20;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hud-drawer {
+  position: fixed;
+  top: 58px;
+  right: 12px;
+  width: min(440px, 92vw);
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  z-index: 25;
+}
+
+.hud-bottom-bar {
+  position: fixed;
+  bottom: 10px;
+  left: 12px;
+  right: 12px;
+  z-index: 20;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+.hud-bottom-bar > * {
+  pointer-events: auto;
+}
+
+.trace-item {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 6px 8px;
+  border-left: 3px solid var(--gold-dim);
+  background: rgba(12, 8, 18, 0.72);
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+.trace-item.ok { border-left-color: var(--jade); }
+.trace-item.warn { border-left-color: var(--amber); }
+.trace-item.err { border-left-color: var(--vermilion-bright); }
+.trace-item.run { border-left-color: var(--gold); }
+
+.minimap-grid {
+  display: grid;
+  grid-template-columns: repeat(11, 22px);
+  gap: 3px;
+  justify-content: center;
+  padding: 8px;
+  background: #110b19;
+  border: 1px solid var(--gold-dim);
+}
+.minimap-cell {
+  width: 22px;
+  height: 22px;
+  font-size: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255,255,255,0.08);
+  cursor: pointer;
+}
+.minimap-cell.current {
+  outline: 2px solid var(--gold);
+}
+
+/* ───────── 东方风格底部对话与选项框、符卡对决窗、新挂载 UI 脉冲 ───────── */
+@keyframes pulseGlow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(228, 182, 92, 0.7), 0 3px 0 #0b0711; }
+  50% { box-shadow: 0 0 12px 3px rgba(228, 182, 92, 0.95), 0 3px 0 #0b0711; }
+}
+
+.pixel-btn.newly-mounted {
+  animation: pulseGlow 1.6s infinite;
+  border-color: var(--gold);
+}
+
+.dialogue-modal {
+  position: fixed;
+  bottom: 54px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(680px, 94vw);
+  z-index: 35;
+}
+
+.duel-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 5, 18, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 45;
+  padding: 16px;
+}
+
+.duel-card {
+  width: min(620px, 95vw);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.interact-prompt-pill {
+  position: fixed;
+  bottom: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  cursor: pointer;
+  animation: pulseGlow 1.5s infinite;
+}

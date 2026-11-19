@@ -1,0 +1,453 @@
+[
+  {
+    "id": "th06",
+    "number": 6,
+    "titleJa": "東方紅魔郷 ～ the Embodiment of Scarlet Devil",
+    "titleZh": "东方红魔乡",
+    "year": 2002,
+    "tagline": "遮蔽盛夏阳光的深红妖雾与湖畔洋馆的吸血鬼姐妹",
+    "incident": "红雾异变",
+    "season": "夏",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙"],
+    "stages": [
+      { "n": 1, "title": "梦想夜行绘卷 ～ Mystic Flier", "location": "博丽神社周边的树林与夜空", "boss": "露米娅", "midboss": "露米娅" },
+      { "n": 2, "title": "湖上的魔精 ～ Water Magus", "location": "浓雾弥漫的雾之湖", "boss": "琪露诺", "midboss": "大妖精" },
+      { "n": 3, "title": "红色之境 ～ Scarlet Land", "location": "红魔馆正门与几何庭园", "boss": "红美铃", "midboss": "红美铃" },
+      { "n": 4, "title": "暗黑之馆 ～ Save the mind", "location": "红魔馆地下大图书馆", "boss": "帕秋莉·诺蕾姬", "midboss": "小恶魔" },
+      { "n": 5, "title": "红月下的潇洒从者", "location": "红魔馆走廊与钟楼大厅", "boss": "十六夜咲夜", "midboss": "十六夜咲夜" },
+      { "n": 6, "title": "在乐土撒下红雨 ～ ધર્મ", "location": "红魔馆顶层露台（红月之下）", "boss": "蕾米莉亚·斯卡蕾特", "midboss": "十六夜咲夜" }
+    ],
+    "extra": {
+      "location": "红魔馆地下室深处（暴雨封闭的走廊）",
+      "boss": "芙兰朵露·斯卡蕾特"
+    },
+    "regions": [
+      { "id": "hakurei_shrine", "name": "博丽神社", "biome": "shrine_grounds", "role": "异变调查的起点，被远处飘来的红雾侵扰的东端神社" },
+      { "id": "dim_forest_trail", "name": "宵暗林道", "biome": "forest", "role": "通往雾之湖的昏暗树林，宵暗妖怪露米娅在此徘徊" },
+      { "id": "misty_lake", "name": "雾之湖", "biome": "lake", "role": "红雾源头环绕的大湖，冰精琪露诺与大妖精的领地" },
+      { "id": "scarlet_gardens", "name": "红魔馆外庭", "biome": "mansion_grounds", "role": "湖心岛上的西洋红砖庭园，门番红美铃镇守的关卡" },
+      { "id": "voile_library_corridor", "name": "大图书馆与回廊", "biome": "mansion_grounds", "role": "红魔馆内部的魔导书库与时停长廊，帕秋莉与咲夜的防线" },
+      { "id": "scarlet_balcony", "name": "红月露台与地下深处", "biome": "mansion_grounds", "role": "蕾米莉亚决战的顶层露台及封印二小姐芙兰朵露的地下室" }
+    ],
+    "file": "th06.md"
+  },
+  {
+    "id": "th07",
+    "number": 7,
+    "titleJa": "東方妖々夢 ～ Perfect Cherry Blossom",
+    "titleZh": "东方妖妖梦",
+    "year": 2003,
+    "tagline": "五月仍未融化的暴风雪，飞越幽明结界揭开冥界妖樱之谜",
+    "incident": "春雪异变",
+    "season": "春（长冬）",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "十六夜咲夜"],
+    "stages": [
+      { "n": 1, "title": "白银之春 ～ Silverily", "location": "被积雪覆盖的幻想乡雪原与冰湖", "boss": "蕾蒂·霍瓦特洛克", "midboss": "琪露诺" },
+      { "n": 2, "title": "迷途之里 ～ 远野幻想物语", "location": "山中迷途村落マヨヒガ（迷途之家）", "boss": "橙", "midboss": "橙" },
+      { "n": 3, "title": "人偶的裁判 ～ 玩弄人形之少女", "location": "落樱飘散的空中小径与林地上空", "boss": "爱丽丝·玛格特洛伊德", "midboss": "爱丽丝·玛格特洛伊德" },
+      { "n": 4, "title": "云端之上 ～ 幽明结界", "location": "高耸入云的幽明结界前", "boss": "普莉兹姆利巴三姐妹", "midboss": "莉莉霍瓦特" },
+      { "n": 5, "title": "白玉楼阶段 ～ 苍天之庭", "location": "冥界白玉楼漫长的石板阶梯", "boss": "魂魄妖梦", "midboss": "魂魄妖梦" },
+      { "n": 6, "title": "彼世之樱 ～ 亡灵的幻想", "location": "白玉楼庭园·妖怪樱「西行妖」之下", "boss": "西行寺幽幽子", "midboss": "魂魄妖梦" }
+    ],
+    "extra": {
+      "location": "夜间重返的冥界白玉楼石阶与幽明结界隙间",
+      "boss": "八云蓝（Extra） / 八云紫（Phantasm）"
+    },
+    "regions": [
+      { "id": "frozen_shrine", "name": "积雪的博丽神社", "biome": "shrine_grounds", "role": "五月仍被寒雪笼罩的神社，主角们因寒冷决定出发" },
+      { "id": "endless_snowfield", "name": "长冬雪原", "biome": "snowfield", "role": "寒冬妖怪蕾蒂盘踞的银白大地，春度被抽走的直观体现" },
+      { "id": "mayohiga_woods", "name": "迷途之家山林", "biome": "forest", "role": "式神黑猫「橙」与人偶使爱丽丝出没的深山密林" },
+      { "id": "border_cloud_peaks", "name": "云上结界山道", "biome": "mountain", "role": "通往高空幽明结界的险峻云梯，骚灵乐团在此演奏" },
+      { "id": "hakugyokurou_stairs", "name": "白玉楼长阶", "biome": "netherworld", "role": "跨越生死边界后的冥界石阶，半人半灵庭师魂魄妖梦把守" },
+      { "id": "saigyou_garden", "name": "西行妖庭园", "biome": "netherworld", "role": "汇聚全幻想乡春度的巨大妖樱所在地，幽幽子与八云紫的舞台" }
+    ],
+    "file": "th07.md"
+  },
+  {
+    "id": "th08",
+    "number": 8,
+    "titleJa": "東方永夜抄 ～ Imperishable Night",
+    "titleZh": "东方永夜抄",
+    "year": 2004,
+    "tagline": "满月被替换的漫长秋夜，人妖二人组突破迷途竹林夺回真月",
+    "incident": "永夜异变",
+    "season": "秋（中秋满月夜）",
+    "protagonists": ["博丽灵梦＆八云紫", "雾雨魔理沙＆爱丽丝", "十六夜咲夜＆蕾米莉亚", "魂魄妖梦＆西行寺幽幽子"],
+    "stages": [
+      { "n": 1, "title": "萤火之行方", "location": "萤火虫飞舞的秋夜溪谷与林间", "boss": "莉格露·奈特巴格", "midboss": "莉格露·奈特巴格" },
+      { "n": 2, "title": "看不见人类的小路", "location": "被歌声笼罩的夜间兽道", "boss": "米斯蒂娅·萝蕾拉", "midboss": "米斯蒂娅·萝蕾拉" },
+      { "n": 3, "title": "吞食历史的思念", "location": "被隐去真貌的人间之里", "boss": "上白泽慧音", "midboss": "上白泽慧音" },
+      { "n": 4, "title": "自梦境与现实之间", "location": "迷途竹林深处的分岔路", "boss": "博丽灵梦 或 雾雨魔理沙", "midboss": "博丽灵梦 或 雾雨魔理沙" },
+      { "n": 5, "title": "秽身之人与洁净之月", "location": "永远亭封闭的长廊", "boss": "铃仙·优昙华院·因幡", "midboss": "因幡帝" },
+      { "n": 6, "title": "五道难题 / 苏醒的神代记忆", "location": "永远亭内庭与真月幻境", "boss": "八意永琳（6A） / 蓬莱山辉夜（6B）", "midboss": "八意永琳" }
+    ],
+    "extra": {
+      "location": "丑时三刻寂静幽深的迷途竹林小径",
+      "boss": "藤原妹红（中Boss：上白泽慧音·白泽形态）"
+    },
+    "regions": [
+      { "id": "autumn_night_shrine", "name": "秋夜博丽神社", "biome": "shrine_grounds", "role": "妖怪察觉满月异样、拉上人类搭档凝结永夜出发的起点" },
+      { "id": "firefly_stream_woods", "name": "萤火夜林与兽道", "biome": "forest", "role": "莉格露与夜雀米斯蒂娅活跃的夜间林道" },
+      { "id": "hidden_human_village", "name": "隐匿的人间之里", "biome": "village", "role": "被上白泽慧音抹去历史以保护村民免受妖怪侵袭的村落" },
+      { "id": "bamboo_labyrinth", "name": "迷途竹林深处", "biome": "bamboo_forest", "role": "因幡帝布下迷阵、藤原妹红隐居且自机互相误会交战的竹海" },
+      { "id": "eientei_corridor", "name": "永远亭回廊与药房", "biome": "mansion_grounds", "role": "月兔铃仙把守的古老和式大宅院，遍布狂气幻觉机关" },
+      { "id": "eientei_inner_moon", "name": "永远亭真月内庭", "biome": "shrine_grounds", "role": "八意永琳与蓬莱山辉夜隐藏真正满月并出题考验的决战舞台" }
+    ],
+    "file": "th08.md"
+  },
+  {
+    "id": "th09",
+    "number": 9,
+    "titleJa": "東方花映塚 ～ Phantasmagoria of Flower View",
+    "titleZh": "东方花映塚",
+    "year": 2005,
+    "tagline": "六十年一度的百花齐放，寄宿花中的亡魂引来彼岸死神与阎魔",
+    "incident": "六十年周期的大结界异变（花之异变）",
+    "season": "春（四季之花齐开）",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "十六夜咲夜", "魂魄妖梦", "铃仙·优昙华院·因幡", "琪露诺", "射命丸文", "梅蒂欣·梅兰可莉", "风见幽香"],
+    "stages": [
+      { "n": 1, "title": "盛开的湖畔与竹林", "location": "雾之湖与迷途竹林花丛", "boss": "琪露诺 / 米斯蒂娅·萝蕾拉", "midboss": "莉莉霍瓦特" },
+      { "n": 2, "title": "喧嚣的花林与云梯", "location": "白玉楼石阶与风神之湖", "boss": "莉格露 / 普莉兹姆利巴三姐妹", "midboss": "莉莉霍瓦特" },
+      { "n": 3, "title": "追逐花信的旅途", "location": "永远亭与红魔馆外花海", "boss": "因幡帝 / 魂魄妖梦 / 十六夜咲夜", "midboss": "莉莉霍瓦特" },
+      { "n": 4, "title": "天狗记者与无名毒铃兰", "location": "妖怪之山瀑布与无名之丘", "boss": "射命丸文 / 梅蒂欣·梅兰可莉", "midboss": "莉莉霍瓦特" },
+      { "n": 5, "title": "花之暴君与三途川摆渡人", "location": "太阳花田与再思之道", "boss": "风见幽香 / 小野塚小町", "midboss": "莉莉霍瓦特" },
+      { "n": 6, "title": "六十年一度的彼岸审判", "location": "无缘冢（盛开彼岸花的紫樱之下）", "boss": "四季映姬·亚玛萨那度", "midboss": "小野塚小町" }
+    ],
+    "extra": {
+      "location": "无缘冢与太阳花田的极彩花海（Extra 对局）",
+      "boss": "四季映姬·亚玛萨那度 / 风见幽香"
+    },
+    "regions": [
+      { "id": "blooming_shrine", "name": "百花盛开的神社", "biome": "shrine_grounds", "role": "反季鲜花异常盛开、促使众人外出看花或调查的起点" },
+      { "id": "misty_lake_blossoms", "name": "繁花湖畔", "biome": "lake", "role": "连湖岸都开满各色花朵的雾之湖，妖精们因花气而亢奋" },
+      { "id": "bamboo_flower_trail", "name": "花影竹林", "biome": "bamboo_forest", "role": "竹林间罕见绽放竹花与野花的通道，兔子们在此喧闹" },
+      { "id": "nameless_lily_hill", "name": "无名之丘（铃兰毒原）", "biome": "magic_forest", "role": "剧毒铃兰盛开的阴暗丘陵，人偶梅蒂欣在此散布花粉" },
+      { "id": "sunflower_garden", "name": "太阳花田", "biome": "flower_field", "role": "风见幽香漫步的金色向日葵海，花之异变最浓郁的舞台" },
+      { "id": "muenzuka_higan", "name": "再思之道与无缘冢", "biome": "netherworld", "role": "彼岸花盛开的生死交界处，死神小町与阎魔四季映姬在此教诲众生" }
+    ],
+    "file": "th09.md"
+  },
+  {
+    "id": "th10",
+    "number": 10,
+    "titleJa": "東方風神録 ～ Mountain of Faith",
+    "titleZh": "东方风神录",
+    "year": 2007,
+    "tagline": "神社面临被接管的危机，登上秋日妖怪之山挑战新来的外星风神明",
+    "incident": "信仰抢夺异变（守矢神社迁入事件）",
+    "season": "秋",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙"],
+    "stages": [
+      { "n": 1, "title": "丰收与凋零的红叶", "location": "妖怪之山山麓的秋日树海", "boss": "秋穰子", "midboss": "秋静叶" },
+      { "n": 2, "title": "流放厄运的御用河道", "location": "妖怪之山山脚厄神溪流", "boss": "键山雏", "midboss": "键山雏" },
+      { "n": 3, "title": "灵峰脚下的水栖技师", "location": "妖怪之山溪谷（玄武之泽）", "boss": "河城荷取", "midboss": "河城荷取" },
+      { "n": 4, "title": "九天瀑布的疾风警备", "location": "飞流直下的九天瀑布", "boss": "射命丸文", "midboss": "犬走椛" },
+      { "n": 5, "title": "祀奉现人神的山顶神社", "location": "守矢神社拜殿", "boss": "东风谷早苗", "midboss": "东风谷早苗" },
+      { "n": 6, "title": "神圣庄严的古战场", "location": "风神之湖（守矢神社御柱祭场）", "boss": "八坂神奈子", "midboss": "东风谷早苗" }
+    ],
+    "extra": {
+      "location": "守矢神社本殿深处（真正土著神的居所）",
+      "boss": "泄矢诹访子（中Boss：八坂神奈子）"
+    },
+    "regions": [
+      { "id": "hakurei_shrine_autumn", "name": "秋日博丽神社", "biome": "shrine_grounds", "role": "收到守矢神社要求转让神社的通牒，灵梦与魔理沙决定上山讨说法" },
+      { "id": "autumn_foot_forest", "name": "山麓红叶林", "biome": "forest", "role": "秋静叶与秋穰子掌管丰收与落叶的山脚森林" },
+      { "id": "yakujin_river_valley", "name": "厄流溪谷与玄武之泽", "biome": "mountain", "role": "键山雏收集厄运的河滩与河童河城荷取的机关工坊地带" },
+      { "id": "nine_heavens_waterfall", "name": "九天瀑布", "biome": "mountain", "role": "白狼天狗犬走椛巡逻、鸦天狗射命丸文奉命交涉的壮丽大瀑布" },
+      { "id": "moriya_shrine_precincts", "name": "守矢神社境内", "biome": "shrine_grounds", "role": "随整片湖泊从外界迁入山顶的新神社，风祝东风谷早苗在此迎客" },
+      { "id": "wind_god_lake", "name": "风神之湖", "biome": "lake", "role": "守矢神社后方的山顶火山湖，八坂神奈子与泄矢诹访子展现神威的圣域" }
+    ],
+    "file": "th10.md"
+  },
+  {
+    "id": "th11",
+    "number": 11,
+    "titleJa": "東方地霊殿 ～ Subterranean Animism",
+    "titleZh": "东方地灵殿",
+    "year": 2008,
+    "tagline": "间欠泉喷涌出怨灵，携地面妖怪通讯深入旧地狱阻止核融合暴走",
+    "incident": "地底间欠泉与怨灵异变",
+    "season": "冬",
+    "protagonists": ["博丽灵梦（搭档：八云紫 / 伊吹萃香 / 射命丸文）", "雾雨魔理沙（搭档：爱丽丝 / 帕秋莉 / 河城荷取）"],
+    "stages": [
+      { "n": 1, "title": "不见天日的黑暗风穴", "location": "通往地底的垂直巨穴与溶洞", "boss": "黑谷山女", "midboss": "琪斯美" },
+      { "n": 2, "title": "连接地上与地底的嫉妒之桥", "location": "地底深谷上的古老木桥", "boss": "水桥帕露西", "midboss": "水桥帕露西" },
+      { "n": 3, "title": "被遗弃者的欢闹街巷", "location": "旧地狱街道（旧都）", "boss": "星熊勇仪", "midboss": "星熊勇仪" },
+      { "n": 4, "title": "无人踏足的读心玫瑰园", "location": "地灵殿大厅与彩绘玻璃长廊", "boss": "古明地觉", "midboss": "火焰猫燐" },
+      { "n": 5, "title": "猫车巡游的灼热骸骨场", "location": "灼热地狱遗址中层", "boss": "火焰猫燐", "midboss": "火焰猫燐" },
+      { "n": 6, "title": "地底深处的核融合太阳", "location": "灼热地狱最底层（间欠泉地下核融合炉心）", "boss": "灵乌路空", "midboss": "火焰猫燐" }
+    ],
+    "extra": {
+      "location": "冬季重访的山顶守矢神社与无意识游荡的境内",
+      "boss": "古明地恋（中Boss：东风谷早苗）"
+    },
+    "regions": [
+      { "id": "geyser_shrine", "name": "涌出温泉的博丽神社", "biome": "shrine_grounds", "role": "神社后山突然涌出间欠泉温泉与怨灵，促使主角携带通讯器下潜" },
+      { "id": "dark_wind_cavern", "name": "黑暗风穴与深谷桥", "biome": "underground", "role": "琪斯美、土蜘蛛黑谷山女与桥姬水桥帕露西驻守的地底入口" },
+      { "id": "former_capital_streets", "name": "旧地狱街道（旧都）", "biome": "village", "role": "鬼族星熊勇仪等移居地底后建立的繁华酒馆街市" },
+      { "id": "palace_earth_spirits", "name": "地灵殿", "biome": "mansion_grounds", "role": "读心妖怪古明地觉与宠物们居住的哥特风地底宫殿，镇压着下层怨灵" },
+      { "id": "blazing_hell_ruins", "name": "灼热地狱遗址与炉心", "biome": "underground", "role": "火焰猫燐运送尸体、灵乌路空操控八咫乌核融合之力的炽热深渊" },
+      { "id": "snowy_moriya_summit", "name": "冬日守矢神社（Extra）", "biome": "snowfield", "role": "上山追问核融合幕后推手时偶遇封闭第三只眼的古明地恋之所" }
+    ],
+    "file": "th11.md"
+  },
+  {
+    "id": "th12",
+    "number": 12,
+    "titleJa": "東方星蓮船 ～ Undefined Fantastic Object",
+    "titleZh": "东方星莲船",
+    "year": 2009,
+    "tagline": "春日天空翱翔的神秘宝船，收集飞散的飞仓碎片唤醒魔界封印的圣人",
+    "incident": "浮空宝船（星莲船）异变",
+    "season": "春",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "东风谷早苗"],
+    "stages": [
+      { "n": 1, "title": "残雪消融的觅宝小径", "location": "春雪初融的山野上空", "boss": "娜兹玲", "midboss": "娜兹玲" },
+      { "n": 2, "title": "惊吓人类的春日妖云", "location": "乱云密布的春空", "boss": "多多良小伞", "midboss": "多多良小伞" },
+      { "n": 3, "title": "翱翔云海的神秘浮空船", "location": "高速飞行的圣辇船甲板", "boss": "云居一轮＆云山", "midboss": "云居一轮" },
+      { "n": 4, "title": "幽灵船长的执念航向", "location": "圣辇船船舱内部", "boss": "村纱水蜜", "midboss": "幽谷响子 / 妖精群" },
+      { "n": 5, "title": "魔界都市的毗沙门天代理", "location": "魔界上空的法界外围", "boss": "寅丸星", "midboss": "娜兹玲" },
+      { "n": 6, "title": "解开封印的极彩大魔法", "location": "魔界深处的「法界」", "boss": "圣白莲", "midboss": "寅丸星" }
+    ],
+    "extra": {
+      "location": "夜间幻想乡上空的飞碟云海",
+      "boss": "封兽鵺（中Boss：多多良小伞）"
+    },
+    "regions": [
+      { "id": "spring_shrine_sky", "name": "初春博丽神社与原野", "biome": "plains", "role": "目睹神秘云中大船掠过天际、娜兹玲四处搜寻宝物碎片的起点" },
+      { "id": "melting_mountain_pass", "name": "残雪山道", "biome": "snowfield", "role": "山间积雪尚未完全消融的高地，飞仓碎片（UFO）散落其间" },
+      { "id": "palanquin_ship_deck", "name": "圣辇船甲板与船舱", "biome": "mansion_grounds", "role": "由云居一轮与船长村纱水蜜驾驶、开往魔界的浮空宝船" },
+      { "id": "makai_wasteland", "name": "魔界·法界外围", "biome": "magic_forest", "role": "圣辇船穿越次元抵达的魔界边缘，寅丸星在此迎接飞仓" },
+      { "id": "hokkais_sanctuary", "name": "法界最深处", "biome": "netherworld", "role": "大魔法使僧侣圣白莲被封印千年的结界空间" },
+      { "id": "myouren_temple_grounds", "name": "命莲寺创建地", "biome": "shrine_grounds", "role": "异变后圣白莲一行将圣辇船落地改建为命莲寺、封兽鵺现身的场所" }
+    ],
+    "file": "th12.md"
+  },
+  {
+    "id": "th13",
+    "number": 13,
+    "titleJa": "東方神霊廟 ～ Ten Desires",
+    "titleZh": "东方神灵庙",
+    "year": 2011,
+    "tagline": "四处飘浮的渺小神灵，循着欲灵潜入命莲寺地底唤醒千年前的圣德王",
+    "incident": "神灵（欲灵）异变",
+    "season": "春",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "东风谷早苗", "魂魄妖梦"],
+    "stages": [
+      { "n": 1, "title": "樱花飘落的冥界前庭", "location": "神灵聚集的白玉楼庭园", "boss": "西行寺幽幽子", "midboss": "西行寺幽幽子" },
+      { "n": 2, "title": "清晨诵经的寺院参道", "location": "命莲寺山门前的参道", "boss": "幽谷响子", "midboss": "幽谷响子" },
+      { "n": 3, "title": "夜晚蠢动的寺院墓地", "location": "命莲寺后方墓地", "boss": "宫古芳香", "midboss": "多多良小伞" },
+      { "n": 4, "title": "通往太古陵墓的洞窟", "location": "墓地地下的巨大钟乳洞", "boss": "霍青娥", "midboss": "宫古芳香" },
+      { "n": 5, "title": "亡灵豪族沉睡的大殿", "location": "梦殿大祀庙走廊", "boss": "苏我屠自古（中Boss） / 物部布都（Boss）", "midboss": "苏我屠自古" },
+      { "n": 6, "title": "倾听十欲的圣德道士", "location": "梦殿大祀庙核心·神灵庙", "boss": "丰聪耳神子", "midboss": "物部布都" }
+    ],
+    "extra": {
+      "location": "夜间重聚神灵的梦殿大祀庙与命莲寺境内",
+      "boss": "二岩猯藏（中Boss：封兽鵺）"
+    },
+    "regions": [
+      { "id": "hakurei_shrine_desires", "name": "神灵漂浮的博丽神社", "biome": "shrine_grounds", "role": "异常增多的发光小神灵引起主角注意，决定前往冥界打听" },
+      { "id": "hakugyokurou_inquiry", "name": "冥界白玉楼", "biome": "netherworld", "role": "西行寺幽幽子指出神灵并非亡魂，并指引主角前往命莲寺方向" },
+      { "id": "myouren_temple_approach", "name": "命莲寺参道", "biome": "shrine_grounds", "role": "山彦幽谷响子清扫并大声背诵经文的寺院入口" },
+      { "id": "myouren_cemetery", "name": "命莲寺墓地", "biome": "netherworld", "role": "僵尸宫古芳香把守、阻拦生人靠近地下陵墓的阴森墓园" },
+      { "id": "mausoleum_cavern", "name": "大祀庙地下洞窟", "biome": "underground", "role": "邪仙霍青娥穿墙引路、通往地底古代道场的幽深洞穴" },
+      { "id": "hall_of_great_mausoleum", "name": "梦殿大祀庙", "biome": "shrine_grounds", "role": "物部布都、苏我屠自古与丰聪耳神子跨越千年复活的壮丽道教仙境" }
+    ],
+    "file": "th13.md"
+  },
+  {
+    "id": "th14",
+    "number": 14,
+    "titleJa": "東方輝針城 ～ Double Dealing Character",
+    "titleZh": "东方辉针城",
+    "year": 2013,
+    "tagline": "武器暴走与弱小妖怪叛乱，倒悬天际的辉针城藏着万宝槌的野心",
+    "incident": "下克上异变（武器暴走与辉针城事件）",
+    "season": "夏",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "十六夜咲夜"],
+    "stages": [
+      { "n": 1, "title": "湖面泛起的微弱叛意", "location": "雾之湖浅滩", "boss": "若鹭姬", "midboss": "琪露诺" },
+      { "n": 2, "title": "柳树下的双头奇谭", "location": "人间之里外的柳树运河道", "boss": "赤蛮奇", "midboss": "赤蛮奇" },
+      { "n": 3, "title": "满月照耀的孤独竹林", "location": "迷途竹林月夜小径", "boss": "今泉影狼", "midboss": "今泉影狼" },
+      { "n": 4, "title": "奏响风暴的幻想古乐器", "location": "暴风雨笼罩的高空积雨云", "boss": "九十九弁弁（4A） / 九十九八桥（4B）", "midboss": "九十九八桥 或 九十九弁弁" },
+      { "n": 5, "title": "颠倒乾坤的逆城长廊", "location": "倒悬的辉针城内部", "boss": "鬼人正邪", "midboss": "鬼人正邪" },
+      { "n": 6, "title": "一寸一族的末裔与万宝槌", "location": "辉针城天守阁", "boss": "少名针妙丸", "midboss": "鬼人正邪" }
+    ],
+    "extra": {
+      "location": "魔力激荡的暴风雨雷云之上",
+      "boss": "堀川雷鼓（中Boss：九十九弁弁＆九十九八桥）"
+    },
+    "regions": [
+      { "id": "unruly_shrine", "name": "御币躁动的博丽神社", "biome": "shrine_grounds", "role": "灵梦的御币、魔理沙的八卦炉与咲夜的飞刀擅自行动的调查起点" },
+      { "id": "rebel_misty_lake", "name": "躁动的雾之湖", "biome": "lake", "role": "平时温顺的人鱼若鹭姬与冰精琪露诺受魔力影响主动挑衅的湖岸" },
+      { "id": "willow_canal_path", "name": "柳树运河道", "biome": "village", "role": "通往人间之里的河畔柳林，飞头蛮赤蛮奇隐居并盘问来者的地带" },
+      { "id": "fullmoon_bamboo_woods", "name": "满月迷途竹林", "biome": "bamboo_forest", "role": "狼女今泉影狼在满月夜暴走又苦恼于体毛变长的竹林深处" },
+      { "id": "storm_tsukumogami_clouds", "name": "雷暴妖云", "biome": "mountain", "role": "付丧神九十九姐妹与堀川雷鼓借万宝槌魔力化形奏乐的风暴云层" },
+      { "id": "shining_needle_castle", "name": "逆城·辉针城", "biome": "mansion_grounds", "role": "天邪鬼鬼人正邪与小人族少名针妙丸企图颠覆幻想乡强弱秩序的倒悬城池" }
+    ],
+    "file": "th14.md"
+  },
+  {
+    "id": "th15",
+    "number": 15,
+    "titleJa": "東方紺珠伝 ～ Legacy of Lunatic Kingdom",
+    "titleZh": "东方绀珠传",
+    "year": 2015,
+    "tagline": "月兔先遣队入侵幻想乡，穿越梦境世界踏上被狂气纯化的静海与月都",
+    "incident": "月都侵略与都市传说异变终章（绀珠传事件）",
+    "season": "夏～秋",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "东风谷早苗", "铃仙·优昙华院·因幡"],
+    "stages": [
+      { "n": 1, "title": "大地调查队的地上前哨", "location": "妖怪之山山麓的月兔前线基地", "boss": "清兰", "midboss": "清兰" },
+      { "n": 2, "title": "净化湖畔的橘色团子屋", "location": "被月兔封锁的雾之湖", "boss": "铃瑚", "midboss": "铃瑚" },
+      { "n": 3, "title": "狂气与美梦交织的通道", "location": "梦境世界（连接地上与月都的槐安通路）", "boss": "哆来咪·苏伊特", "midboss": "哆来咪·苏伊特" },
+      { "n": 4, "title": "彻底冻结静寂的旧月都", "location": "被冻结的月之都内街", "boss": "稀神探女", "midboss": "稀神探女" },
+      { "n": 5, "title": "狂气火炬点燃的丰饶静海", "location": "化作生命炼狱的月球「静海」", "boss": "克劳恩皮丝", "midboss": "克劳恩皮丝" },
+      { "n": 6, "title": "不共戴天的纯化复仇神灵", "location": "静海深处（纯狐的本阵）", "boss": "纯狐", "midboss": "克劳恩皮丝" }
+    ],
+    "extra": {
+      "location": "月之都依然陷落的梦境世界与静海深处",
+      "boss": "赫卡提亚·拉碧斯拉祖利＆纯狐（中Boss：哆来咪·苏伊特）"
+    },
+    "regions": [
+      { "id": "eientei_elixir_hub", "name": "永远亭与博丽神社", "biome": "shrine_grounds", "role": "八意永琳分发「绀珠之药」委托四位主角阻止月都净化计划的起点" },
+      { "id": "mountain_lunar_outpost", "name": "妖怪之山月兔前哨", "biome": "mountain", "role": "「Eagle Ravi」调查员清兰在妖怪之山山麓设立的地上净化据点" },
+      { "id": "purified_misty_lake", "name": "月兔占领的雾之湖", "biome": "lake", "role": "情报部队铃瑚一边吃团子一边守卫槐安通路入口的湖畔" },
+      { "id": "dream_world_passage", "name": "梦境世界（槐安通路）", "biome": "magic_forest", "role": "食梦貘哆来咪·苏伊特管理并暂存月之都全体居民美梦的奇异梦境" },
+      { "id": "frozen_lunar_capital", "name": "死寂的月之都", "biome": "mansion_grounds", "role": "空无一人的洁癖之都，闲神稀神探女以反转事态之舌试探主角的圣殿" },
+      { "id": "sea_of_tranquility", "name": "生命狂气的静海", "biome": "flower_field", "role": "被地狱妖精克劳恩皮丝与神灵纯狐注入纯净生命力、令月人无法踏足的狂气花海" }
+    ],
+    "file": "th15.md"
+  },
+  {
+    "id": "th16",
+    "number": 16,
+    "titleJa": "東方天空璋 ～ Hidden Star in Four Seasons",
+    "titleZh": "东方天空璋",
+    "year": 2017,
+    "tagline": "四季彻底错乱与妖精暴走，推开背上隐藏的秘神之门踏入后户之国",
+    "incident": "四季异变（后户之国秘神事件）",
+    "season": "春/夏/秋/冬（四重错乱）",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "射命丸文", "琪露诺（晒黑）"],
+    "stages": [
+      { "n": 1, "title": "盛夏湖畔的凤蝶狂舞", "location": "化作热带盛夏的雾之湖与博丽神社周边", "boss": "爱塔妮缇拉尔瓦", "midboss": "爱塔妮缇拉尔瓦" },
+      { "n": 2, "title": "深秋红叶林的独居山姥", "location": "深秋红叶满地的妖怪之山山林", "boss": "坂田合欢乃", "midboss": "坂田合欢乃" },
+      { "n": 3, "title": "狂乱盛开的夜樱神社", "location": "春季夜樱怒放的博丽神社境内", "boss": "高丽野阿吽", "midboss": "莉莉霍瓦特" },
+      { "n": 4, "title": "暴风雪呼啸的极寒竹林", "location": "被严冬暴雪冰封的迷途竹林上空", "boss": "矢田寺成美", "midboss": "丁礼田舞" },
+      { "n": 5, "title": "从生命背后开启的门扉", "location": "后户之国（四季魔力汇流的异空间）", "boss": "丁礼田舞＆尔子田里乃", "midboss": "尔子田里乃" },
+      { "n": 6, "title": "执掌万物背面的秘神", "location": "后户之国王座", "boss": "摩多罗隐岐奈", "midboss": "摩多罗隐岐奈（无中Boss）" }
+    ],
+    "extra": {
+      "location": "通过背门重返的后户之国圣域（正面决斗）",
+      "boss": "摩多罗隐岐奈（中Boss：尔子田里乃＆丁礼田舞）"
+    },
+    "regions": [
+      { "id": "cherry_blossom_shrine", "name": "狂樱怒放的博丽神社", "biome": "shrine_grounds", "role": "明明时值盛夏却被漫天春樱笼罩的神社，狛犬高丽野阿吽在此守护" },
+      { "id": "tropical_misty_lake", "name": "酷暑雾之湖", "biome": "lake", "role": "充满夏之生命力、凤蝶妖精爱塔妮缇拉尔瓦与晒黑琪露诺大闹的湖泊" },
+      { "id": "autumn_yamamba_woods", "name": "红叶山姥之森", "biome": "mountain", "role": "妖怪之山一角化作金秋，山姥坂田合欢乃磨刀隐居的秘境" },
+      { "id": "blizzard_bamboo_forest", "name": "冰封迷途竹林", "biome": "snowfield", "role": "被反常暴风雪覆盖的竹林，魔法地藏矢田寺成美受背门魔力活化" },
+      { "id": "land_of_back_doors", "name": "后户之国长廊", "biome": "mansion_grounds", "role": "穿过万物背后之门抵达的异空间，童子尔子田里乃与丁礼田舞在此起舞选拔继任者" },
+      { "id": "okina_secret_throne", "name": "秘神御座", "biome": "netherworld", "role": "幻想乡贤者之一、秘神摩多罗隐岐奈操纵四季与万物生命力的最终舞台" }
+    ],
+    "file": "th16.md"
+  },
+  {
+    "id": "th17",
+    "number": 17,
+    "titleJa": "東方鬼形獣 ～ Wily Beast and Weakest Creature",
+    "titleZh": "东方鬼形兽",
+    "year": 2019,
+    "tagline": "凭依动物灵渡过三途川，卷入畜生界人类灵起义与偶像造神之战",
+    "incident": "畜生界动物灵与埴轮军团异变",
+    "season": "夏",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "魂魄妖梦（各自凭依：狼灵 / 水獭灵 / 雕灵）"],
+    "stages": [
+      { "n": 1, "title": "堆满悲叹水子石塔的河滩", "location": "赛之河原（三途川岸边）", "boss": "戎璎花", "midboss": "戎璎花" },
+      { "n": 2, "title": "拉扯生者下水的迷雾大河", "location": "三途川河面", "boss": "牛崎润美", "midboss": "牛崎润美" },
+      { "n": 3, "title": "阎魔钦点的地狱关所", "location": "彼岸通往地狱与畜生界的关所", "boss": "庭渡久侘歌", "midboss": "庭渡久侘歌" },
+      { "n": 4, "title": "弱肉强食的冷酷都市外围", "location": "畜生界外围", "boss": "吉吊八千慧", "midboss": "吉吊八千慧" },
+      { "n": 5, "title": "永不磨损的土偶军团前线", "location": "畜生界中央·古坟风灵长园外", "boss": "杖刀偶磨弓", "midboss": "杖刀偶磨弓" },
+      { "n": 6, "title": "拯救人类灵的造形神", "location": "灵长园（前方后圆坟内部工坊）", "boss": "埴安神袿姬", "midboss": "杖刀偶磨弓" }
+    ],
+    "extra": {
+      "location": "试图反攻地上的畜生界暴风雨上空",
+      "boss": "骊驹早鬼（中Boss：庭渡久侘歌）"
+    },
+    "regions": [
+      { "id": "spirit_shrine_start", "name": "动物灵汇聚的博丽神社", "biome": "shrine_grounds", "role": "三派动物灵现身地上警告地狱异动，并附身主角前往彼岸的起点" },
+      { "id": "sai_no_kawara", "name": "赛之河原", "biome": "lake", "role": "三途川畔鹅卵石遍地的河滩，水子偶像戎璎花在此举办垒石大赛" },
+      { "id": "sanzu_river_crossing", "name": "三途川与地狱关所", "biome": "netherworld", "role": "牛鬼牛崎润美摆渡、神明庭渡久侘歌驻守查验的生死交界水道" },
+      { "id": "beast_metropolis_outskirts", "name": "畜生界·鬼杰组领地", "biome": "underground", "role": "弱肉强食的地下摩天楼丛林，鬼杰组组长吉吊八千慧在此揭露借刀杀人之计" },
+      { "id": "primate_spirit_mound", "name": "灵长园外围古坟", "biome": "plains", "role": "人类灵庇护所构成的绿意古坟，埴轮兵团长杖刀偶磨弓率军迎击动物灵" },
+      { "id": "keiki_sculpting_sanctum", "name": "灵长园造神工坊", "biome": "mansion_grounds", "role": "造形神埴安神袿姬创造偶像与埴轮、从动物灵奴役下解放人类灵的核心圣殿" }
+    ],
+    "file": "th17.md"
+  },
+  {
+    "id": "th18",
+    "number": 18,
+    "titleJa": "東方虹龍洞 ～ Unconnected Marketeers",
+    "titleZh": "东方虹龙洞",
+    "year": 2021,
+    "tagline": "印有角色能力的神秘卡片风靡黑市，深入妖怪之山矿坑揭穿流通阴谋",
+    "incident": "能力卡片流通异变",
+    "season": "春～初夏",
+    "protagonists": ["博丽灵梦", "雾雨魔理沙", "十六夜咲夜", "东风谷早苗"],
+    "stages": [
+      { "n": 1, "title": "招财猫出没的卡片黑市", "location": "林间偏僻夜路与黑市入口", "boss": "豪德寺三花", "midboss": "豪德寺三花" },
+      { "n": 2, "title": "深山秘境的自由跳蚤市场", "location": "妖怪之山树海秘境", "boss": "山城高岭", "midboss": "山城高岭" },
+      { "n": 3, "title": "烟雾缭绕的高原龙脉赌坊", "location": "妖怪之山高地（伪龙洞入口）", "boss": "驹草山如", "midboss": "驹草山如" },
+      { "n": 4, "title": "缺氧幽深的废弃龙珠矿坑", "location": "虹龙洞（废弃勾玉矿坑）", "boss": "玉造魅须丸", "midboss": "菅牧典" },
+      { "n": 5, "title": "挑拨离间的月下天狗高岭", "location": "妖怪之山绝顶", "boss": "饭纲丸龙", "midboss": "菅牧典" },
+      { "n": 6, "title": "独占万宝的繁华市场之神", "location": "虹龙之上·月虹市场", "boss": "天弓千亦", "midboss": "菅牧典" }
+    ],
+    "extra": {
+      "location": "再次深入挖掘龙珠矿脉的虹龙洞最底层",
+      "boss": "姬虫百百世（中Boss：菅牧典）"
+    },
+    "regions": [
+      { "id": "card_rumor_forest", "name": "林间黑市小径", "biome": "forest", "role": "被放逐的招财猫豪德寺三花兜售第一批能力卡片的林间集市" },
+      { "id": "yamawaros_forest_bazaar", "name": "山童森林秘境", "biome": "mountain", "role": "山童领袖山城高岭经营野外交易与卡片回收的深山树海" },
+      { "id": "highland_gambling_den", "name": "高原烟草赌坊", "biome": "flower_field", "role": "盛开驹草花的高原山脊，太夫驹草山如守卫矿洞入口的据点" },
+      { "id": "rainbow_dragon_cave", "name": "虹龙洞矿坑", "biome": "underground", "role": "出产伊邪那岐物质的幽暗矿洞，神明玉造魅须丸与大蜈蚣姬虫百百世在此现身" },
+      { "id": "tengu_summit_ridge", "name": "大天狗绝顶山脊", "biome": "mountain", "role": "大天狗饭纲丸龙与管狐菅牧典策划卡片造物的妖怪之山顶峰" },
+      { "id": "lunar_rainbow_market", "name": "月虹市场", "biome": "netherworld", "role": "市场之神天弓千亦在月虹映照的高空重获所有权能与信仰的最终舞台" }
+    ],
+    "file": "th18.md"
+  },
+  {
+    "id": "th19",
+    "number": 19,
+    "titleJa": "東方獣王園 ～ Unfinished Dream of All Living Ghost",
+    "titleZh": "东方兽王园",
+    "year": 2023,
+    "tagline": "市场神力令全乡土地所有权归零，众豪强与畜生界兽灵展开圈地混战",
+    "incident": "土地所有权丧失与兽灵占地异变",
+    "season": "夏",
+    "protagonists": [
+      "博丽灵梦", "雾雨魔理沙", "东风谷早苗", "魂魄妖梦", "射命丸文", "娜兹玲", "清兰", "火焰猫燐",
+      "菅牧典", "二岩猯藏", "吉吊八千慧", "骊驹早鬼", "饕餮尤魔", "高丽野阿吽", "孙美天", "三头慧之子", "天火人血枪", "预留木残无"
+    ],
+    "stages": [
+      { "n": 1, "title": "灵长石林与神社的圈地骚乱", "location": "博丽神社与守矢神社山道", "boss": "高丽野阿吽 / 清兰 / 娜兹玲", "midboss": "怨灵与兽灵群" },
+      { "n": 2, "title": "妖怪之山圣域的猿王召唤", "location": "妖怪之山深处（山童与圣域森林）", "boss": "孙美天", "midboss": "菅牧典" },
+      { "n": 3, "title": "迷途竹林与冥界的投机猎手", "location": "迷途竹林与白玉楼", "boss": "三头慧之子", "midboss": "火焰猫燐" },
+      { "n": 4, "title": "血池地狱与死尸山的怪力吸血鬼", "location": "灼热地狱遗址与血池地狱", "boss": "天火人血枪", "midboss": "二岩猯藏" },
+      { "n": 5, "title": "三大黑帮的地上割据战", "location": "畜生界与灵长园森林", "boss": "吉吊八千慧 / 骊驹早鬼 / 饕餮尤魔", "midboss": "畜生界干群" },
+      { "n": 6, "title": "操纵虚无与贪欲的幕后鬼杰", "location": "地狱深处与博丽神社决战地", "boss": "预留木残无", "midboss": "天火人血枪 / 三头慧之子 / 孙美天" }
+    ],
+    "extra": {
+      "location": "博丽神社境内（灵梦重夺地契后的最终交锋）",
+      "boss": "预留木残无 / 博丽灵梦"
+    },
+    "regions": [
+      { "id": "unowned_hakurei_shrine", "name": "无主之地的博丽神社", "biome": "shrine_grounds", "role": "因天弓千亦发动市场之力导致古代地契失效，大量贪欲兽灵涌入争抢的起点" },
+      { "id": "mountain_sanctuary_woods", "name": "妖怪之山圣域森林", "biome": "mountain", "role": "鬼杰组召唤山之守护神「猿神」孙美天企图占领的山中禁地" },
+      { "id": "bamboo_trap_grounds", "name": "兽夹遍布的迷途竹林", "biome": "bamboo_forest", "role": "劲牙组招募不死三头犬三头慧之子猎夺地权的竹海猎场" },
+      { "id": "primate_garden_ruins", "name": "灵长园森林遗迹", "biome": "forest", "role": "畜生界三大组织（鬼杰组、劲牙组、刚欲同盟）在地上与畜生界交锋的前线" },
+      { "id": "blood_pool_hell", "name": "血池地狱与灼热地狱", "biome": "underground", "role": "刚欲同盟饕餮尤魔招揽怪力怪兽天火人血枪的地底炼狱" },
+      { "id": "zanmu_void_sanctum", "name": "地狱虚无圣所", "biome": "netherworld", "role": "寂灭为乐之王预留木残无在幕后操盘三大组织与新增战力的终局舞台" }
+    ],
+    "file": "th19.md"
+  }
+]
