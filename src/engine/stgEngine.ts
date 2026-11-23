@@ -161,6 +161,7 @@ export interface StgSnapshot {
   laserCount: number;
   elapsedSec: number;
   spellCardsCaptured: number;
+  phaseBreakFlashAlpha: number;
 }
 
 export interface StgBattleResult {
@@ -253,6 +254,8 @@ export class StgEngine {
   public bombDamageTick = 0;
   public shotCooldown = 0;
   public screenShake = 0;
+  public phaseBreakShakeTimer = 0;
+  public phaseBreakFlashAlpha = 0;
   public bgScroll = 0;
 
   public input: StgInputState = {
@@ -310,6 +313,8 @@ export class StgEngine {
     this.bombDamageTick = 0;
     this.shotCooldown = 0;
     this.screenShake = 0;
+    this.phaseBreakShakeTimer = 0;
+    this.phaseBreakFlashAlpha = 0;
     this.prevBombPressed = false;
     this.captureBannerTimer = 0;
 
@@ -436,6 +441,8 @@ export class StgEngine {
     this.updateParticlesAndStars(dt);
 
     if (this.screenShake > 0) this.screenShake = Math.max(0, this.screenShake - dt * 22);
+    if (this.phaseBreakShakeTimer > 0) this.phaseBreakShakeTimer = Math.max(0, this.phaseBreakShakeTimer - dt);
+    if (this.phaseBreakFlashAlpha > 0) this.phaseBreakFlashAlpha = Math.max(0, this.phaseBreakFlashAlpha - dt * 1.45);
     if (this.bossHitFlash > 0) this.bossHitFlash = Math.max(0, this.bossHitFlash - dt);
     if (this.spellCutInTimer > 0) this.spellCutInTimer = Math.max(0, this.spellCutInTimer - dt);
     if (this.captureBannerTimer > 0) this.captureBannerTimer = Math.max(0, this.captureBannerTimer - dt);
@@ -506,6 +513,10 @@ export class StgEngine {
         this.captureBannerText = `SPELL CARD BONUS +25,000`;
         this.captureBannerTimer = 2.0;
       }
+      // R4-3：击破阶段与收卡时的街机感柔白金闪屏与轻微震屏回弹
+      this.phaseBreakFlashAlpha = Math.max(this.phaseBreakFlashAlpha, captured ? 0.55 : 0.36);
+      this.phaseBreakShakeTimer = Math.max(this.phaseBreakShakeTimer, captured ? 0.38 : 0.26);
+      this.screenShake = Math.max(this.screenShake, captured ? 7.5 : 5.0);
       this.spawnParticles(this.bossX, this.bossY, "#ffe082", 28, 160, 0.7);
       if (this.phaseIndex + 1 < this.encounter.phases.length) {
         this.loadPhase(this.phaseIndex + 1, true);
@@ -1106,6 +1117,7 @@ export class StgEngine {
       laserCount: this.lasers.length,
       elapsedSec: Math.round(this.elapsedSec * 10) / 10,
       spellCardsCaptured: this.spellCardsCaptured,
+      phaseBreakFlashAlpha: Math.round(this.phaseBreakFlashAlpha * 100) / 100,
     };
   }
 
@@ -1128,9 +1140,10 @@ export class StgEngine {
   /** 绘制 384×448 东方纵版弹幕战区 */
   public render(ctx: CanvasRenderingContext2D): void {
     ctx.save();
-    if (this.screenShake > 0.2) {
-      const sx = (Math.sin(this.elapsedSec * 70) * this.screenShake) | 0;
-      const sy = (Math.cos(this.elapsedSec * 83) * this.screenShake) | 0;
+    const effectiveShake = Math.max(this.screenShake, this.phaseBreakShakeTimer * 18);
+    if (effectiveShake > 0.2) {
+      const sx = (Math.sin(this.elapsedSec * 70) * effectiveShake) | 0;
+      const sy = (Math.cos(this.elapsedSec * 83) * effectiveShake) | 0;
       ctx.translate(sx, sy);
     }
 
@@ -1371,6 +1384,14 @@ export class StgEngine {
     ctx.fillStyle = "#ffe6a3";
     ctx.fillText("ENEMY", bx, STG_HEIGHT - 4);
     ctx.restore();
+
+    // R4-3：击破阶段/收卡时的柔白金闪屏
+    if (this.phaseBreakFlashAlpha > 0.01) {
+      ctx.save();
+      ctx.fillStyle = `rgba(255, 244, 212, ${Math.min(0.65, this.phaseBreakFlashAlpha).toFixed(3)})`;
+      ctx.fillRect(0, 0, STG_WIDTH, STG_HEIGHT);
+      ctx.restore();
+    }
 
     ctx.restore();
   }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CHUNK_SIZE, ChunkData, EncounterDef, WorldEntity, chunkKey } from "../shared/world/types";
-import { GameCanvasEngine } from "../src/engine/canvas";
+import { GameCanvasEngine, shouldRenderInteractBadge } from "../src/engine/canvas";
 import { OverworldCombatEngine, isInShrineSafeZone } from "../src/engine/overworldCombat";
 import {
   PLAYER_GRAZE_RADIUS,
@@ -383,6 +383,40 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
     expect(fieldSnap.activeEnemyCount).toBe(1);
     expect(fieldSnap.localEnemyCount).toBe(1);
   });
+
+  it("suppresses floating [E] interaction badge when inputBlocked or paused (R4-2)", () => {
+    expect(shouldRenderInteractBadge(false, false, true, false)).toBe(true);
+    expect(shouldRenderInteractBadge(true, false, true, false)).toBe(false);
+    expect(shouldRenderInteractBadge(false, true, true, false)).toBe(false);
+    expect(shouldRenderInteractBadge(false, false, true, true)).toBe(false);
+    expect(shouldRenderInteractBadge(false, false, false, false)).toBe(false);
+
+    const engine = new GameCanvasEngine(makeMockCanvas());
+    const npc: WorldEntity = {
+      id: "npc_reimu_test",
+      kind: "npc",
+      name: "博丽灵梦",
+      x: 8,
+      y: 9,
+      marker: "!",
+      appearance: { hair: "#2b1d2e", outfit: "#c9373b", accent: "#fff", hat: "ribbon" },
+      dialogue: [{ speaker: "博丽灵梦", text: "你好" }],
+    };
+    engine.mountChunk(makeOpenChunk(0, 0, [npc]), "instant");
+    engine.wx = 8.5 * 16;
+    engine.wy = 9.5 * 16;
+    const t0 = performance.now() + 500;
+    engine.stepSimulation(0.05, t0);
+
+    expect(engine.getDebugSnapshot(t0).showingInteractBadge).toBe(true);
+    engine.setInputBlocked(true);
+    expect(engine.getDebugSnapshot(t0).showingInteractBadge).toBe(false);
+    engine.setInputBlocked(false);
+    expect(engine.getDebugSnapshot(t0).showingInteractBadge).toBe(true);
+    engine.setPaused(true);
+    expect(engine.getDebugSnapshot(t0).showingInteractBadge).toBe(false);
+    engine.stop();
+  });
 });
 
 describe("Dedicated Touhou Vertical Boss STG Engine (C-6..C-9, AF-4)", () => {
@@ -665,5 +699,35 @@ describe("Dedicated Touhou Vertical Boss STG Engine (C-6..C-9, AF-4)", () => {
     stg.update(0.05);
     expect(stg.getSnapshot().paused).toBe(false);
     expect(stg.getSnapshot().elapsedSec).toBeGreaterThan(snapAfter.elapsedSec);
+  });
+
+  it("triggers phase-break flash & shake burst on phase break and Spell Card capture, then decays cleanly (R4-3)", () => {
+    const stg = new StgEngine(makeTestEncounter(), "reimu");
+    expect(stg.phaseBreakFlashAlpha).toBe(0);
+    expect(stg.phaseBreakShakeTimer).toBe(0);
+
+    // 击破 Phase 0（非符）触发闪屏与震屏
+    stg.bossHp = 0;
+    stg.update(0.02);
+    expect(stg.phaseIndex).toBe(1);
+    expect(stg.phaseBreakFlashAlpha).toBeGreaterThan(0.3);
+    expect(stg.phaseBreakShakeTimer).toBeGreaterThan(0.2);
+    expect(stg.getSnapshot().phaseBreakFlashAlpha).toBeGreaterThan(0.3);
+
+    // 若干帧后平滑衰减归零
+    for (let i = 0; i < 25; i++) stg.update(0.03);
+    expect(stg.phaseBreakFlashAlpha).toBe(0);
+    expect(stg.phaseBreakShakeTimer).toBe(0);
+
+    // 击破 Phase 1（符卡收取）触发更强的闪屏与震屏，并在 victory 状态同样干净衰减
+    stg.bossHp = 0;
+    stg.update(0.02);
+    expect(stg.status).toBe("victory");
+    expect(stg.phaseBreakFlashAlpha).toBeGreaterThanOrEqual(0.5);
+    expect(stg.phaseBreakShakeTimer).toBeGreaterThanOrEqual(0.35);
+
+    for (let i = 0; i < 30; i++) stg.update(0.03);
+    expect(stg.phaseBreakFlashAlpha).toBe(0);
+    expect(stg.phaseBreakShakeTimer).toBe(0);
   });
 });
