@@ -1,0 +1,474 @@
+/*
+ * 幻想乡生长 —— 大地图动作战斗 HUD & 东方纵版 Boss STG 弹幕战样式表
+ * 独立于 src/styles.css，沿用漆器深墨色 + 朱印红 + 神社金 + 宣纸白和风视觉语言。
+ */
+
+/* ───────── 大地图战斗状态 HUD（左下角轻量呈现，绝不遮挡地图与对话） ───────── */
+.combat-hud {
+  position: fixed;
+  left: 14px;
+  bottom: 14px;
+  z-index: 16;
+  pointer-events: none;
+  width: 248px;
+  background: rgba(20, 14, 28, 0.88);
+  border: 2px solid var(--gold-dim, #8c6b32);
+  box-shadow:
+    inset 0 0 0 1px rgba(201, 55, 59, 0.55),
+    0 4px 12px rgba(0, 0, 0, 0.55);
+  padding: 8px 10px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-family: var(--font-ui, serif);
+  color: var(--parchment, #f4ebd9);
+}
+
+.combat-hud-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.combat-hud-role {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--gold, #e4b65c);
+}
+
+.combat-hud-enemies {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  background: rgba(185, 36, 44, 0.35);
+  border: 1px solid #e34c50;
+  color: #ffd5d7;
+}
+
+.combat-bar-row {
+  display: grid;
+  grid-template-columns: 34px 1fr 48px;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.combat-bar-label {
+  color: var(--parchment-dim, #bfae94);
+  font-weight: 700;
+}
+
+.combat-bar-track {
+  height: 8px;
+  background: rgba(10, 6, 16, 0.92);
+  border: 1px solid rgba(228, 182, 92, 0.45);
+  overflow: hidden;
+  position: relative;
+}
+
+.combat-bar-fill {
+  height: 100%;
+  transition: width 0.08s linear;
+}
+
+.combat-bar-fill.hp {
+  background: linear-gradient(90deg, #b8252b, #e85258);
+}
+
+.combat-bar-fill.hp.low {
+  background: linear-gradient(90deg, #e34c50, #ff9966);
+}
+
+.combat-bar-fill.spirit {
+  background: linear-gradient(90deg, #4b6ee8, #7ee8fa);
+}
+
+.combat-bar-val {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  text-align: right;
+  color: var(--parchment, #f4ebd9);
+}
+
+.combat-hud-keys {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(228, 182, 92, 0.22);
+  font-size: 10px;
+  color: var(--parchment-dim, #bfae94);
+}
+
+.combat-hud-keys kbd {
+  display: inline-block;
+  font-family: var(--font-mono, monospace);
+  font-size: 9.5px;
+  padding: 0 3px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(228, 182, 92, 0.45);
+  color: var(--gold, #e4b65c);
+  margin-right: 2px;
+}
+
+/* ───────── 东方纵版 Boss STG 弹幕战全屏覆盖层 ───────── */
+.stg-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background:
+    radial-gradient(circle at 42% 48%, rgba(56, 22, 68, 0.88), rgba(10, 6, 16, 0.97));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.stg-shell {
+  display: flex;
+  align-items: stretch;
+  gap: 16px;
+  max-width: min(920px, 96vw);
+  max-height: 94vh;
+  background: rgba(18, 12, 26, 0.96);
+  border: 2px solid var(--gold, #e4b65c);
+  box-shadow:
+    inset 0 0 0 2px var(--vermilion, #c9373b),
+    0 18px 48px rgba(0, 0, 0, 0.8);
+  padding: 14px;
+}
+
+.stg-arena-wrap {
+  position: relative;
+  flex: 0 0 auto;
+  height: min(672px, 86vh);
+  aspect-ratio: 384 / 448;
+  border: 2px solid rgba(228, 182, 92, 0.82);
+  background: #0d0816;
+  overflow: hidden;
+  box-shadow: inset 0 0 24px rgba(185, 36, 56, 0.25);
+}
+
+.stg-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  image-rendering: auto;
+}
+
+/* 顶部 Boss 血条与符卡名叠层 */
+.stg-boss-bar-overlay {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  right: 10px;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stg-boss-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-shadow: 0 1px 4px #000;
+}
+
+.stg-boss-name-tag {
+  color: #fff2cc;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.stg-phase-stars {
+  color: #ffd166;
+  letter-spacing: 2px;
+  font-size: 11px;
+}
+
+.stg-timer-badge {
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #ffe69a;
+  background: rgba(16, 10, 24, 0.72);
+  border: 1px solid rgba(228, 182, 92, 0.55);
+  padding: 1px 6px;
+}
+
+.stg-timer-badge.urgent {
+  color: #ff6b6b;
+  border-color: #ff6b6b;
+}
+
+.stg-hp-track {
+  height: 7px;
+  background: rgba(12, 8, 20, 0.82);
+  border: 1px solid rgba(255, 224, 140, 0.65);
+  overflow: hidden;
+}
+
+.stg-hp-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #ff5277, #ffcf70);
+  transition: width 0.06s linear;
+}
+
+.stg-hp-fill.spell {
+  background: linear-gradient(90deg, #c9373b, #ff7eb3, #ffe58f);
+}
+
+.stg-spell-name-pill {
+  align-self: flex-end;
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffe4f0;
+  background: linear-gradient(90deg, rgba(168, 28, 52, 0.15), rgba(168, 28, 52, 0.85));
+  border-right: 3px solid #ffd166;
+  padding: 2px 8px;
+  text-shadow: 0 1px 3px #000;
+}
+
+/* 符卡宣言 Cut-In 横幅 */
+.stg-cutin {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 28%;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(140, 20, 44, 0.92), rgba(32, 14, 52, 0.92));
+  border-top: 2px solid #ffd166;
+  border-bottom: 2px solid #ffd166;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  animation: stgCutInSlide 0.25s ease-out;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.72);
+}
+
+.stg-cutin-tag {
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  letter-spacing: 2px;
+  color: #ffd166;
+}
+
+.stg-cutin-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #fff6e0;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
+}
+
+@keyframes stgCutInSlide {
+  from {
+    opacity: 0;
+    transform: translateX(36px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* 右侧东方经典纵版侧栏 */
+.stg-sidebar {
+  width: 256px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-family: var(--font-ui, serif);
+  color: var(--parchment, #f4ebd9);
+}
+
+.stg-side-head {
+  border-bottom: 1px solid rgba(228, 182, 92, 0.35);
+  padding-bottom: 8px;
+}
+
+.stg-side-kicker {
+  font-size: 10.5px;
+  letter-spacing: 1.5px;
+  color: var(--vermilion-bright, #e34c50);
+  font-weight: 700;
+}
+
+.stg-side-boss {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--gold, #e4b65c);
+  margin-top: 2px;
+}
+
+.stg-side-title {
+  font-size: 11.5px;
+  color: var(--parchment-dim, #bfae94);
+  margin-top: 2px;
+}
+
+.stg-stat-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: rgba(12, 8, 20, 0.72);
+  border: 1px solid rgba(228, 182, 92, 0.32);
+  padding: 10px;
+}
+
+.stg-stat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.stg-stat-label {
+  color: var(--parchment-dim, #bfae94);
+  font-weight: 700;
+}
+
+.stg-stat-value {
+  font-family: var(--font-mono, monospace);
+  font-weight: 700;
+  color: #fff3d6;
+}
+
+.stg-pips {
+  letter-spacing: 2px;
+  font-size: 14px;
+}
+
+.stg-pips.lives {
+  color: #ff5b77;
+}
+
+.stg-pips.bombs {
+  color: #6ce5b1;
+}
+
+.stg-status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.stg-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border: 1px solid rgba(228, 182, 92, 0.45);
+  background: rgba(34, 22, 48, 0.85);
+  color: #f4ebd9;
+}
+
+.stg-pill.focus {
+  border-color: #7ee8fa;
+  background: rgba(42, 108, 132, 0.45);
+  color: #c4f6ff;
+}
+
+.stg-pill.bomb {
+  border-color: #ffd166;
+  background: rgba(190, 52, 68, 0.55);
+  color: #fff2b2;
+}
+
+.stg-controls {
+  margin-top: auto;
+  background: rgba(12, 8, 20, 0.68);
+  border: 1px solid rgba(228, 182, 92, 0.25);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--parchment-dim, #bfae94);
+}
+
+.stg-controls-title {
+  color: var(--gold, #e4b65c);
+  font-weight: 700;
+  font-size: 11.5px;
+  margin-bottom: 2px;
+}
+
+.stg-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.stg-control-row kbd {
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  padding: 1px 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(228, 182, 92, 0.45);
+  color: #ffe399;
+}
+
+/* 胜负结算弹层 */
+.stg-result-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(12, 7, 20, 0.84);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.stg-result-card {
+  width: 100%;
+  max-width: 310px;
+  background: rgba(24, 16, 34, 0.96);
+  border: 2px solid var(--gold, #e4b65c);
+  box-shadow: inset 0 0 0 2px var(--vermilion, #c9373b);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+
+.stg-result-title {
+  font-size: 19px;
+  font-weight: 800;
+  color: #ffe494;
+}
+
+.stg-result-title.defeat {
+  color: #ff8c94;
+}
+
+.stg-result-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 10px;
+  font-size: 11.5px;
+  background: rgba(10, 6, 16, 0.65);
+  padding: 9px;
+  border: 1px solid rgba(228, 182, 92, 0.25);
+  text-align: left;
+}
+
+.stg-result-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
