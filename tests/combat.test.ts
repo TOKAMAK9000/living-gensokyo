@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { CHUNK_SIZE, ChunkData, EncounterDef, WorldEntity, chunkKey } from "../shared/world/types";
 import { GameCanvasEngine } from "../src/engine/canvas";
-import { OverworldCombatEngine } from "../src/engine/overworldCombat";
+import { OverworldCombatEngine, isInShrineSafeZone } from "../src/engine/overworldCombat";
 import {
   PLAYER_GRAZE_RADIUS,
   PLAYER_HITBOX_RADIUS,
@@ -9,6 +9,7 @@ import {
   PLAYER_SPEED_UNFOCUSED,
   STG_WIDTH,
   StgEngine,
+  isPhaseSpellCard,
 } from "../src/engine/stgEngine";
 
 function makeOpenChunk(cx: number, cy: number, entities: WorldEntity[] = []): ChunkData {
@@ -112,8 +113,8 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
   it("fires Reimu ofuda & Marisa stars that hit an enemy, reduce HP, and fire onEnemyDefeated (C-2, C-5)", () => {
     const combat = new OverworldCombatEngine();
     const enemyEnt = makeEnemyEntity("fairy_1", 10, 8, { hp: 25 });
-    const chunk = makeOpenChunk(0, 0, [enemyEnt]);
-    const chunks = new Map<string, ChunkData>([[chunkKey(0, 0), chunk]]);
+    const chunk = makeOpenChunk(0, 1, [enemyEnt]);
+    const chunks = new Map<string, ChunkData>([[chunkKey(0, 1), chunk]]);
     const defeated: string[] = [];
 
     const now0 = 1000;
@@ -121,7 +122,7 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
     expect(combat.enemies.size).toBe(1);
 
     const playerWx = 7.5 * 16;
-    const playerWy = 8.75 * 16;
+    const playerWy = (CHUNK_SIZE + 8.75) * 16;
     const fired = combat.firePlayerShot(playerWx, playerWy, 0, "reimu", now0);
     expect(fired).toBe(true);
     expect(combat.projectiles.some((p) => p.owner === "player" && p.kind === "ofuda")).toBe(true);
@@ -153,13 +154,13 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
   it("cancels nearby enemy bullets, awards spirit, and damages enemies on melee swing (C-3)", () => {
     const combat = new OverworldCombatEngine();
     const enemyEnt = makeEnemyEntity("fairy_melee", 8, 8, { hp: 50 });
-    const chunk = makeOpenChunk(0, 0, [enemyEnt]);
-    const chunks = new Map<string, ChunkData>([[chunkKey(0, 0), chunk]]);
+    const chunk = makeOpenChunk(0, 1, [enemyEnt]);
+    const chunks = new Map<string, ChunkData>([[chunkKey(0, 1), chunk]]);
     const now = 2000;
     combat.syncEnemiesFromChunks(chunks, {}, () => true, now);
 
     const playerWx = 7.0 * 16;
-    const playerWy = 8.75 * 16;
+    const playerWy = (CHUNK_SIZE + 8.75) * 16;
 
     // 注入 2 颗逼近玩家的敌弹（1 颗在挥砍扇形内，1 颗在远方安全区外）
     combat.projectiles.push(
@@ -226,9 +227,9 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
   it("freezes movement, enemies, and bullets when GameCanvasEngine is paused/input-blocked (PT-3, PT-4)", () => {
     const engine = new GameCanvasEngine(makeMockCanvas());
     const enemyEnt = makeEnemyEntity("fairy_pause", 10, 9, { hp: 40 });
-    engine.mountChunk(makeOpenChunk(0, 0, [enemyEnt]), "instant");
+    engine.mountChunk(makeOpenChunk(0, 1, [enemyEnt]), "instant");
     engine.wx = 7.5 * 16;
-    engine.wy = 9.5 * 16;
+    engine.wy = (CHUNK_SIZE + 9.5) * 16;
 
     const t0 = performance.now() + 500;
     engine.stepSimulation(0.05, t0);
@@ -252,7 +253,7 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
     const dbg = engine.getDebugSnapshot(t0 + 100);
     expect(dbg.paused).toBe(true);
     expect(dbg.inputBlocked).toBe(true);
-    expect(dbg.loadedChunks).toContain("0,0");
+    expect(dbg.loadedChunks).toContain("0,1");
     expect(dbg.overworldCombat.activeEnemyCount).toBe(1);
     engine.stop();
   });
@@ -260,7 +261,7 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
   it("handles Marisa star shots and safe 0 HP shrine recovery without save loss (C-2, C-5)", () => {
     const combat = new OverworldCombatEngine();
     const now = 5000;
-    expect(combat.firePlayerShot(100, 100, 0, "marisa", now)).toBe(true);
+    expect(combat.firePlayerShot(100, 360, 0, "marisa", now)).toBe(true);
     expect(combat.projectiles.filter((p) => p.kind === "star").length).toBe(3);
 
     // 玩家血量降为 0 时安全恢复满血并清理敌弹
@@ -271,7 +272,7 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
       owner: "enemy",
       kind: "orb",
       wx: 100,
-      wy: 96,
+      wy: 356,
       vx: 0,
       vy: 0,
       radius: 4,
@@ -284,7 +285,7 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
     combat.update(
       0.02,
       now + 20,
-      { wx: 100, wy: 100, dir: "down", character: "marisa", inShrine: false },
+      { wx: 100, wy: 360, dir: "down", character: "marisa", inShrine: false },
       {
         isWorldPassable: () => true,
         isEntityVisible: () => true,
@@ -295,6 +296,70 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
     );
     expect(downedCalls).toBe(1);
     expect(combat.hp).toBe(combat.maxHp);
+    expect(combat.projectiles.some((p) => p.owner === "enemy")).toBe(false);
+  });
+
+  it("enforces Hakurei Shrine (0,0) safe zone and leashes enemies back to home (R2-2)", () => {
+    const combat = new OverworldCombatEngine();
+    // 紧贴 (0,0) 南边界的 (0,1) 敌机，且即便 (0,0) 中意外出现敌机也不会刷出
+    const borderEnemy = makeEnemyEntity("fairy_border", 7, 1, {
+      aggroRadius: 8,
+      patrolRadius: 3,
+      fireIntervalMs: 500,
+      speed: 60,
+    });
+    const strayShrineEnemy = makeEnemyEntity("fairy_illegal_shrine", 7, 12);
+    const chunks = new Map<string, ChunkData>([
+      [chunkKey(0, 0), makeOpenChunk(0, 0, [strayShrineEnemy])],
+      [chunkKey(0, 1), makeOpenChunk(0, 1, [borderEnemy])],
+    ]);
+
+    const t0 = 6000;
+    combat.syncEnemiesFromChunks(chunks, {}, () => true, t0);
+    expect(combat.enemies.has("fairy_illegal_shrine")).toBe(false);
+    expect(combat.enemies.has("fairy_border")).toBe(true);
+
+    // 玩家站在神社 (0,0) 南侧鸟居内（距离敌机 < 60px，但在安全区内）
+    const shrinePlayerWx = 7.5 * 16;
+    const shrinePlayerWy = 14.5 * 16;
+    expect(isInShrineSafeZone(shrinePlayerWx, shrinePlayerWy)).toBe(true);
+
+    let t = t0;
+    for (let i = 0; i < 60; i++) {
+      t += 30;
+      combat.update(
+        0.03,
+        t,
+        { wx: shrinePlayerWx, wy: shrinePlayerWy, dir: "down", character: "reimu", inShrine: true },
+        { isWorldPassable: () => true, isEntityVisible: () => true },
+      );
+      const e = combat.enemies.get("fairy_border")!;
+      expect(isInShrineSafeZone(e.wx, e.wy)).toBe(false);
+      expect(e.aggroed).toBe(false);
+    }
+    expect(combat.projectiles.some((p) => p.owner === "enemy")).toBe(false);
+    expect(combat.hp).toBe(combat.maxHp);
+
+    // 将敌机拉离巢穴超过 max(aggroRadiusPx * 1.5, 192) 时必须脱战并平滑回巢
+    const enemy = combat.enemies.get("fairy_border")!;
+    const farDist = Math.max(enemy.aggroRadiusPx * 1.5, 192) + 48;
+    enemy.wx = enemy.homeWx;
+    enemy.wy = enemy.homeWy + farDist;
+    enemy.aggroed = true;
+    const beforeReturnY = enemy.wy;
+
+    for (let i = 0; i < 30; i++) {
+      t += 30;
+      combat.update(
+        0.03,
+        t,
+        { wx: enemy.homeWx, wy: beforeReturnY + 24, dir: "up", character: "reimu", inShrine: false },
+        { isWorldPassable: () => true, isEntityVisible: () => true },
+      );
+    }
+    expect(enemy.leashing).toBe(true);
+    expect(enemy.aggroed).toBe(false);
+    expect(enemy.wy).toBeLessThan(beforeReturnY - 25);
     expect(combat.projectiles.some((p) => p.owner === "enemy")).toBe(false);
   });
 });
@@ -469,5 +534,67 @@ describe("Dedicated Touhou Vertical Boss STG Engine (C-6..C-9, AF-4)", () => {
       expect(snap.enemyBulletCount + snap.laserCount).toBeGreaterThan(0);
     }
     vi.restoreAllMocks();
+  });
+
+  it("honors explicit isSpellCard: false even when phase has a name and paces a 2-phase duel cleanly (R2-4)", () => {
+    const enc: EncounterDef = {
+      id: "enc_r2_4_nonspell",
+      bossName: "露米娅",
+      bossTitle: "宵暗的妖怪",
+      victoryFlag: "flag_r2_4_done",
+      phases: [
+        {
+          name: "非符·宵暗试探",
+          isSpellCard: false,
+          hp: 420,
+          durationSec: 35,
+          moveStyle: "center",
+          patterns: [{ type: "ring", count: 12, speed: 105, intervalMs: 700, color: "#ff5c8a" }],
+        },
+        {
+          name: "月符「月光」",
+          isSpellCard: true,
+          hp: 480,
+          durationSec: 40,
+          moveStyle: "center",
+          patterns: [{ type: "spiral", count: 4, speed: 110, intervalMs: 250, color: "#ffd166" }],
+        },
+      ],
+    };
+
+    expect(isPhaseSpellCard(enc.phases[0])).toBe(false);
+    expect(isPhaseSpellCard(enc.phases[1])).toBe(true);
+
+    const stg = new StgEngine(enc, "reimu");
+    const initSnap = stg.getSnapshot();
+    expect(initSnap.phaseIndex).toBe(0);
+    expect(initSnap.isSpellCard).toBe(false);
+    expect(initSnap.spellCutInActive).toBe(false);
+
+    // 持续聚焦射击直到击败非符 Phase 0，验证不触发符卡奖励且进入 Phase 1 时才触发宣言
+    stg.invulnTimer = 60;
+    stg.setInput({ shoot: true, focus: true });
+    let capturedAfterPhase0 = -1;
+    let phase1CutIn = false;
+
+    for (let i = 0; i < 1200 && stg.status === "playing"; i++) {
+      stg.playerX = stg.bossX;
+      stg.update(0.04);
+      const snap = stg.getSnapshot();
+      if (snap.phaseIndex === 1 && capturedAfterPhase0 === -1) {
+        capturedAfterPhase0 = snap.spellCardsCaptured;
+        phase1CutIn = snap.isSpellCard && snap.spellCutInActive;
+      }
+    }
+
+    expect(capturedAfterPhase0).toBe(0);
+    expect(phase1CutIn).toBe(true);
+    expect(stg.status).toBe("victory");
+    const res = stg.getResult();
+    expect(res.totalSpellCards).toBe(1);
+    expect(res.spellCardsCaptured).toBe(1);
+    // 平衡后的双阶段 Boss（420+480=900 HP）在连续满输出下应持续 ~15-25s，不会 5 秒内融化
+    expect(res.elapsedSec).toBeGreaterThanOrEqual(12);
+    expect(res.elapsedSec).toBeLessThanOrEqual(35);
   });
 });
