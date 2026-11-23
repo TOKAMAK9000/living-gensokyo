@@ -44,7 +44,18 @@ export interface CanvasDebugSnapshot {
   visibleEntityCount: number;
   inputBlocked: boolean;
   paused: boolean;
+  showingInteractBadge: boolean;
   overworldCombat: OverworldCombatSnapshot;
+}
+
+/** R4-2：输入被阻断或大地图暂停期间隐藏浮动 `[E] <Name>` 交互气泡，避免在弹窗/对话背后残留 */
+export function shouldRenderInteractBadge(
+  inputBlocked: boolean,
+  paused: boolean,
+  hasNearby: boolean,
+  isTalkingToTarget = false,
+): boolean {
+  return !inputBlocked && !paused && hasNearby && !isTalkingToTarget;
 }
 
 export interface AssetManifest {
@@ -485,6 +496,12 @@ export class GameCanvasEngine {
       visibleEntityCount,
       inputBlocked: this.inputBlocked,
       paused: this.paused,
+      showingInteractBadge: shouldRenderInteractBadge(
+        this.inputBlocked,
+        this.paused,
+        Boolean(this.nearbyEntity),
+        Boolean(this.nearbyEntity && this.talkingEntityId === this.nearbyEntity.entity.id),
+      ),
       overworldCombat: this.combat.getSnapshot(now, { wx: this.wx, wy: this.wy }),
     };
   }
@@ -1695,8 +1712,8 @@ export class GameCanvasEngine {
       ctx.fillText(isTrackedTarget ? "★" : completed ? "✓" : ent.marker, Math.round(ewx), badgeY + 6);
     }
 
-    // 4) 仅在靠近且未处于对话中时，在角色头顶轻浮简洁的 [E] 名字气泡（不与追踪标牌叠加）
-    if (isNear && this.talkingEntityId !== ent.id) {
+    // 4) 仅在靠近、未处于对话且未被弹窗/暂停阻断输入时，在角色头顶轻浮简洁的 [E] 名字气泡（R4-2）
+    if (shouldRenderInteractBadge(this.inputBlocked, this.paused, isNear, this.talkingEntityId === ent.id)) {
       const label = `[E] ${ent.name}`;
       ctx.font = "6px sans-serif";
       const tw = Math.max(36, ctx.measureText(label).width + 8);

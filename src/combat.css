@@ -388,20 +388,23 @@
 
 .stg-controls {
   margin-top: auto;
-  background: rgba(12, 8, 20, 0.68);
-  border: 1px solid rgba(228, 182, 92, 0.25);
-  padding: 9px 10px;
+  background: rgba(14, 9, 24, 0.84);
+  border: 1px solid rgba(228, 182, 92, 0.36);
+  padding: 10px 11px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  font-size: 11px;
-  color: var(--parchment-dim, #bfae94);
+  gap: 6px;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: #efe5d4;
+  -webkit-font-smoothing: antialiased;
 }
 
 .stg-controls-title {
   color: var(--gold, #e4b65c);
   font-weight: 700;
-  font-size: 11.5px;
+  font-size: 13px;
   margin-bottom: 2px;
 }
 
@@ -409,16 +412,18 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
 .stg-control-row kbd {
   font-family: var(--font-mono, monospace);
-  font-size: 10px;
-  padding: 1px 5px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(228, 182, 92, 0.45);
-  color: #ffe399;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  background: rgba(255, 255, 255, 0.13);
+  border: 1px solid rgba(228, 182, 92, 0.58);
+  color: #fff0b8;
+  white-space: nowrap;
 }
 
 /* 胜负结算弹层 */
