@@ -16,7 +16,15 @@ import {
 import { resolveQuestTarget } from "../../shared/world/questLink";
 import type { DialogueTurn } from "./DialogueBox";
 
-export type JournalTab = "story" | "mechanics" | "clues" | "inventory" | "dialogue";
+export type JournalTab = "story" | "override" | "mechanics" | "clues" | "inventory" | "dialogue";
+
+export const UNTRACKED_QUEST_ID = "__untracked__";
+
+export type QuestStepWithProvenance = QuestStep & {
+  sourceNpcId?: string;
+  sourceNpcName?: string;
+  discoveredVia?: "npc_dialogue" | "rendezvous";
+};
 
 const TRACK_META: Record<"main" | "side" | "rumor", { label: string; short: string; color: string }> = {
   main: { label: "主线", short: "主", color: "var(--gold)" },
@@ -24,35 +32,61 @@ const TRACK_META: Record<"main" | "side" | "rumor", { label: string; short: stri
   rumor: { label: "传闻", short: "闻", color: "#d7a6ff" },
 };
 
+export function isRendezvousQuest(step: QuestStepWithProvenance): boolean {
+  return step.group === "人物约定" || step.discoveredVia === "rendezvous" || step.id.startsWith("rendezvous_");
+}
+
+export function formatQuestCategoryLabel(step: QuestStepWithProvenance): string {
+  if (isRendezvousQuest(step)) return "人物约定";
+  return TRACK_META[step.track ?? "main"].label;
+}
+
 /**
- * 判断一条任务步骤是否已对玩家渐进显现：
- * - 若声明了 unlockIfFlag / unlockIfAnyFlag，须满足对应条件；
- * - 若主线里存在多条未声明 unlockIfFlag 的连续未完成步骤，仅显现当前这一步（不剧透后续节点），
- *   而所有已解锁的支线/传闻保持多线并行可见。
+ * 判断任务步骤是否已对玩家显现（BotW 式 NPC 对话发现机制 B-1 / B-2）：
+ * - 当传入 `discoveredQuestIds` 时：严格仅展示已通过 NPC 对话（`activate_quest` / `move_npc`）
+ *   发现的任务或人物约定，确保开局（即使 Director 已写入 story.questChain）严格为 0 任务。
+ * - 当未传 `discoveredQuestIds` 时（兼容旧单测）：沿用渐进解锁规则。
  */
 export function partitionVisibleQuests(
-  steps: QuestStep[],
+  steps: QuestStepWithProvenance[],
   flags: Record<string, boolean>,
-): { active: QuestStep[]; completed: QuestStep[] } {
-  const completed: QuestStep[] = [];
-  const active: QuestStep[] = [];
+  discoveredQuestIds?: ReadonlySet<string> | readonly string[],
+): { active: QuestStepWithProvenance[]; completed: QuestStepWithProvenance[] } {
+  const completed: QuestStepWithProvenance[] = [];
+  const active: QuestStepWithProvenance[] = [];
+  const hasDiscoveryFilter = discoveredQuestIds !== undefined;
+  const discoveredSet = hasDiscoveryFilter
+    ? (discoveredQuestIds instanceof Set ? discoveredQuestIds : new Set(discoveredQuestIds))
+    : null;
   let sawOpenUnconditionalMain = false;
 
   for (const step of steps) {
+    if (discoveredSet) {
+      const isDiscovered =
+        discoveredSet.has(step.id) ||
+        step.discoveredVia === "npc_dialogue" ||
+        step.discoveredVia === "rendezvous" ||
+        isRendezvousQuest(step);
+      if (!isDiscovered) continue;
+    }
+
     const done = Boolean(flags[step.completeFlag]);
     if (done) {
       completed.push(step);
       continue;
     }
-    if (step.unlockIfFlag && !flags[step.unlockIfFlag]) continue;
-    if (step.unlockIfAnyFlag && step.unlockIfAnyFlag.length > 0 && !step.unlockIfAnyFlag.some((f) => Boolean(flags[f]))) {
-      continue;
-    }
-    const track = step.track ?? "main";
-    const hasExplicitUnlock = Boolean(step.unlockIfFlag || (step.unlockIfAnyFlag && step.unlockIfAnyFlag.length > 0));
-    if (track === "main" && !hasExplicitUnlock) {
-      if (sawOpenUnconditionalMain) continue;
-      sawOpenUnconditionalMain = true;
+
+    if (!discoveredSet) {
+      if (step.unlockIfFlag && !flags[step.unlockIfFlag]) continue;
+      if (step.unlockIfAnyFlag && step.unlockIfAnyFlag.length > 0 && !step.unlockIfAnyFlag.some((f) => Boolean(flags[f]))) {
+        continue;
+      }
+      const track = step.track ?? "main";
+      const hasExplicitUnlock = Boolean(step.unlockIfFlag || (step.unlockIfAnyFlag && step.unlockIfAnyFlag.length > 0));
+      if (track === "main" && !hasExplicitUnlock) {
+        if (sawOpenUnconditionalMain) continue;
+        sawOpenUnconditionalMain = true;
+      }
     }
     active.push(step);
   }
@@ -60,17 +94,19 @@ export function partitionVisibleQuests(
 }
 
 export function pickTrackedQuestStep(
-  steps: QuestStep[],
+  steps: QuestStepWithProvenance[],
   flags: Record<string, boolean>,
   pinnedId: string | null,
-): QuestStep | null {
-  const { active } = partitionVisibleQuests(steps, flags);
+  discoveredQuestIds?: ReadonlySet<string> | readonly string[],
+): QuestStepWithProvenance | null {
+  if (pinnedId === UNTRACKED_QUEST_ID) return null;
+  const { active } = partitionVisibleQuests(steps, flags, discoveredQuestIds);
   if (active.length === 0) return null;
   if (pinnedId) {
     const found = active.find((s) => s.id === pinnedId);
     if (found) return found;
   }
-  return active.find((s) => (s.track ?? "main") === "main") ?? active[0];
+  return active.find((s) => (s.track ?? "main") === "main" && !isRendezvousQuest(s)) ?? active[0];
 }
 
 export function formatChunkDirection(fromCx: number, fromCy: number, targetChunk: [number, number]): string {
@@ -104,6 +140,12 @@ export interface OverrideSectionContext {
   inventory: ItemDef[];
   clues: ClueDef[];
   story: StoryData | null;
+  dynamicQuests?: QuestStepWithProvenance[];
+  discoveredQuestIds?: string[];
+  chunks?: Record<string, ChunkData>;
+  regions?: RegionsData | null;
+  departedEntityIds?: string[];
+  playerCoord?: { cx: number; cy: number; tx: number; ty: number };
   flags: Record<string, boolean>;
   onExecuteMechanicAction: (act: MechanicActionDef) => void;
 }
@@ -210,21 +252,37 @@ export function renderPanelSections(sections: UIPanelSection[], ctx: OverrideSec
         </div>
       );
     }
-    if (sec.kind === "quest_radar" && ctx.story?.questChain?.length) {
-      const { active, completed } = partitionVisibleQuests(ctx.story.questChain, ctx.flags);
+    if (sec.kind === "quest_radar") {
+      const merged = mergeQuestSteps(ctx.story?.questChain, ctx.dynamicQuests);
+      const { active, completed } = partitionVisibleQuests(merged, ctx.flags, ctx.discoveredQuestIds ?? []);
       const visible = [...active, ...completed];
+      if (visible.length === 0) {
+        return (
+          <div key={sIdx} style={{ marginBottom: 10 }}>
+            <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title ?? "探索目标"}：</div>
+            <div style={{ fontSize: 12, color: "var(--parchment-dim)" }}>暂无已发现目标，与幻想乡的人物交谈以收集线索。</div>
+          </div>
+        );
+      }
+      const depSet = new Set(ctx.departedEntityIds ?? []);
       return (
         <div key={sIdx} style={{ marginBottom: 10 }}>
           <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title ?? "探索目标"}：</div>
-          {visible.map((q) => (
-            <div key={q.id} className={`trace-item ${ctx.flags[q.completeFlag] ? "ok" : "run"}`}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <b>{q.targetName} ({q.targetChunk[0]},{q.targetChunk[1]})</b>
-                <span>{ctx.flags[q.completeFlag] ? "✔" : "○"}</span>
+          {visible.map((q) => {
+            const resolved = resolveQuestTarget(q, ctx.chunks ?? {}, ctx.regions ?? null, ctx.flags, depSet);
+            const dirText = ctx.playerCoord
+              ? formatChunkDirection(ctx.playerCoord.cx, ctx.playerCoord.cy, resolved.chunk)
+              : null;
+            return (
+              <div key={q.id} className={`trace-item ${ctx.flags[q.completeFlag] ? "ok" : "run"}`}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                  <b>{resolved.displayTargetName} ({resolved.chunk[0]},{resolved.chunk[1]})</b>
+                  <span>{ctx.flags[q.completeFlag] ? "✔" : (dirText ?? "○")}</span>
+                </div>
+                <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{q.description}</div>
               </div>
-              <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{q.description}</div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       );
     }
@@ -233,10 +291,10 @@ export function renderPanelSections(sections: UIPanelSection[], ctx: OverrideSec
 }
 
 export function mergeQuestSteps(
-  storySteps: QuestStep[] | undefined,
-  dynamicSteps: QuestStep[] | undefined,
-): QuestStep[] {
-  const out: QuestStep[] = [];
+  storySteps: QuestStepWithProvenance[] | undefined,
+  dynamicSteps: QuestStepWithProvenance[] | undefined,
+): QuestStepWithProvenance[] {
+  const out: QuestStepWithProvenance[] = [];
   const seen = new Set<string>();
   for (const s of [...(storySteps ?? []), ...(dynamicSteps ?? [])]) {
     if (!s || seen.has(s.id)) continue;
@@ -248,7 +306,8 @@ export function mergeQuestSteps(
 
 export interface QuestTrackerCardProps {
   story: StoryData | null;
-  dynamicQuests?: QuestStep[];
+  dynamicQuests?: QuestStepWithProvenance[];
+  discoveredQuestIds?: string[];
   chunks?: Record<string, ChunkData>;
   regions?: RegionsData | null;
   departedEntityIds?: string[];
@@ -256,6 +315,7 @@ export interface QuestTrackerCardProps {
   playerCoord: { cx: number; cy: number; tx: number; ty: number };
   pinnedQuestId: string | null;
   onPinQuest: (id: string) => void;
+  onUntrackQuest?: () => void;
   compiledMechanics: Record<string, MechanicDef>;
   compiledPanels: Record<string, UIPanelDef>;
   onOpenJournal: (tab?: JournalTab) => void;
@@ -263,76 +323,67 @@ export interface QuestTrackerCardProps {
 
 export function QuestTrackerCard(props: QuestTrackerCardProps) {
   const {
-    story, dynamicQuests, chunks = {}, regions = null, departedEntityIds = [],
-    flags, playerCoord, pinnedQuestId, onPinQuest,
-    compiledMechanics, compiledPanels, onOpenJournal,
+    story, dynamicQuests, discoveredQuestIds = [], chunks = {}, regions = null, departedEntityIds = [],
+    flags, playerCoord, pinnedQuestId, onUntrackQuest,
+    onOpenJournal,
   } = props;
   const [collapsed, setCollapsed] = useState(false);
 
-  const questOverridePanel = Object.values(compiledPanels).find((p) => p.overrideSlot === "quests") ?? null;
   const questChain = mergeQuestSteps(story?.questChain, dynamicQuests);
-  const mechanicCount = Object.keys(compiledMechanics).length;
+  const departedSet = new Set(departedEntityIds);
+  const { active } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
+  const activeStep = pickTrackedQuestStep(questChain, flags, pinnedQuestId, discoveredQuestIds);
 
-  // 若 Director 尚未规划且无覆写/机制，安静不渲染空壳（遵守 SEED_SCOPE.md 第 6 节）
-  if (questChain.length === 0 && !questOverridePanel && mechanicCount === 0) {
+  // B-1 / B-4：0 个已发现进行中任务时，左上角仅保留地名，绝不渲染空任务框或剧透任务！
+  if (active.length === 0) {
     return null;
   }
 
-  const departedSet = new Set(departedEntityIds);
-  const { active, completed } = partitionVisibleQuests(questChain, flags);
-  const activeStep = pickTrackedQuestStep(questChain, flags, pinnedQuestId);
-  const resolvedActive = activeStep
-    ? resolveQuestTarget(activeStep, chunks, regions, flags, departedSet)
-    : null;
-  const allCompleted = questChain.length > 0 && active.length === 0 && completed.length > 0;
-  const activeDirShort = activeStep && resolvedActive
-    ? formatShortDirection(playerCoord.cx, playerCoord.cy, resolvedActive.chunk)
-    : null;
-
-  // 若暂无进行中任务（全部完成或仅有自定义机制/面板），保持极简 1 行入口
-  if (active.length === 0) {
+  // 玩家主动取消追踪（纯自由探索态）：仅显示一行极简轻提示入口
+  if (!activeStep) {
     return (
       <button
         type="button"
         className="hud-quest-line"
-        title="打开手账 [J]"
-        onClick={() => onOpenJournal(questChain.length === 0 && !questOverridePanel && mechanicCount > 0 ? "mechanics" : "story")}
+        data-testid="hud-quest-untracked"
+        title="已暂停追踪，自由探索中（点击打开手账 [J] 重新选择目标）"
+        onClick={() => onOpenJournal("story")}
       >
-        {allCompleted ? (
-          <>
-            <span className="hud-quest-diamond" style={{ color: "var(--jade)" }}>✦</span>
-            <span className="hud-quest-title">自由探索中</span>
-          </>
-        ) : questOverridePanel ? (
-          <>
-            <span className="hud-quest-diamond">◆</span>
-            <span className="hud-quest-title">{questOverridePanel.title}</span>
-          </>
-        ) : (
-          <>
-            <span className="hud-quest-diamond">✦</span>
-            <span className="hud-quest-title">手账 · 机制 {mechanicCount}</span>
-          </>
-        )}
+        <span className="hud-quest-diamond" style={{ color: "var(--jade)" }}>◇</span>
+        <span className="hud-quest-title">自由探索中</span>
+        <span className="hud-quest-count">手账 {active.length}</span>
       </button>
     );
   }
 
+  const resolvedActive = resolveQuestTarget(activeStep, chunks, regions, flags, departedSet);
+  const activeDirShort = formatShortDirection(playerCoord.cx, playerCoord.cy, resolvedActive.chunk);
+  const activeDirLong = formatChunkDirection(playerCoord.cx, playerCoord.cy, resolvedActive.chunk);
+  const isRendezvous = isRendezvousQuest(activeStep);
+  const tm = TRACK_META[activeStep.track ?? "main"];
+  const badgeText = isRendezvous ? "约" : tm.short;
+  const badgeColor = isRendezvous ? "#7ee8fa" : tm.color;
+  const targetRegionName = activeStep.targetRegion
+    ? regions?.regions.find((r) => r.id === activeStep.targetRegion)?.name
+    : undefined;
+  const targetDisplay =
+    resolvedActive.displayTargetName && targetRegionName && !resolvedActive.displayTargetName.includes(targetRegionName)
+      ? `${resolvedActive.displayTargetName} · ${targetRegionName}`
+      : resolvedActive.displayTargetName || targetRegionName || `(${resolvedActive.chunk[0]},${resolvedActive.chunk[1]})`;
+
   // 折叠态：单行展示当前追踪任务 + 展开箭头
-  if (collapsed && activeStep) {
+  if (collapsed) {
     return (
-      <div className="hud-quest-collapsed-row">
+      <div className="hud-quest-collapsed-row" data-testid="hud-quest-card" data-quest-id={activeStep.id}>
         <button
           type="button"
           className="hud-quest-line"
-          title="展开任务看板"
+          title="展开当前追踪目标"
           onClick={() => setCollapsed(false)}
         >
-          <span className="hud-quest-diamond" style={{ color: TRACK_META[activeStep.track ?? "main"].color }}>▸</span>
+          <span className="hud-quest-diamond" style={{ color: badgeColor }}>▸</span>
           <span className="hud-quest-title">{activeStep.title}</span>
-          {activeDirShort && (
-            <span className="hud-quest-dir">{activeDirShort}</span>
-          )}
+          <span className="hud-quest-dir">{activeDirShort}</span>
           {active.length > 1 && (
             <span className="hud-quest-count">+{active.length - 1}</span>
           )}
@@ -341,25 +392,43 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
     );
   }
 
+  // B-4：BotW 式单任务精简追踪卡（最多只展示 1 条当前追踪目标，绝不在画面堆砌多任务墙）
   return (
-    <div className="quest-board" aria-label="任务看板">
-      <div className="quest-board-head">
-        <span className="quest-board-label">
-          任务{active.length > 1 ? ` (${active.length})` : ""}
+    <div className="quest-pin-card" aria-label="当前追踪目标" data-testid="hud-quest-card" data-quest-id={activeStep.id}>
+      <div className="quest-pin-top">
+        <span className="quest-board-badge" style={{ color: badgeColor, borderColor: badgeColor }}>
+          {badgeText}
+        </span>
+        <span
+          className="quest-pin-title"
+          title="打开幻想乡手账 [J]"
+          onClick={() => onOpenJournal("story")}
+        >
+          {activeStep.title}
         </span>
         <div className="quest-board-actions">
           <button
             type="button"
             className="quest-board-icon-btn"
-            title="打开手账 [J]"
+            title={active.length > 1 ? `打开手账查看全部 ${active.length} 条记录 [J]` : "打开手账 [J]"}
             onClick={() => onOpenJournal("story")}
           >
-            详
+            {active.length > 1 ? `J+${active.length - 1}` : "J"}
           </button>
+          {onUntrackQuest && (
+            <button
+              type="button"
+              className="quest-board-icon-btn"
+              title="取消追踪（自由探索）"
+              onClick={onUntrackQuest}
+            >
+              ×
+            </button>
+          )}
           <button
             type="button"
             className="quest-board-icon-btn"
-            title="收起看板"
+            title="收起追踪卡"
             onClick={() => setCollapsed(true)}
           >
             ▾
@@ -367,64 +436,30 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
         </div>
       </div>
 
-      <div className="quest-board-list">
-        {active.map((step) => {
-          const isTracked = activeStep?.id === step.id;
-          const isRendezvous = step.group === "人物约定";
-          const tm = TRACK_META[step.track ?? "main"];
-          const badgeText = isRendezvous ? "约" : tm.short;
-          const badgeColor = isRendezvous ? "#7ee8fa" : tm.color;
-          const resolved = resolveQuestTarget(step, chunks, regions, flags, departedSet);
-          const dirShort = formatShortDirection(playerCoord.cx, playerCoord.cy, resolved.chunk);
-          const dirLong = formatChunkDirection(playerCoord.cx, playerCoord.cy, resolved.chunk);
-          const targetRegionName = step.targetRegion
-            ? regions?.regions.find((r) => r.id === step.targetRegion)?.name
-            : undefined;
-          const targetDisplay =
-            resolved.displayTargetName && targetRegionName && !resolved.displayTargetName.includes(targetRegionName)
-              ? `${resolved.displayTargetName} · ${targetRegionName}`
-              : resolved.displayTargetName || targetRegionName || `(${resolved.chunk[0]},${resolved.chunk[1]})`;
-
-          return (
-            <button
-              key={step.id}
-              type="button"
-              className={`quest-board-item ${isTracked ? "tracked" : ""}`}
-              title={isTracked ? "当前追踪目标（点击手账查看详情）" : "点击切换小地图与指引到此任务"}
-              onClick={() => onPinQuest(step.id)}
-            >
-              <div className="quest-board-row">
-                <span className="quest-board-cursor">{isTracked ? "▶" : "·"}</span>
-                <span
-                  className="quest-board-badge"
-                  style={{ color: badgeColor, borderColor: badgeColor }}
-                >
-                  {badgeText}
-                </span>
-                <span className="quest-board-title">{step.title}</span>
-                <span className="quest-board-dir">{dirShort}</span>
-              </div>
-              {isTracked && (
-                <div className="quest-board-sub">
-                  <span>→ {targetDisplay}</span>
-                  <span>{dirLong}</span>
-                </div>
-              )}
-            </button>
-          );
-        })}
+      <div className="quest-pin-meta">
+        <span className="quest-pin-target">→ {targetDisplay}</span>
+        <span className="quest-pin-dir">🧭 {activeDirLong}</span>
       </div>
+
+      {activeStep.sourceNpcName && (
+        <div className="quest-pin-giver">来源：{activeStep.sourceNpcName}</div>
+      )}
     </div>
   );
 }
 
 export interface GensokyoJournalDrawerProps {
   story: StoryData | null;
-  dynamicQuests?: QuestStep[];
+  dynamicQuests?: QuestStepWithProvenance[];
+  discoveredQuestIds?: string[];
+  chunks?: Record<string, ChunkData>;
+  regions?: RegionsData | null;
+  departedEntityIds?: string[];
   flags: Record<string, boolean>;
   playerCoord: { cx: number; cy: number; tx: number; ty: number };
   pinnedQuestId: string | null;
   onPinQuest: (id: string) => void;
+  onUntrackQuest?: () => void;
   inventory: ItemDef[];
   clues: ClueDef[];
   dialogueLog: DialogueTurn[];
@@ -447,7 +482,8 @@ const ITEM_KIND_LABEL: Record<ItemDef["kind"], string> = {
 
 export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
   const {
-    story, dynamicQuests, flags, playerCoord, pinnedQuestId, onPinQuest, inventory, clues, dialogueLog,
+    story, dynamicQuests, discoveredQuestIds = [], chunks = {}, regions = null, departedEntityIds = [],
+    flags, playerCoord, pinnedQuestId, onPinQuest, onUntrackQuest, inventory, clues, dialogueLog,
     compiledMechanics, compiledPanels, gaugeValues,
     activeTab, onChangeTab, onClose, onExecuteMechanicAction, onOpenSource,
   } = props;
@@ -464,18 +500,85 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
   const questOverridePanel = Object.values(compiledPanels).find((p) => p.overrideSlot === "quests") ?? null;
   const mechanicsList = Object.values(compiledMechanics);
   const questChain = mergeQuestSteps(story?.questChain, dynamicQuests);
-  const { active: activeQuests, completed: completedQuests } = partitionVisibleQuests(questChain, flags);
-  const trackedStep = pickTrackedQuestStep(questChain, flags, pinnedQuestId);
+  const departedSet = new Set(departedEntityIds);
+  const { active: activeQuests, completed: completedQuests } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
+  const trackedStep = pickTrackedQuestStep(questChain, flags, pinnedQuestId, discoveredQuestIds);
+
+  // B-5：BotW 式分组（主线 / 支线与传闻 / 人物约定 / 已完成）
+  const mainQuests = activeQuests.filter((q) => !isRendezvousQuest(q) && (q.track ?? "main") === "main");
+  const sideAndRumorQuests = activeQuests.filter((q) => !isRendezvousQuest(q) && (q.track ?? "main") !== "main");
+  const rendezvousQuests = activeQuests.filter((q) => isRendezvousQuest(q));
+
+  const effectiveTab: JournalTab = activeTab === "override" && !questOverridePanel ? "story" : activeTab;
+
+  const renderActiveQuestCard = (step: QuestStepWithProvenance) => {
+    const isTracked = trackedStep?.id === step.id;
+    const isRend = isRendezvousQuest(step);
+    const tm = TRACK_META[step.track ?? "main"];
+    const tagLabel = isRend ? "约定" : tm.label;
+    const tagColor = isRend ? "#7ee8fa" : tm.color;
+    // A-3：统一经由 resolveQuestTarget 解析真实坐标与方向
+    const resolved = resolveQuestTarget(step, chunks, regions, flags, departedSet);
+    const dirLong = formatChunkDirection(playerCoord.cx, playerCoord.cy, resolved.chunk);
+    return (
+      <div
+        key={step.id}
+        className={`trace-item journal-quest-card ${isTracked ? "run" : ""}`}
+        onClick={() => {
+          if (isTracked && onUntrackQuest) onUntrackQuest();
+          else onPinQuest(step.id);
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 10, padding: "1px 5px", border: `1px solid ${tagColor}`, color: tagColor, borderRadius: 3 }}>
+              {tagLabel}
+            </span>
+            <b style={{ color: isTracked ? "var(--gold)" : "var(--parchment)" }}>
+              {isTracked ? "★ " : ""}{step.title}
+            </b>
+          </div>
+          <span className={`journal-track-pill ${isTracked ? "active" : ""}`}>
+            {isTracked ? "追踪中 · 取消" : "追踪"}
+          </span>
+        </div>
+        {step.sourceNpcName && (
+          <div style={{ fontSize: 11, color: "#f6d583", marginTop: 3 }}>
+            来源：{step.sourceNpcName}
+          </div>
+        )}
+        {step.description && (
+          <div style={{ color: "var(--parchment-dim)", marginTop: 3, lineHeight: 1.45 }}>{step.description}</div>
+        )}
+        {step.hint && (
+          <div style={{ color: "var(--parchment)", marginTop: 3, fontSize: 11.5 }}>{step.hint}</div>
+        )}
+        <div className="journal-quest-meta">
+          <span>目标：{resolved.displayTargetName} ({resolved.chunk[0]},{resolved.chunk[1]})</span>
+          <span style={{ whiteSpace: "nowrap", color: isTracked ? "var(--gold)" : "var(--parchment-dim)" }}>
+            🧭 {dirLong}
+          </span>
+        </div>
+      </div>
+    );
+  };
 
   return (
-    <div className="pixel-panel hud-drawer journal-drawer">
+    <div className="pixel-panel hud-drawer journal-drawer" data-testid="journal-drawer">
       <div className="journal-header">
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <span style={{ fontWeight: 700, color: "var(--gold)", fontSize: 15 }}>
-            {questOverridePanel ? questOverridePanel.title : "幻想乡手账"}
+            幻想乡手账
           </span>
-          {questOverridePanel && (
-            <span className="tag-pill" style={{ margin: 0, fontSize: 10.5 }}>🤖 Agent 覆写</span>
+          {trackedStep && onUntrackQuest && (
+            <button
+              type="button"
+              className="pixel-btn"
+              style={{ padding: "1px 7px", fontSize: 10.5 }}
+              onClick={onUntrackQuest}
+            >
+              取消追踪
+            </button>
           )}
         </div>
         <button className="pixel-btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={onClose}>
@@ -483,170 +586,166 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
         </button>
       </div>
 
-      {/* 若 Agent 通过 ui/*.ui.ts 声明 overrideSlot: "quests"，优先展示其覆写内容 */}
-      {questOverridePanel && (
-        <div className="journal-override-box">
-          {questOverridePanel.subtitle && (
-            <div style={{ fontSize: 11.5, color: "var(--parchment-dim)", marginBottom: 6 }}>
-              {questOverridePanel.subtitle}
-            </div>
-          )}
-          {renderPanelSections(questOverridePanel.sections, {
-            panel: questOverridePanel,
-            compiledMechanics,
-            gaugeValues,
-            inventory,
-            clues,
-            story,
-            flags,
-            onExecuteMechanicAction,
-          })}
-          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 4 }}>
-            <button
-              className="pixel-btn"
-              style={{ fontSize: 11, padding: "3px 8px" }}
-              onClick={() => onOpenSource(`ui/${questOverridePanel.id}.ui.ts`)}
-            >
-              查看覆写源码 (ui/{questOverridePanel.id}.ui.ts)
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* 4 个简洁页签 */}
+      {/* B-7：Agent overrideSlot: "quests" 收纳进独立页签，绝不常驻压在页签上方挤掉对话历史 */}
       <div className="journal-tabs">
         <button
-          className={`pixel-btn journal-tab-btn ${activeTab === "story" ? "primary" : ""}`}
+          className={`pixel-btn journal-tab-btn ${effectiveTab === "story" ? "primary" : ""}`}
           onClick={() => onChangeTab("story")}
         >
-          主线与目标
+          冒险手账{activeQuests.length > 0 ? ` (${activeQuests.length})` : ""}
         </button>
+        {questOverridePanel && (
+          <button
+            className={`pixel-btn journal-tab-btn ${effectiveTab === "override" ? "primary" : ""}`}
+            onClick={() => onChangeTab("override")}
+            title={questOverridePanel.title}
+          >
+            🤖 {(questOverridePanel.buttonLabel || questOverridePanel.title).slice(0, 6)}
+          </button>
+        )}
         <button
-          className={`pixel-btn journal-tab-btn ${activeTab === "mechanics" ? "primary" : ""}`}
+          className={`pixel-btn journal-tab-btn ${effectiveTab === "mechanics" ? "primary" : ""}`}
           onClick={() => onChangeTab("mechanics")}
         >
-          机制与规则{mechanicsList.length > 0 ? ` (${mechanicsList.length})` : ""}
+          机制{mechanicsList.length > 0 ? ` (${mechanicsList.length})` : ""}
         </button>
         <button
-          className={`pixel-btn journal-tab-btn ${activeTab === "clues" ? "primary" : ""}`}
+          className={`pixel-btn journal-tab-btn ${effectiveTab === "clues" ? "primary" : ""}`}
           onClick={() => onChangeTab("clues")}
         >
-          调查线索{clues.length > 0 ? ` (${clues.length})` : ""}
+          线索{clues.length > 0 ? ` (${clues.length})` : ""}
         </button>
         <button
-          className={`pixel-btn journal-tab-btn ${activeTab === "inventory" ? "primary" : ""}`}
+          className={`pixel-btn journal-tab-btn ${effectiveTab === "inventory" ? "primary" : ""}`}
           onClick={() => onChangeTab("inventory")}
         >
-          行囊物品{inventory.length > 0 ? ` (${inventory.length})` : ""}
+          行囊{inventory.length > 0 ? ` (${inventory.length})` : ""}
         </button>
         <button
-          className={`pixel-btn journal-tab-btn ${activeTab === "dialogue" ? "primary" : ""}`}
+          className={`pixel-btn journal-tab-btn ${effectiveTab === "dialogue" ? "primary" : ""}`}
           onClick={() => onChangeTab("dialogue")}
         >
           对话历史{spokenCount > 0 ? ` (${spokenCount})` : ""}
         </button>
       </div>
 
-      {/* Tab 1: 主线与目标 */}
-      {activeTab === "story" && (
-        <div className="journal-tab-body">
-          {story ? (
-            <>
-              <div className="trace-item run" style={{ marginBottom: 8 }}>
-                <div style={{ fontWeight: 700, color: "var(--gold)", fontSize: 13.5 }}>{story.title}</div>
-                {story.premise && (
-                  <div style={{ color: "var(--parchment)", marginTop: 4, lineHeight: 1.55 }}>{story.premise}</div>
-                )}
+      {/* B-7 独立页签：Agent overrideSlot: "quests" 覆写面板 */}
+      {effectiveTab === "override" && questOverridePanel && (
+        <div className="journal-tab-body" data-testid="journal-override-tab">
+          <div className="journal-override-box">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 4 }}>
+              <span style={{ fontWeight: 700, color: "var(--gold)", fontSize: 13.5 }}>{questOverridePanel.title}</span>
+              <span className="tag-pill" style={{ margin: 0, fontSize: 10 }}>🤖 Agent 覆写</span>
+            </div>
+            {questOverridePanel.subtitle && (
+              <div style={{ fontSize: 11.5, color: "var(--parchment-dim)", marginBottom: 6 }}>
+                {questOverridePanel.subtitle}
               </div>
-              {activeQuests.length > 0 || completedQuests.length > 0 ? (
-                <div>
-                  {activeQuests.length > 0 && (
-                    <div style={{ marginBottom: 10 }}>
-                      <div style={{ fontSize: 11.5, color: "var(--parchment-dim)", marginBottom: 5 }}>
-                        进行中（点击可切换小地图追踪）：
-                      </div>
-                      {activeQuests.map((step) => {
-                        const isTracked = trackedStep?.id === step.id;
-                        const tm = TRACK_META[step.track ?? "main"];
-                        return (
-                          <div
-                            key={step.id}
-                            className={`trace-item ${isTracked ? "run" : ""}`}
-                            style={{ cursor: "pointer" }}
-                            onClick={() => onPinQuest(step.id)}
-                          >
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 6 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                                <span style={{ fontSize: 10, padding: "1px 5px", border: `1px solid ${tm.color}`, color: tm.color, borderRadius: 3 }}>
-                                  {tm.label}
-                                </span>
-                                <b style={{ color: isTracked ? "var(--gold)" : "var(--parchment)" }}>
-                                  {isTracked ? "▶ " : ""}{step.title}
-                                </b>
-                                {step.group && (
-                                  <span style={{ fontSize: 10.5, color: "var(--parchment-dim)" }}>· {step.group}</span>
-                                )}
-                              </div>
-                              <span style={{ fontSize: 10.5, color: "var(--parchment-dim)", whiteSpace: "nowrap" }}>
-                                ({step.targetChunk[0]},{step.targetChunk[1]})
-                              </span>
-                            </div>
-                            {step.description && (
-                              <div style={{ color: "var(--parchment-dim)", marginTop: 3, lineHeight: 1.45 }}>{step.description}</div>
-                            )}
-                            <div style={{ display: "flex", justifyContent: "space-between", gap: 6, marginTop: 4, fontSize: 11, color: isTracked ? "var(--gold)" : "var(--parchment-dim)" }}>
-                              <span>{step.hint}</span>
-                              <span style={{ whiteSpace: "nowrap" }}>
-                                🧭 {formatChunkDirection(playerCoord.cx, playerCoord.cy, step.targetChunk)}
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {completedQuests.length > 0 && (
-                    <div>
-                      <div style={{ fontSize: 11.5, color: "var(--parchment-dim)", marginBottom: 5 }}>
-                        已完成（{completedQuests.length}）：
-                      </div>
-                      {completedQuests.map((step) => {
-                        const tm = TRACK_META[step.track ?? "main"];
-                        return (
-                          <div key={step.id} className="trace-item ok" style={{ opacity: 0.78 }}>
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 6 }}>
-                              <b style={{ color: "var(--jade)" }}>
-                                ✔ [{tm.label}] {step.title}
-                              </b>
-                              <span style={{ fontSize: 10.5, color: "var(--parchment-dim)", whiteSpace: "nowrap" }}>
-                                ({step.targetChunk[0]},{step.targetChunk[1]})
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                story.chapters?.slice(0, 1).map((ch) => (
-                  <div key={ch.id} className="trace-item">
-                    <div><b>{ch.title}</b></div>
-                    <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{ch.summary}</div>
+            )}
+            {renderPanelSections(questOverridePanel.sections, {
+              panel: questOverridePanel,
+              compiledMechanics,
+              gaugeValues,
+              inventory,
+              clues,
+              story,
+              dynamicQuests,
+              discoveredQuestIds,
+              chunks,
+              regions,
+              departedEntityIds,
+              playerCoord,
+              flags,
+              onExecuteMechanicAction,
+            })}
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+              <button
+                className="pixel-btn"
+                style={{ fontSize: 11, padding: "3px 8px" }}
+                onClick={() => onOpenSource(`ui/${questOverridePanel.id}.ui.ts`)}
+              >
+                查看覆写源码 (ui/{questOverridePanel.id}.ui.ts)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Tab 1: BotW 冒险手账（主线 / 支线与传闻 / 人物约定 / 已完成） */}
+      {effectiveTab === "story" && (
+        <div className="journal-tab-body" data-testid="journal-story-tab">
+          {activeQuests.length === 0 && completedQuests.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "var(--parchment-dim)", padding: "14px 6px", lineHeight: 1.7 }}>
+              手账尚为空白。在幻想乡自由漫步并与相遇之人交谈，委托、传闻与人物约定会自动收录于此。
+            </div>
+          ) : (
+            <>
+              {mainQuests.length > 0 && (
+                <div className="journal-group">
+                  <div className="journal-group-title">
+                    <span>主线</span>
+                    <span>{mainQuests.length}</span>
                   </div>
-                ))
+                  {mainQuests.map(renderActiveQuestCard)}
+                </div>
+              )}
+
+              {sideAndRumorQuests.length > 0 && (
+                <div className="journal-group">
+                  <div className="journal-group-title">
+                    <span>支线与传闻</span>
+                    <span>{sideAndRumorQuests.length}</span>
+                  </div>
+                  {sideAndRumorQuests.map(renderActiveQuestCard)}
+                </div>
+              )}
+
+              {rendezvousQuests.length > 0 && (
+                <div className="journal-group">
+                  <div className="journal-group-title">
+                    <span>人物约定</span>
+                    <span>{rendezvousQuests.length}</span>
+                  </div>
+                  {rendezvousQuests.map(renderActiveQuestCard)}
+                </div>
+              )}
+
+              {completedQuests.length > 0 && (
+                <div className="journal-group">
+                  <div className="journal-group-title" style={{ color: "var(--jade)" }}>
+                    <span>已完成</span>
+                    <span>{completedQuests.length}</span>
+                  </div>
+                  {completedQuests.map((step) => {
+                    const resolved = resolveQuestTarget(step, chunks, regions, flags, departedSet);
+                    const cat = formatQuestCategoryLabel(step);
+                    return (
+                      <div key={step.id} className="trace-item ok" style={{ opacity: 0.78 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 6 }}>
+                          <b style={{ color: "var(--jade)" }}>
+                            ✔ [{cat}] {step.title}
+                          </b>
+                          <span style={{ fontSize: 10.5, color: "var(--parchment-dim)", whiteSpace: "nowrap" }}>
+                            ({resolved.chunk[0]},{resolved.chunk[1]})
+                          </span>
+                        </div>
+                        {step.sourceNpcName && (
+                          <div style={{ fontSize: 10.5, color: "var(--parchment-dim)", marginTop: 2 }}>
+                            来源：{step.sourceNpcName}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </>
-          ) : (
-            <div style={{ fontSize: 12.5, color: "var(--parchment-dim)", padding: "12px 4px", lineHeight: 1.6 }}>
-              手账尚为空白。探索幻想乡并与人物交谈后，见闻与主线将随世界演化自动记录于此。
-            </div>
           )}
         </div>
       )}
 
       {/* Tab 2: 机制与规则（直连 Rulesmith 生成的全部机制） */}
-      {activeTab === "mechanics" && (
+      {effectiveTab === "mechanics" && (
         <div className="journal-tab-body">
           {mechanicsList.length === 0 ? (
             <div style={{ fontSize: 12.5, color: "var(--parchment-dim)", padding: "12px 4px", lineHeight: 1.6 }}>
@@ -721,7 +820,7 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
       )}
 
       {/* Tab 3: 调查线索 */}
-      {activeTab === "clues" && (
+      {effectiveTab === "clues" && (
         <div className="journal-tab-body">
           {clues.length === 0 ? (
             <div style={{ fontSize: 12.5, color: "var(--parchment-dim)", padding: "12px 4px" }}>
@@ -742,7 +841,7 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
       )}
 
       {/* Tab 4: 行囊物品 */}
-      {activeTab === "inventory" && (
+      {effectiveTab === "inventory" && (
         <div className="journal-tab-body">
           {inventory.length === 0 ? (
             <div style={{ fontSize: 12.5, color: "var(--parchment-dim)", padding: "12px 4px" }}>
@@ -767,7 +866,7 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
       )}
 
       {/* Tab 5: 对话历史 */}
-      {activeTab === "dialogue" && (
+      {effectiveTab === "dialogue" && (
         <div ref={dialogueBodyRef} className="journal-tab-body journal-dialogue-list">
           {spokenCount === 0 ? (
             <div style={{ fontSize: 12.5, color: "var(--parchment-dim)", padding: "12px 4px" }}>

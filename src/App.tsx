@@ -12,21 +12,24 @@ import { GameCanvasEngine, TileInspectInfo } from "./engine/canvas";
 import { Minimap } from "./components/Minimap";
 import { DialogueBox, DialogueTurn, detectSpeakerRole } from "./components/DialogueBox";
 import {
-  GensokyoJournalDrawer, JournalTab, QuestTrackerCard,
-  mergeQuestSteps, partitionVisibleQuests, pickTrackedQuestStep,
+  GensokyoJournalDrawer, JournalTab, QuestStepWithProvenance, QuestTrackerCard,
+  UNTRACKED_QUEST_ID, formatQuestCategoryLabel, mergeQuestSteps, partitionVisibleQuests,
+  pickTrackedQuestStep, renderPanelSections,
 } from "./components/QuestTracker";
 import {
   PlayerCheckpoint, appendJournal, checkAndArmBootSentinel, clearSavedProgress,
-  loadCheckpointSync, loadRepoSnapshotFromIDB, markBootHealthy,
+  loadCheckpointSync, loadRepoSnapshotFromIDB, markBootCrashed, markBootHealthy,
   saveCheckpointSync, saveRepoSnapshotToIDB,
 } from "./persistence";
 import {
   CHUNK_SIZE, CastRelocation, ChunkData, ClueDef, CustomAssetDef, DialogueChoice, DynamicPanelId,
-  ItemDef, MechanicActionDef, MechanicDef, MechanicId, PLAYER_CHARACTERS, PlayerSnapshot, QuestStep,
-  RegionsData, RuntimeWorldOverlay, StoryData, UIPanelDef, WorldEffect, WorldEntity, WorldEventType, chunkKey,
+  EncounterDef, ItemDef, LlmErrorNotice, MechanicActionDef, MechanicDef, MechanicId,
+  PLAYER_CHARACTERS, PlayerSnapshot, QuestStep, RegionsData, RuntimeWorldOverlay, StoryData,
+  UIPanelDef, WorldEffect, WorldEntity, WorldEventType, chunkKey,
 } from "../shared/world/types";
 import {
-  relocationToQuestStep, resolveDialogueNodeIndex, resolveNextDialogueNodeIndex, resolveQuestTarget,
+  isEntityLive, relocationToQuestStep, resolveDialogueNodeIndex, resolveNextDialogueNodeIndex,
+  resolveQuestTarget,
 } from "../shared/world/questLink";
 import { TILE_BY_ID } from "../shared/catalog/tiles";
 import { PREFAB_BY_ID } from "../shared/catalog/prefabs";
@@ -72,6 +75,48 @@ interface PendingDeparture {
   bannerMessage?: string;
 }
 
+interface QuestDiscoveryToastItem {
+  key: string;
+  questId: string;
+  category: string;
+  title: string;
+  sourceNpcName?: string;
+}
+
+interface ActiveBattleState {
+  encounter: EncounterDef;
+  sourceEntity?: WorldEntity;
+  sourceChunk?: ChunkData;
+}
+
+/** A-8.5：支持 ?noPrefetch=1 参数跳过后台 /api/chunk/ensure 预取，便于零 API 回归测试 */
+function isNoPrefetchEnabled(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const p = new URLSearchParams(window.location.search).get("noPrefetch");
+    return p === "1" || p === "true";
+  } catch {
+    return false;
+  }
+}
+
+function detectFatalLlmNoticeFromText(detail: string): LlmErrorNotice | null {
+  const s = detail || "";
+  if (/402|insufficient\s*balance|余额不足/i.test(s)) {
+    return { code: 402, fatal: true, message: "LLM API 余额不足（HTTP 402），后台生成已暂停。已加载区域仍可自由游玩。" };
+  }
+  if (/401|unauthorized|invalid[_\s-]?api[_\s-]?key|认证失败|无效.*key/i.test(s)) {
+    return { code: 401, fatal: true, message: "LLM API Key 无效或未授权（HTTP 401），请在「Agent 配置」中检查后保存。" };
+  }
+  return null;
+}
+
+function blurActiveElement(): void {
+  if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+}
+
 /** 清洗首尾引号与空白，用于识别 choice.reply 与 nextNode.text 重复开头 */
 function normalizeSpeechSnippet(s: string): string {
   return s
@@ -114,18 +159,37 @@ export function App() {
   const [newlyMountedPanel, setNewlyMountedPanel] = useState<DynamicPanelId | null>(null);
   const [compiledMechanics, setCompiledMechanics] = useState<Record<string, MechanicDef>>({});
   const [compiledPanels, setCompiledPanels] = useState<Record<string, UIPanelDef>>({});
+  const [compiledEncounters, setCompiledEncounters] = useState<Record<string, EncounterDef>>({});
   const [customAssets, setCustomAssets] = useState<Record<string, CustomAssetDef>>({});
   const [gaugeValues, setGaugeValues] = useState<Record<string, number>>({});
   const [departedEntityIds, setDepartedEntityIds] = useState<string[]>([]);
   const [castRelocations, setCastRelocations] = useState<CastRelocation[]>([]);
   const [dynamicQuests, setDynamicQuests] = useState<QuestStep[]>([]);
+  const [discoveredQuestIds, setDiscoveredQuestIds] = useState<string[]>([]);
+  const [questProvenance, setQuestProvenance] = useState<Record<string, {
+    sourceNpcId?: string;
+    sourceNpcName?: string;
+    discoveredVia?: "npc_dialogue" | "rendezvous";
+  }>>({});
+  const [questToasts, setQuestToasts] = useState<QuestDiscoveryToastItem[]>([]);
   const [serverPriorityTargets, setServerPriorityTargets] = useState<[number, number][]>([]);
   const [customGrowthPrompt, setCustomGrowthPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
   const [generatingChunkKeys, setGeneratingChunkKeys] = useState<string[]>([]);
+  const [activeBattle, setActiveBattle] = useState<ActiveBattleState | null>(null);
+  const [llmError, setLlmError] = useState<LlmErrorNotice | null>(null);
+  const [llmErrorDismissed, setLlmErrorDismissed] = useState(false);
+
+  const noPrefetchRef = useRef<boolean>(isNoPrefetchEnabled());
+  const discoveredQuestIdsRef = useRef<Set<string>>(new Set());
+  const dialogueSessionSeqRef = useRef(0);
+  const triggeredDialogueNodesRef = useRef<Set<string>>(new Set());
+  const bootHealthyRef = useRef(false);
+  const stgDebugSnapshotRef = useRef<Record<string, unknown> | null>(null);
 
   // 实体交互宿主状态（仅在 Agent 生成实体后触发）
   const [activeDialogue, setActiveDialogue] = useState<{
+    sessionId: number;
     entity: WorldEntity;
     chunk: ChunkData;
     nodeIndex: number;
@@ -160,16 +224,83 @@ export function App() {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [titleError, setTitleError] = useState<string | null>(null);
 
-  const rendezvousQuests: QuestStep[] = castRelocations
+  const rendezvousQuests: QuestStepWithProvenance[] = castRelocations
     .filter((r) => r.status !== "met")
-    .map((r) => relocationToQuestStep(r, regions));
-  const combinedDynamicQuests = mergeQuestSteps(dynamicQuests, rendezvousQuests);
-  const allQuestSteps = mergeQuestSteps(story?.questChain, combinedDynamicQuests);
-  const activeVisibleQuests = partitionVisibleQuests(allQuestSteps, flags).active;
-  const activeQuestStep = pickTrackedQuestStep(allQuestSteps, flags, pinnedQuestId);
+    .map((r) => ({
+      ...relocationToQuestStep(r, regions),
+      sourceNpcName: r.name,
+      discoveredVia: "rendezvous" as const,
+    }));
+  const enrichedStoryQuests: QuestStepWithProvenance[] = (story?.questChain ?? []).map((q) => {
+    const prov = questProvenance[q.id];
+    return prov ? { ...q, ...prov } : q;
+  });
+  const enrichedDynamicQuests: QuestStepWithProvenance[] = dynamicQuests.map((q) => {
+    const prov = questProvenance[q.id];
+    return prov ? { ...q, ...prov } : q;
+  });
+  const combinedDynamicQuests = mergeQuestSteps(enrichedDynamicQuests, rendezvousQuests);
+  const allQuestSteps = mergeQuestSteps(enrichedStoryQuests, combinedDynamicQuests);
+  const activeVisibleQuests = partitionVisibleQuests(allQuestSteps, flags, discoveredQuestIds).active;
+  const activeQuestStep = pickTrackedQuestStep(allQuestSteps, flags, pinnedQuestId, discoveredQuestIds);
   const resolvedActiveTarget = activeQuestStep
     ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, new Set(departedEntityIds))
     : null;
+
+  function pushQuestDiscoveryToast(step: QuestStepWithProvenance, sourceNpcName?: string) {
+    const item: QuestDiscoveryToastItem = {
+      key: `${step.id}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+      questId: step.id,
+      category: formatQuestCategoryLabel(step),
+      title: step.title,
+      sourceNpcName: sourceNpcName ?? step.sourceNpcName,
+    };
+    setQuestToasts((prev) => [...prev.slice(-2), item]);
+    setTimeout(() => {
+      setQuestToasts((prev) => prev.filter((t) => t.key !== item.key));
+    }, 4800);
+  }
+
+  /** B-2 / B-3：记录 NPC 触发的任务发现，首次发现时弹出 BotW 风格横幅并在未追踪任何任务时自动置顶追踪 */
+  function registerDiscoveredQuest(
+    questId: string,
+    opts?: {
+      step?: QuestStepWithProvenance;
+      sourceNpcId?: string;
+      sourceNpcName?: string;
+      via?: "npc_dialogue" | "rendezvous";
+      silent?: boolean;
+    },
+  ) {
+    if (!questId) return;
+    if (opts?.sourceNpcId || opts?.sourceNpcName || opts?.via) {
+      setQuestProvenance((prev) => ({
+        ...prev,
+        [questId]: {
+          sourceNpcId: opts.sourceNpcId ?? prev[questId]?.sourceNpcId,
+          sourceNpcName: opts.sourceNpcName ?? prev[questId]?.sourceNpcName,
+          discoveredVia: opts.via ?? prev[questId]?.discoveredVia ?? "npc_dialogue",
+        },
+      }));
+    }
+    const alreadyKnown = discoveredQuestIdsRef.current.has(questId);
+    if (!alreadyKnown) {
+      discoveredQuestIdsRef.current.add(questId);
+      setDiscoveredQuestIds((prev) => (prev.includes(questId) ? prev : [...prev, questId]));
+      const stepObj = opts?.step ?? allQuestSteps.find((q) => q.id === questId);
+      if (!opts?.silent && stepObj) {
+        pushQuestDiscoveryToast(
+          { ...stepObj, sourceNpcName: opts?.sourceNpcName ?? stepObj.sourceNpcName, discoveredVia: opts?.via ?? stepObj.discoveredVia },
+          opts?.sourceNpcName ?? stepObj.sourceNpcName,
+        );
+      }
+      // 若当前没有活跃追踪的任务，自动追踪这条新发现的任务（B-3）
+      const curTracked = snapshotSourceRef.current.activeQuestStep;
+      if (!curTracked) {
+        setPinnedQuestId(questId);
+      }
+    }
+  }
 
   function handlePinQuest(questId: string) {
     setPinnedQuestId(questId);
@@ -189,28 +320,77 @@ export function App() {
     });
   }
 
+  function handleUntrackQuest() {
+    setPinnedQuestId(UNTRACKED_QUEST_ID);
+  }
+
   function syncCustomAssets(nextAssets: Record<string, CustomAssetDef> | undefined, engine: GameCanvasEngine | null = engineRef.current) {
     if (!nextAssets) return;
     setCustomAssets(nextAssets);
     engine?.setCustomAssets(nextAssets);
   }
 
-  function applyRuntimeOverlay(overlay: RuntimeWorldOverlay | undefined, engine: GameCanvasEngine | null = engineRef.current) {
+  function applyRuntimeOverlay(
+    overlay: RuntimeWorldOverlay | undefined,
+    engine: GameCanvasEngine | null = engineRef.current,
+    opts?: { silentToasts?: boolean },
+  ) {
     if (!overlay) return;
     const dep = Array.isArray(overlay.departedEntityIds) ? overlay.departedEntityIds : [];
     setDepartedEntityIds((prev) => Array.from(new Set([...prev, ...dep])));
     if (engine) {
       for (const id of dep) engine.departedEntityIds.add(id);
     }
-    if (Array.isArray(overlay.castRelocations)) setCastRelocations(overlay.castRelocations);
+    if (Array.isArray(overlay.castRelocations)) {
+      setCastRelocations(overlay.castRelocations);
+      for (const r of overlay.castRelocations) {
+        if (r.status !== "met") {
+          const rStep: QuestStepWithProvenance = {
+            ...relocationToQuestStep(r, snapshotSourceRef.current.regions),
+            sourceNpcName: r.name,
+            discoveredVia: "rendezvous",
+          };
+          registerDiscoveredQuest(rStep.id, {
+            step: rStep,
+            sourceNpcName: r.name,
+            via: "rendezvous",
+            silent: opts?.silentToasts,
+          });
+        }
+      }
+    }
     if (Array.isArray(overlay.dynamicQuests)) {
       setDynamicQuests((prev) => mergeQuestSteps(prev, overlay.dynamicQuests));
+      for (const dq of overlay.dynamicQuests) {
+        registerDiscoveredQuest(dq.id, {
+          step: dq,
+          sourceNpcId: dq.sourceNpcId,
+          sourceNpcName: dq.sourceNpcName,
+          via: dq.discoveredVia ?? "npc_dialogue",
+          silent: opts?.silentToasts,
+        });
+      }
+    }
+    if (Array.isArray(overlay.discoveredQuestIds)) {
+      for (const qid of overlay.discoveredQuestIds) {
+        if (!discoveredQuestIdsRef.current.has(qid)) {
+          registerDiscoveredQuest(qid, { silent: opts?.silentToasts });
+        }
+      }
+    }
+    if (overlay.pinnedQuestId !== undefined && overlay.pinnedQuestId !== null && !snapshotSourceRef.current.pinnedQuestId) {
+      setPinnedQuestId(overlay.pinnedQuestId);
+    }
+    if (overlay.llmError !== undefined) {
+      setLlmError(overlay.llmError);
+      if (overlay.llmError) setLlmErrorDismissed(false);
     }
     if (Array.isArray(overlay.priorityTargets)) setServerPriorityTargets(overlay.priorityTargets);
   }
 
   // 最新玩家完整快照引用（供事件上报、遥测与 SSE 回调读取最新值）
   const snapshotSourceRef = useRef({
+    inTitle,
     character,
     playerCoord,
     chunks,
@@ -221,11 +401,23 @@ export function App() {
     gaugeValues,
     unlockedMechanics,
     unlockedPanels,
+    discoveredQuestIds,
+    pinnedQuestId,
+    activeVisibleQuests,
     activeQuestStep,
+    resolvedActiveTarget,
     activeDialogue,
     departedEntityIds,
+    drawer,
+    journalTab,
+    mapExpanded,
+    showDialogueHistory,
+    activeBattle,
+    llmError,
+    compiledEncounters,
   });
   snapshotSourceRef.current = {
+    inTitle,
     character,
     playerCoord,
     chunks,
@@ -236,9 +428,20 @@ export function App() {
     gaugeValues,
     unlockedMechanics,
     unlockedPanels,
+    discoveredQuestIds,
+    pinnedQuestId,
+    activeVisibleQuests,
     activeQuestStep,
+    resolvedActiveTarget,
     activeDialogue,
     departedEntityIds,
+    drawer,
+    journalTab,
+    mapExpanded,
+    showDialogueHistory,
+    activeBattle,
+    llmError,
+    compiledEncounters,
   };
 
   function buildPlayerSnapshot(overrides?: { cx?: number; cy?: number; tx?: number; ty?: number; extraFlags?: string[] }): PlayerSnapshot {
@@ -277,6 +480,8 @@ export function App() {
       nearbyEntities,
       activeQuestId: s.activeQuestStep?.id ?? null,
       activeQuestTitle: s.activeQuestStep?.title ?? null,
+      discoveredQuestIds: s.discoveredQuestIds.slice(),
+      pinnedQuestId: s.pinnedQuestId === UNTRACKED_QUEST_ID ? null : s.pinnedQuestId,
       flags: mergedFlags,
       inventory: s.inventory.map((it) => ({ id: it.id, name: it.name, kind: it.kind, desc: it.desc })),
       clues: s.clues.map((c) => ({ id: c.id, title: c.title, region: c.region, summary: c.summary })),
@@ -348,12 +553,12 @@ export function App() {
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
-    eng.prefetchEnabled = Boolean(regions);
+    eng.prefetchEnabled = Boolean(regions) && !noPrefetchRef.current;
     eng.priorityTargetChunk = resolvedActiveTarget?.chunk ?? activeQuestStep?.targetChunk ?? null;
     eng.trackedTargetEntityId = resolvedActiveTarget?.entity?.id ?? null;
     eng.trackedTargetLabel = resolvedActiveTarget?.displayTargetName ?? null;
 
-    // 汇总高优先级目标：当前追踪目标 → 首个跨区块主线目标 → 约定等待中的 NPC 目的地 → 服务端调度目标
+    // 汇总高优先级目标：当前追踪目标 → 已发现的主线目标 → 约定等待中的 NPC 目的地 → 服务端调度目标
     const targets: [number, number][] = [];
     const seen = new Set<string>();
     const pushTarget = (tc?: [number, number]) => {
@@ -365,7 +570,7 @@ export function App() {
     };
     if (resolvedActiveTarget) pushTarget(resolvedActiveTarget.chunk);
     else if (activeQuestStep) pushTarget(activeQuestStep.targetChunk);
-    for (const q of allQuestSteps) {
+    for (const q of activeVisibleQuests) {
       if (flags[q.completeFlag]) continue;
       if ((q.track ?? "main") === "main") pushTarget(q.targetChunk);
     }
@@ -375,7 +580,7 @@ export function App() {
     for (const st of serverPriorityTargets) pushTarget(st);
 
     eng.priorityTargetChunks = targets;
-    if (!inTitle && regions) {
+    if (!inTitle && regions && !noPrefetchRef.current) {
       eng.checkFrontierPrefetch();
     }
   }, [
@@ -384,19 +589,19 @@ export function App() {
     resolvedActiveTarget?.entity?.id,
     resolvedActiveTarget?.chunk?.[0],
     resolvedActiveTarget?.chunk?.[1],
-    allQuestSteps.length,
+    activeVisibleQuests.length,
     castRelocations.length,
     serverPriorityTargets.length,
     flags,
     inTitle,
   ]);
 
-  // 抵达型任务（autoCompleteOnEnter: true）：玩家踏入目标区块或目标区域自动达成
+  // 抵达型任务（autoCompleteOnEnter: true）：仅对已发现任务生效，踏入目标区块或目标区域自动达成
   useEffect(() => {
     if (inTitle) return;
     const curChunkObj = chunks[chunkKey(playerCoord.cx, playerCoord.cy)];
     if (!curChunkObj) return;
-    const { active } = partitionVisibleQuests(allQuestSteps, flags);
+    const { active } = partitionVisibleQuests(allQuestSteps, flags, discoveredQuestIds);
     const newlyDone: QuestStep[] = [];
     for (const q of active) {
       if (!q.autoCompleteOnEnter || flags[q.completeFlag]) continue;
@@ -423,7 +628,117 @@ export function App() {
         payload: { questId: q.id, completeFlag: q.completeFlag },
       });
     }
-  }, [playerCoord.cx, playerCoord.cy, chunks, allQuestSteps, flags, inTitle]);
+  }, [playerCoord.cx, playerCoord.cy, chunks, allQuestSteps, flags, discoveredQuestIds, inTitle]);
+
+  // PT-2 / PT-4：打开标题页、对话、大地图、抽屉或 Boss STG 时冻结主画布移动与战斗输入
+  useEffect(() => {
+    const eng = engineRef.current as (GameCanvasEngine & {
+      setInputBlocked?: (blocked: boolean) => void;
+      setPaused?: (paused: boolean) => void;
+    }) | null;
+    if (!eng) return;
+    const modalOpen = Boolean(inTitle || activeDialogue || mapExpanded || drawer || activeBattle);
+    eng.setInputBlocked?.(modalOpen);
+    eng.setPaused?.(modalOpen);
+  }, [inTitle, activeDialogue, mapExpanded, drawer, activeBattle]);
+
+  // PT-1：暴露严格只读的 window.__GENSOKYO_DEBUG__ 检查器（零作弊/传送/修改器）
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    Object.defineProperty(window, "__GENSOKYO_DEBUG__", {
+      configurable: true,
+      enumerable: true,
+      get: () => {
+        const s = snapshotSourceRef.current;
+        const eng = engineRef.current as (GameCanvasEngine & {
+          getOverworldCombatSnapshot?: () => Record<string, unknown>;
+          getCombatDebugSnapshot?: () => Record<string, unknown>;
+        }) | null;
+        const curCh = s.chunks[chunkKey(s.playerCoord.cx, s.playerCoord.cy)];
+        const depSet = new Set(s.departedEntityIds);
+        const visibleEntities = (curCh?.entities ?? [])
+          .filter((e) => isEntityLive(e, s.flags, depSet))
+          .map((e) => ({
+            id: e.id,
+            name: e.name,
+            kind: e.kind,
+            x: e.x,
+            y: e.y,
+            done: Boolean(e.completedIfFlag && s.flags[e.completedIfFlag]),
+            encounterId: e.encounterId ?? null,
+          }));
+        const overworldCombat = eng?.getOverworldCombatSnapshot?.()
+          ?? eng?.getCombatDebugSnapshot?.()
+          ?? null;
+        return Object.freeze({
+          inTitle: s.inTitle,
+          player: Object.freeze({
+            cx: s.playerCoord.cx,
+            cy: s.playerCoord.cy,
+            tx: s.playerCoord.tx,
+            ty: s.playerCoord.ty,
+            wx: eng?.wx ?? s.playerCoord.tx * 16,
+            wy: eng?.wy ?? s.playerCoord.ty * 16,
+            dir: eng?.dir ?? "down",
+            character: s.character,
+          }),
+          loadedChunks: Object.freeze(Object.keys(s.chunks)),
+          visibleEntities: Object.freeze(visibleEntities),
+          discoveredQuestIds: Object.freeze(s.discoveredQuestIds.slice()),
+          activeQuests: Object.freeze(
+            s.activeVisibleQuests.map((q) => ({
+              id: q.id,
+              title: q.title,
+              track: q.track ?? "main",
+              group: q.group ?? null,
+              sourceNpcName: q.sourceNpcName ?? null,
+              completeFlag: q.completeFlag,
+              targetChunk: q.targetChunk,
+            })),
+          ),
+          trackedQuest: s.activeQuestStep
+            ? Object.freeze({
+                id: s.activeQuestStep.id,
+                title: s.activeQuestStep.title,
+                sourceNpcName: s.activeQuestStep.sourceNpcName ?? null,
+                targetChunk: s.resolvedActiveTarget?.chunk ?? s.activeQuestStep.targetChunk,
+                targetName: s.resolvedActiveTarget?.displayTargetName ?? s.activeQuestStep.targetName,
+              })
+            : null,
+          activeDialogue: s.activeDialogue
+            ? Object.freeze({
+                entityId: s.activeDialogue.entity.id,
+                entityName: s.activeDialogue.entity.name,
+                nodeIndex: s.activeDialogue.nodeIndex,
+                phase: s.activeDialogue.phase,
+              })
+            : null,
+          modalState: Object.freeze({
+            drawer: s.drawer,
+            journalTab: s.journalTab,
+            mapExpanded: s.mapExpanded,
+            showDialogueHistory: s.showDialogueHistory,
+            inBattle: Boolean(s.activeBattle),
+          }),
+          overworldCombat,
+          stgBattle: s.activeBattle
+            ? Object.freeze({
+                active: true,
+                encounterId: s.activeBattle.encounter.id,
+                bossName: s.activeBattle.encounter.bossName,
+                ...(stgDebugSnapshotRef.current ?? {}),
+              })
+            : null,
+          llmError: s.llmError ? Object.freeze({ ...s.llmError }) : null,
+        });
+      },
+    });
+    return () => {
+      try {
+        delete (window as unknown as Record<string, unknown>).__GENSOKYO_DEBUG__;
+      } catch { /* ignore */ }
+    };
+  }, []);
 
   // 初始化画布引擎 + 恢复连接 + SSE
   useEffect(() => {
@@ -455,7 +770,7 @@ export function App() {
     };
     engine.onInspectTile = (info) => setInspectInfo(info);
     engine.onInteractEntity = (entity, chunk) => {
-      if (snapshotSourceRef.current.activeDialogue) return;
+      if (snapshotSourceRef.current.activeDialogue || snapshotSourceRef.current.activeBattle) return;
       postPlayerEvent({
         type: "player_interact",
         summary: `与「${entity.name}」(${entity.id}) 开始交互`,
@@ -468,9 +783,12 @@ export function App() {
       const snap = snapshotSourceRef.current;
       const startPhase = initialPhaseForNode(entity, 0, snap.flags, snap.inventory);
       const dividerLabel = `${chunk.title || "幻想乡"} · ${entity.name}`;
+      dialogueSessionSeqRef.current += 1;
+      triggeredDialogueNodesRef.current.clear();
       setFreeInputText("");
       setShowDialogueHistory(false);
       setActiveDialogue({
+        sessionId: dialogueSessionSeqRef.current,
         entity,
         chunk,
         nodeIndex: 0,
@@ -484,6 +802,14 @@ export function App() {
 
     engine.start();
 
+    let activeHeadForBoot = "init";
+    const onBootError = () => {
+      if (!bootHealthyRef.current) {
+        markBootCrashed(activeHeadForBoot);
+      }
+    };
+    window.addEventListener("error", onBootError);
+
     void (async () => {
       const [gRes, sRes] = await Promise.all([
         fetch("/api/games").then((r) => r.json()).catch(() => ({ games: [] })),
@@ -491,14 +817,18 @@ export function App() {
       ]);
       if (Array.isArray(gRes.games) && gRes.games.length) setGames(gRes.games);
       if (sRes) {
+        activeHeadForBoot = typeof sRes.head === "string" ? sRes.head : "init";
         applyServerState(sRes, engine, "instant");
-        const boot = checkAndArmBootSentinel(sRes.head ?? "init");
+        const boot = checkAndArmBootSentinel(activeHeadForBoot);
         if (boot.crashLoopDetected) {
-          showBanner("检测到上次未正常启动，已自动安全回滚至 STABLE");
-          void handleRollback(sRes.stable, "启动哨兵检测到连续异常启动");
-        } else {
-          setTimeout(() => markBootHealthy(sRes.head ?? "init"), 3000);
+          showBanner("检测到上次启动异常崩溃，已自动安全回滚至 STABLE");
+          void handleRollback(sRes.stable, "启动哨兵检测到连续启动崩溃");
         }
+        // PT-5：首次洁净渲染后立即解除启动哨兵，避免正常快速刷新误判回滚
+        requestAnimationFrame(() => {
+          bootHealthyRef.current = true;
+          markBootHealthy(activeHeadForBoot);
+        });
       }
     })();
 
@@ -506,6 +836,22 @@ export function App() {
     es.addEventListener("trace", (e) => {
       const ev = JSON.parse((e as MessageEvent).data) as TraceItem;
       setTraces((prev) => [...prev.slice(-199), ev]);
+      if (ev.status === "err") {
+        const fatal = detectFatalLlmNoticeFromText(`${ev.action} ${ev.detail}`);
+        if (fatal) {
+          setLlmError(fatal);
+          setLlmErrorDismissed(false);
+        }
+      }
+    });
+    es.addEventListener("llm-error", (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { error?: LlmErrorNotice; code?: number; message?: string; fatal?: boolean };
+        const notice: LlmErrorNotice | null = data.error
+          ?? (data.message ? { code: data.code, message: data.message, fatal: data.fatal ?? true } : null);
+        setLlmError(notice);
+        if (notice) setLlmErrorDismissed(false);
+      } catch { /* ignore */ }
     });
     // 服务端每次提交后从 HEAD 增量重编译，并推送一份完整的世界：客户端只需与之对齐
     es.addEventListener("world", (e) => {
@@ -517,6 +863,7 @@ export function App() {
           mechanics?: Record<string, MechanicDef>;
           panels?: Record<string, UIPanelDef>;
           assets?: Record<string, CustomAssetDef>;
+          encounters?: Record<string, EncounterDef>;
         };
         runtimeOverlay?: RuntimeWorldOverlay;
         changed?: string[];
@@ -539,11 +886,12 @@ export function App() {
       setChunks(comp.chunks ?? {});
       setStory(comp.story);
       if (changed.has("map/regions.ts")) engine.clearFailedChunks();
-      engine.prefetchEnabled = Boolean(comp.regions);
+      engine.prefetchEnabled = Boolean(comp.regions) && !noPrefetchRef.current;
       setRegions(comp.regions);
       if (data.runtimeOverlay) applyRuntimeOverlay(data.runtimeOverlay, engine);
       setCompiledMechanics(comp.mechanics ?? {});
       setCompiledPanels(comp.panels ?? {});
+      if (comp.encounters) setCompiledEncounters(comp.encounters);
       setUnlockedPanels((prev) => Array.from(new Set([...prev, ...Object.keys(comp.panels ?? {})])));
       // 玩家此前触发、正在后台生长的机制：一旦出现就解锁
       const pend = pendingMechanicUnlocksRef.current;
@@ -558,7 +906,7 @@ export function App() {
       if (data.files) setRepoFiles(data.files);
       if (data.snapshot) void saveRepoSnapshotToIDB(data.snapshot);
       setGeneratingChunkKeys(Array.from(engine.generatingChunks));
-      if (comp.regions) engine.checkFrontierPrefetch();
+      if (comp.regions && !noPrefetchRef.current) engine.checkFrontierPrefetch();
     });
     es.addEventListener("runtime-state", (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { overlay?: RuntimeWorldOverlay };
@@ -570,10 +918,83 @@ export function App() {
     });
 
     return () => {
+      window.removeEventListener("error", onBootError);
       es.close();
       engine.stop();
     };
   }, []);
+
+  // A-2：进入/推进 DialogueNode 时自动执行节点级 setFlag / giveItem / addClue / effects（按对话会话去重，绝不重复触发）
+  useEffect(() => {
+    if (!activeDialogue || activeDialogue.replyText) return;
+    const { sessionId, entity, chunk, nodeIndex } = activeDialogue;
+    const snap = snapshotSourceRef.current;
+    const isDone = Boolean(entity.completedIfFlag && snap.flags[entity.completedIfFlag]);
+    if (isDone && entity.afterDialogue && nodeIndex === 0) return;
+
+    const dedupeKey = `${sessionId}:${nodeIndex}`;
+    if (triggeredDialogueNodesRef.current.has(dedupeKey)) return;
+    triggeredDialogueNodesRef.current.add(dedupeKey);
+
+    const node = entity.dialogue[nodeIndex];
+    if (!node) return;
+    const hasSideEffects = Boolean(
+      node.setFlag || node.giveItem || node.addClue || (node.effects && node.effects.length > 0),
+    );
+    if (!hasSideEffects) return;
+
+    if (node.giveItem) {
+      const it = node.giveItem;
+      setInventory((prev) => (prev.some((x) => x.id === it.id) ? prev : [...prev, it]));
+    }
+    if (node.addClue) {
+      const cl = node.addClue;
+      setClues((prev) => (prev.some((x) => x.id === cl.id) ? prev : [...prev, cl]));
+    }
+    const newFlags: string[] = [];
+    if (node.setFlag) newFlags.push(node.setFlag);
+
+    const deferred: PendingDeparture[] = [];
+    if (node.effects && node.effects.length > 0) {
+      executeWorldEffects(
+        node.effects,
+        { entity, chunk, sourceLabel: `与「${entity.name}」对话节点 #${nodeIndex}` },
+        newFlags,
+        deferred,
+      );
+    }
+    if (deferred.length > 0) {
+      setActiveDialogue((cur) => {
+        if (!cur || cur.sessionId !== sessionId) return cur;
+        return { ...cur, pendingDepartures: [...(cur.pendingDepartures ?? []), ...deferred] };
+      });
+    }
+    if (newFlags.length > 0) {
+      setFlags((prev) => {
+        const next = { ...prev };
+        for (const f of newFlags) next[f] = true;
+        return next;
+      });
+    }
+    postPlayerEvent({
+      type: "player_interact",
+      importance: node.effects?.some((ef) => ef.type === "move_npc" || ef.type === "activate_quest" || ef.type === "start_battle") ? "high" : "normal",
+      cx: chunk.cx,
+      cy: chunk.cy,
+      entityId: entity.id,
+      entityName: entity.name,
+      effects: node.effects,
+      extraFlags: newFlags,
+      summary: `触发「${entity.name}」对话节点 #${nodeIndex} 效果${newFlags.length ? ` [flags:${newFlags.join(",")}]` : ""}`,
+      payload: {
+        nodeIndex,
+        nodeId: node.id,
+        flagsSet: newFlags,
+        itemGained: node.giveItem?.name,
+        clueGained: node.addClue?.title,
+      },
+    });
+  }, [activeDialogue?.sessionId, activeDialogue?.nodeIndex, Boolean(activeDialogue?.replyText)]);
 
   // 对话打开期间锁住当前对话实体的可见性，绝不在台词尚未说完时让对方提前消失或飘走
   useEffect(() => {
@@ -688,22 +1109,29 @@ export function App() {
       if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement || ev.target instanceof HTMLSelectElement) {
         return;
       }
+      // Boss STG 弹幕战期间将键盘控制权完全交给 StgBattleOverlay
+      if (snapshotSourceRef.current.activeBattle) return;
+
       const k = ev.key.toLowerCase();
       if (k === "escape") {
         if (snapshotSourceRef.current.activeDialogue) {
           if (showDialogueHistory) {
             setShowDialogueHistory(false);
+            blurActiveElement();
             return;
           }
           closeDialogue();
+          blurActiveElement();
           return;
         }
         if (mapExpanded) {
           setMapExpanded(false);
+          blurActiveElement();
           return;
         }
         if (drawer) {
           setDrawer(null);
+          blurActiveElement();
           return;
         }
         if (!inTitle) {
@@ -727,19 +1155,23 @@ export function App() {
         return;
       }
       if (k === "m") {
+        if (snapshotSourceRef.current.activeDialogue) return;
         setMapExpanded((v) => !v);
         return;
       }
       if (k === "j") {
+        if (snapshotSourceRef.current.activeDialogue) return;
         setMapExpanded(false);
         setDrawer((d) => (d === "journal" ? null : "journal"));
         return;
       }
       if (k === "t") {
+        if (snapshotSourceRef.current.activeDialogue) return;
         setMapExpanded(false);
         setDrawer((d) => (d === "trace" ? null : "trace"));
         return;
       }
+      if (snapshotSourceRef.current.activeDialogue) return;
       for (const pid of unlockedPanels) {
         const p = compiledPanels[pid];
         if (!p?.shortcutKey) continue;
@@ -750,6 +1182,7 @@ export function App() {
             setMapExpanded((v) => !v);
           } else if (p.overrideSlot === "quests") {
             setMapExpanded(false);
+            setJournalTab("override");
             setDrawer((d) => (d === "journal" ? null : "journal"));
           } else {
             setMapExpanded(false);
@@ -763,7 +1196,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [inTitle, unlockedPanels, compiledPanels, mapExpanded, drawer, journalTab, showDialogueHistory]);
 
-  // 持久化玩家状态
+  // 持久化玩家状态（A-5：完整保存运行态覆盖层与 BotW 任务发现记录）
   useEffect(() => {
     if (inTitle || !engineRef.current) return;
     const engine = engineRef.current;
@@ -783,10 +1216,20 @@ export function App() {
       unlockedMechanics,
       unlockedPanels,
       dialogueLog,
+      discoveredQuestIds,
+      departedEntityIds,
+      castRelocations,
+      dynamicQuests,
+      gaugeValues,
+      pinnedQuestId,
     };
     saveCheckpointSync(cp);
     setSavedCheckpoint(cp);
-  }, [flags, inventory, clues, unlockedMechanics, unlockedPanels, dialogueLog, playerCoord, head, inTitle, character, selectedGameId]);
+  }, [
+    flags, inventory, clues, unlockedMechanics, unlockedPanels, dialogueLog,
+    discoveredQuestIds, departedEntityIds, castRelocations, dynamicQuests, gaugeValues, pinnedQuestId,
+    playerCoord, head, inTitle, character, selectedGameId,
+  ]);
 
   // 观察期自动转正
   useEffect(() => {
@@ -815,14 +1258,16 @@ export function App() {
       mechanics?: Record<string, MechanicDef>;
       panels?: Record<string, UIPanelDef>;
       assets?: Record<string, CustomAssetDef>;
+      encounters?: Record<string, EncounterDef>;
     } | undefined;
     if (comp) {
-      engine.prefetchEnabled = Boolean(comp.regions);
+      engine.prefetchEnabled = Boolean(comp.regions) && !noPrefetchRef.current;
       setRegions(comp.regions);
       setStory(comp.story);
       setChunks(comp.chunks ?? {});
       setCompiledMechanics(comp.mechanics ?? {});
       setCompiledPanels(comp.panels ?? {});
+      setCompiledEncounters(comp.encounters ?? {});
       setUnlockedPanels(Object.keys(comp.panels ?? {}));
       syncCustomAssets(comp.assets ?? {}, engine);
       engine.replaceAllChunks(comp.chunks ?? {});
@@ -832,7 +1277,11 @@ export function App() {
       }
     }
     if (s.runtimeOverlay && typeof s.runtimeOverlay === "object") {
-      applyRuntimeOverlay(s.runtimeOverlay as RuntimeWorldOverlay, engine);
+      applyRuntimeOverlay(s.runtimeOverlay as RuntimeWorldOverlay, engine, { silentToasts: true });
+    }
+    if (s.llmError && typeof s.llmError === "object") {
+      setLlmError(s.llmError as LlmErrorNotice);
+      setLlmErrorDismissed(false);
     }
     if (Array.isArray(s.commits)) setCommits(s.commits as CommitMeta[]);
     if (typeof s.head === "string") setHead(s.head);
@@ -843,6 +1292,8 @@ export function App() {
   }
 
   async function requestChunkFromServer(cx: number, cy: number) {
+    // A-8.5：?noPrefetch=1 时跳过后台 /api/chunk/ensure 预取
+    if (noPrefetchRef.current) return;
     const k = chunkKey(cx, cy);
     if (engineRef.current) {
       setGeneratingChunkKeys(Array.from(engineRef.current.generatingChunks));
@@ -892,9 +1343,11 @@ export function App() {
       setLlmCfg(res.llm);
       setApiKeyInput("");
       setTitleError(null);
+      setLlmError(null);
+      setLlmErrorDismissed(false);
       if (res.llm.hasKey) {
         engineRef.current?.clearFailedChunks();
-        engineRef.current?.checkFrontierPrefetch();
+        if (!noPrefetchRef.current) engineRef.current?.checkFrontierPrefetch();
       }
       if (!silent) showBanner("✔ 已保存 Agent 模型配置");
       return Boolean(res.llm.hasKey);
@@ -937,12 +1390,19 @@ export function App() {
     setDepartedEntityIds([]);
     setCastRelocations([]);
     setDynamicQuests([]);
+    discoveredQuestIdsRef.current.clear();
+    setDiscoveredQuestIds([]);
+    setQuestProvenance({});
+    setQuestToasts([]);
     setServerPriorityTargets([]);
     setUnlockedMechanics([]);
     setUnlockedPanels([]);
     setDialogueLog([]);
     setShowDialogueHistory(false);
     setActiveDialogue(null);
+    setActiveBattle(null);
+    setLlmError(null);
+    setLlmErrorDismissed(false);
     setDrawer(null);
     setPinnedQuestId(null);
     setMapExpanded(false);
@@ -974,12 +1434,25 @@ export function App() {
     if (apiKeyInput.trim()) {
       await handleSaveLLMSettings(true);
     }
+    const restoreOverlay: RuntimeWorldOverlay = {
+      departedEntityIds: Array.isArray(cp.departedEntityIds) ? cp.departedEntityIds : [],
+      castRelocations: Array.isArray(cp.castRelocations) ? cp.castRelocations : [],
+      dynamicQuests: Array.isArray(cp.dynamicQuests) ? cp.dynamicQuests : [],
+      priorityTargets: [],
+      discoveredQuestIds: Array.isArray(cp.discoveredQuestIds) ? cp.discoveredQuestIds : [],
+      pinnedQuestId: cp.pinnedQuestId ?? null,
+    };
     const snap = await loadRepoSnapshotFromIDB();
     if (snap) {
       const res = await fetch("/api/repo/restore", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ snapshot: snap, character: cp.character }),
+        body: JSON.stringify({
+          snapshot: snap,
+          character: cp.character,
+          runtimeOverlay: restoreOverlay,
+          pauseAgents: noPrefetchRef.current,
+        }),
       }).then((r) => r.json()).catch(() => null);
       if (res) applyServerState(res, engine, "instant");
     }
@@ -1002,6 +1475,19 @@ export function App() {
     if (cp.clues) setClues(cp.clues);
     if (cp.unlockedMechanics) setUnlockedMechanics(cp.unlockedMechanics);
     if (cp.unlockedPanels) setUnlockedPanels(cp.unlockedPanels);
+    if (cp.gaugeValues) setGaugeValues(cp.gaugeValues);
+    if (Array.isArray(cp.departedEntityIds)) {
+      setDepartedEntityIds(cp.departedEntityIds);
+      engine.departedEntityIds.clear();
+      for (const id of cp.departedEntityIds) engine.departedEntityIds.add(id);
+    }
+    if (Array.isArray(cp.castRelocations)) setCastRelocations(cp.castRelocations);
+    if (Array.isArray(cp.dynamicQuests)) setDynamicQuests(cp.dynamicQuests);
+    if (Array.isArray(cp.discoveredQuestIds)) {
+      discoveredQuestIdsRef.current = new Set(cp.discoveredQuestIds);
+      setDiscoveredQuestIds(cp.discoveredQuestIds);
+    }
+    if (cp.pinnedQuestId !== undefined) setPinnedQuestId(cp.pinnedQuestId);
     setDialogueLog(Array.isArray(cp.dialogueLog) ? cp.dialogueLog : []);
     setInTitle(false);
     showBanner(`✔ 已恢复存档至区块 (${Math.floor(cp.wx / 256)}, ${Math.floor(cp.wy / 256)})`);
@@ -1088,17 +1574,40 @@ export function App() {
           }
           if (bannerMessage) showBanner(bannerMessage);
         }
-      } else if (ef.type === "activate_quest" && ef.quest) {
-        const q = ef.quest;
-        const reg = q.targetRegion ? regions?.regions.find((r) => r.id === q.targetRegion) : undefined;
-        const resolvedChunk: [number, number] =
-          Array.isArray(q.targetChunk) && q.targetChunk.length === 2
-            ? q.targetChunk
-            : reg
-              ? [Math.round(reg.center[0]), Math.round(reg.center[1])]
-              : [playerCoord.cx, playerCoord.cy];
-        const step: QuestStep = { ...q, chapterIndex: q.chapterIndex ?? 0, targetChunk: resolvedChunk };
-        setDynamicQuests((prev) => mergeQuestSteps(prev, [step]));
+      } else if (ef.type === "activate_quest") {
+        if (ef.quest) {
+          const q = ef.quest;
+          const reg = q.targetRegion ? regions?.regions.find((r) => r.id === q.targetRegion) : undefined;
+          const resolvedChunk: [number, number] =
+            Array.isArray(q.targetChunk) && q.targetChunk.length === 2
+              ? q.targetChunk
+              : reg
+                ? [Math.round(reg.center[0]), Math.round(reg.center[1])]
+                : [playerCoord.cx, playerCoord.cy];
+          const step: QuestStepWithProvenance = {
+            ...q,
+            chapterIndex: q.chapterIndex ?? 0,
+            targetChunk: resolvedChunk,
+            sourceNpcId: q.sourceNpcId ?? ctx.entity?.id,
+            sourceNpcName: q.sourceNpcName ?? ctx.entity?.name,
+            discoveredVia: "npc_dialogue",
+          };
+          setDynamicQuests((prev) => mergeQuestSteps(prev, [step]));
+          registerDiscoveredQuest(step.id, {
+            step,
+            sourceNpcId: step.sourceNpcId,
+            sourceNpcName: step.sourceNpcName,
+            via: "npc_dialogue",
+          });
+        } else if (ef.questId) {
+          const existing = allQuestSteps.find((q) => q.id === ef.questId);
+          registerDiscoveredQuest(ef.questId, {
+            step: existing,
+            sourceNpcId: ctx.entity?.id,
+            sourceNpcName: ctx.entity?.name,
+            via: "npc_dialogue",
+          });
+        }
       } else if (ef.type === "complete_quest" && ef.questId) {
         const step = allQuestSteps.find((q) => q.id === ef.questId);
         if (step) collectedFlags.push(step.completeFlag);
@@ -1114,10 +1623,131 @@ export function App() {
             body: JSON.stringify({ mechanic: mid, panel: ef.panelId, contextHint: ef.hint ?? ctx.sourceLabel }),
           }).catch(() => {});
         }
+      } else if (ef.type === "start_battle") {
+        // C-6 / C-9：解析 Boss 弹幕战剧本（优先从 compiledEncounters 按 encounterId 查找，也支持内联 phases）
+        const encId = ef.encounterId ?? ctx.entity?.encounterId;
+        const compiledEnc = encId ? snapshotSourceRef.current.compiledEncounters[encId] : undefined;
+        let encounter: EncounterDef | null = compiledEnc ?? null;
+        if (!encounter && Array.isArray(ef.phases) && ef.phases.length > 0) {
+          encounter = {
+            id: encId ?? `inline_${ctx.entity?.id ?? Date.now()}`,
+            bossName: ef.bossName ?? ctx.entity?.name ?? "神秘对手",
+            bossTitle: ef.bossTitle ?? ctx.entity?.title,
+            bossAppearance: ef.bossAppearance ?? ctx.entity?.appearance,
+            phases: ef.phases,
+            victoryFlag: ef.victoryFlag ?? ctx.entity?.completedIfFlag ?? `flag_defeated_${ctx.entity?.id ?? "boss"}`,
+            onVictoryBanner: ef.onVictoryBanner,
+          };
+        }
+        if (encounter) {
+          if (snapshotSourceRef.current.activeDialogue) {
+            closeDialogue(undefined, { skipLogCurrent: false });
+          }
+          setMapExpanded(false);
+          setDrawer(null);
+          setActiveBattle({
+            encounter,
+            sourceEntity: ctx.entity,
+            sourceChunk: ctx.chunk,
+          });
+          postPlayerEvent({
+            type: "boss_battle_started",
+            importance: "high",
+            cx: ctx.chunk?.cx ?? playerCoord.cx,
+            cy: ctx.chunk?.cy ?? playerCoord.cy,
+            entityId: ctx.entity?.id,
+            entityName: encounter.bossName,
+            summary: `迎战「${encounter.bossName}」（符卡弹幕战：${encounter.id}）`,
+            payload: { encounterId: encounter.id, bossName: encounter.bossName, phasesCount: encounter.phases.length },
+          });
+        } else {
+          showBanner(`⚠ 尚未找到 Boss 弹幕战配置（${encId ?? "未指定"}）`);
+        }
       } else if (ef.type === "banner" && ef.text) {
         showBanner(ef.text);
       }
     }
+  }
+
+  /** C-9：Boss 弹幕战胜利回调 —— 写入 victoryFlag、发放奖励与线索、上报事件并平滑回到世界 */
+  function handleBattleVictory(stats?: { score?: number; graze?: number; durationSec?: number; livesRemaining?: number }) {
+    const battle = snapshotSourceRef.current.activeBattle;
+    stgDebugSnapshotRef.current = null;
+    setActiveBattle(null);
+    if (!battle) return;
+    const { encounter, sourceEntity, sourceChunk } = battle;
+    const newFlags: string[] = [];
+    if (encounter.victoryFlag) newFlags.push(encounter.victoryFlag);
+    if (sourceEntity?.completedIfFlag && !newFlags.includes(sourceEntity.completedIfFlag)) {
+      newFlags.push(sourceEntity.completedIfFlag);
+    }
+    if (newFlags.length > 0) {
+      setFlags((prev) => {
+        const next = { ...prev };
+        for (const f of newFlags) next[f] = true;
+        return next;
+      });
+    }
+    if (encounter.victoryItems?.length) {
+      setInventory((prev) => {
+        const next = [...prev];
+        for (const it of encounter.victoryItems!) {
+          if (!next.some((x) => x.id === it.id)) next.push(it);
+        }
+        return next;
+      });
+    }
+    if (encounter.victoryClues?.length) {
+      setClues((prev) => {
+        const next = [...prev];
+        for (const cl of encounter.victoryClues!) {
+          if (!next.some((x) => x.id === cl.id)) next.push(cl);
+        }
+        return next;
+      });
+    }
+    showBanner(encounter.onVictoryBanner ?? `✦ 击破「${encounter.bossName}」！`);
+    postPlayerEvent({
+      type: "boss_battle_victory",
+      importance: "high",
+      cx: sourceChunk?.cx ?? playerCoord.cx,
+      cy: sourceChunk?.cy ?? playerCoord.cy,
+      entityId: sourceEntity?.id,
+      entityName: encounter.bossName,
+      extraFlags: newFlags,
+      summary: `在弹幕战中战胜「${encounter.bossName}」${stats?.score ? `（得分 ${stats.score}）` : ""}`,
+      payload: {
+        encounterId: encounter.id,
+        victoryFlag: encounter.victoryFlag,
+        score: stats?.score ?? 0,
+        graze: stats?.graze ?? 0,
+        livesRemaining: stats?.livesRemaining ?? 0,
+      },
+    });
+  }
+
+  /** C-9：Boss 弹幕战撤退/败北返回大地图 */
+  function handleBattleRetreat(stats?: { score?: number; graze?: number }) {
+    const battle = snapshotSourceRef.current.activeBattle;
+    stgDebugSnapshotRef.current = null;
+    setActiveBattle(null);
+    if (!battle) return;
+    const { encounter, sourceEntity, sourceChunk } = battle;
+    showBanner(`已从与「${encounter.bossName}」的弹幕战撤回整备`);
+    postPlayerEvent({
+      type: "boss_battle_defeat",
+      importance: "normal",
+      cx: sourceChunk?.cx ?? playerCoord.cx,
+      cy: sourceChunk?.cy ?? playerCoord.cy,
+      entityId: sourceEntity?.id,
+      entityName: encounter.bossName,
+      summary: `与「${encounter.bossName}」的弹幕战暂告撤退`,
+      payload: {
+        encounterId: encounter.id,
+        score: stats?.score ?? 0,
+        graze: stats?.graze ?? 0,
+      },
+    });
   }
 
   async function handleSelectChoice(choice: DialogueChoice) {
@@ -1255,6 +1885,11 @@ export function App() {
       text: choice.label,
     });
     pushDialogueLog(turnsToLog, dlg?.pendingDivider);
+
+    const hasStartBattle = Boolean(choice.effects?.some((ef) => ef.type === "start_battle"));
+    if (hasStartBattle) {
+      return;
+    }
 
     const nextFlagsMap: Record<string, boolean> = { ...flags };
     for (const f of newFlags) nextFlagsMap[f] = true;
@@ -1569,6 +2204,62 @@ export function App() {
         </div>
       )}
 
+      {/* B-3：BotW 风格任务发现横幅（NPC 对话解锁/触发任务或约定） */}
+      {!inTitle && questToasts.length > 0 && (
+        <div className="botw-toast-stack" data-testid="botw-quest-toast-stack">
+          {questToasts.map((t) => (
+            <div
+              key={t.key}
+              className="botw-quest-toast"
+              data-testid="botw-quest-toast"
+              onClick={() => {
+                setQuestToasts((prev) => prev.filter((x) => x.key !== t.key));
+                setJournalTab("story");
+                setDrawer("journal");
+              }}
+            >
+              <div className="botw-toast-kicker">「{t.category}」</div>
+              <div className="botw-toast-title">{t.title}</div>
+              {t.sourceNpcName && (
+                <div className="botw-toast-source">来自 {t.sourceNpcName}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* PT-5：后台 LLM 401/402 等致命鉴权/余额错误时给出清晰克制的非阻塞提示（遵守 SEED_SCOPE.md §6） */}
+      {llmError && !llmErrorDismissed && (
+        <div className="llm-fatal-banner" role="alert" data-testid="llm-fatal-banner">
+          <span>
+            ⚠ {llmError.message}
+          </span>
+          <div className="llm-fatal-banner-actions">
+            {!inTitle && (
+              <button
+                type="button"
+                className="pixel-btn"
+                style={{ fontSize: 11, padding: "3px 8px" }}
+                onClick={() => {
+                  setMapExpanded(false);
+                  setDrawer("settings");
+                }}
+              >
+                Agent 配置
+              </button>
+            )}
+            <button
+              type="button"
+              className="pixel-btn"
+              style={{ fontSize: 11, padding: "3px 8px" }}
+              onClick={() => setLlmErrorDismissed(true)}
+            >
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ───────── 标题选作画面（简洁东方氛围，模型配置按需折叠） ───────── */}
       {inTitle && (
         <div className="title-backdrop">
@@ -1685,16 +2376,17 @@ export function App() {
       {/* ───────── 游玩中极简像素 RPG HUD（90%+ 画面还给像素世界） ───────── */}
       {!inTitle && (
         <>
-          {/* 左上：无框极简地名 + 1 行当前目标（对话打开时自动退让） */}
-          {!activeDialogue && (
+          {/* 左上：无框极简地名 + BotW 单任务追踪卡（0 任务时只显示地名；对话/战斗打开时自动退让） */}
+          {!activeDialogue && !activeBattle && (
             <div className="hud-top-left hud-minimal-left">
-              <div className="hud-location-name">
+              <div className="hud-location-name" data-testid="hud-location-name">
                 {curChunk?.title ?? curRegion?.name ?? ""}
               </div>
 
               <QuestTrackerCard
                 story={story}
                 dynamicQuests={combinedDynamicQuests}
+                discoveredQuestIds={discoveredQuestIds}
                 chunks={chunks}
                 regions={regions}
                 departedEntityIds={departedEntityIds}
@@ -1702,6 +2394,7 @@ export function App() {
                 playerCoord={playerCoord}
                 pinnedQuestId={pinnedQuestId}
                 onPinQuest={handlePinQuest}
+                onUntrackQuest={handleUntrackQuest}
                 compiledMechanics={compiledMechanics}
                 compiledPanels={compiledPanels}
                 onOpenJournal={(tab) => {
@@ -1714,7 +2407,7 @@ export function App() {
           )}
 
           {/* 右上：极简工具条（手账 + Agent 扩展面板 + ☰ 系统菜单）紧贴小地图左侧 */}
-          {!activeDialogue && (
+          {!activeDialogue && !activeBattle && (
             <div className="hud-top-right hud-minimal-right">
               <button
                 className={`hud-chip-btn ${drawer === "journal" ? "active" : ""}`}
@@ -1895,14 +2588,19 @@ export function App() {
           })()}
 
           {/* 预置且可覆写的幻想乡手账抽屉（按 J 或点击任务卡打开） */}
-          {drawer === "journal" && (
+          {drawer === "journal" && !activeBattle && (
             <GensokyoJournalDrawer
               story={story}
               dynamicQuests={combinedDynamicQuests}
+              discoveredQuestIds={discoveredQuestIds}
+              chunks={chunks}
+              regions={regions}
+              departedEntityIds={departedEntityIds}
               flags={flags}
               playerCoord={playerCoord}
               pinnedQuestId={pinnedQuestId}
               onPinQuest={handlePinQuest}
+              onUntrackQuest={handleUntrackQuest}
               inventory={inventory}
               clues={clues}
               dialogueLog={dialogueLog}
@@ -1911,7 +2609,10 @@ export function App() {
               gaugeValues={gaugeValues}
               activeTab={journalTab}
               onChangeTab={setJournalTab}
-              onClose={() => setDrawer(null)}
+              onClose={() => {
+                setDrawer(null);
+                blurActiveElement();
+              }}
               onExecuteMechanicAction={handleExecuteMechanicAction}
               onOpenSource={(filePath) => {
                 setDrawer("trace");
@@ -1967,124 +2668,21 @@ export function App() {
                   </div>
                 )}
 
-                {pDef.sections.map((sec, sIdx) => {
-                  if (sec.kind === "banner") {
-                    return (
-                      <div key={sIdx} className="trace-item run" style={{ marginBottom: 8 }}>
-                        <div style={{ fontWeight: 700, color: "var(--gold)" }}>{sec.title}</div>
-                        <div style={{ color: "var(--parchment)", marginTop: 2 }}>{sec.text}</div>
-                      </div>
-                    );
-                  }
-                  if (sec.kind === "gauges" && mDef?.gauges?.length) {
-                    return (
-                      <div key={sIdx} style={{ marginBottom: 10 }}>
-                        {sec.title && <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title}：</div>}
-                        {mDef.gauges.map((g) => {
-                          const val = gaugeValues[g.id] ?? g.initial ?? 50;
-                          const pct = Math.max(0, Math.min(100, ((val - g.min) / Math.max(1, g.max - g.min)) * 100));
-                          return (
-                            <div key={g.id} style={{ marginBottom: 6 }}>
-                              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 2 }}>
-                                <span>{g.label}</span>
-                                <span>{val}{g.unit ?? "%"}</span>
-                              </div>
-                              <div style={{ height: 10, background: "#24152e", border: "1px solid var(--gold-dim)" }}>
-                                <div style={{ width: `${pct}%`, height: "100%", background: g.color ?? "var(--jade)", transition: "width 0.25s" }} />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  }
-                  if (sec.kind === "mechanic_actions") {
-                    const targetMech = compiledMechanics[sec.mechanicId ?? mechId] ?? mDef;
-                    if (!targetMech?.actions?.length) return null;
-                    return (
-                      <div key={sIdx} style={{ marginBottom: 10 }}>
-                        <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>
-                          {sec.title ?? targetMech.title}：
-                        </div>
-                        {targetMech.actions.map((act) => (
-                          <div key={act.id} className="trace-item ok" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                            <div>
-                              <div><b>{act.name}</b></div>
-                              <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{act.desc}</div>
-                            </div>
-                            <button className="pixel-btn primary" style={{ whiteSpace: "nowrap" }} onClick={() => handleExecuteMechanicAction(act)}>
-                              执行
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  if (sec.kind === "lore_cards") {
-                    return (
-                      <div key={sIdx} style={{ marginBottom: 10 }}>
-                        {sec.title && <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title}：</div>}
-                        {(sec.cards ?? []).map((c, ci) => (
-                          <div key={ci} className="trace-item">
-                            <div><b>{c.heading}</b>{c.badge && <span className="tag-pill">{c.badge}</span>}</div>
-                            <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{c.body}</div>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  if (sec.kind === "inventory") {
-                    const filtered = !sec.filterKind || sec.filterKind === "all"
-                      ? inventory
-                      : inventory.filter((it) => it.kind === sec.filterKind);
-                    return (
-                      <div key={sIdx} style={{ marginBottom: 10 }}>
-                        <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title ?? "物品"}（{filtered.length}）：</div>
-                        {filtered.length === 0 ? (
-                          <div style={{ fontSize: 12, color: "var(--parchment-dim)" }}>{sec.emptyHint ?? "暂无物品"}</div>
-                        ) : filtered.map((it) => (
-                          <div key={it.id} className="trace-item ok">
-                            <div><b>{it.name}</b></div>
-                            <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{it.desc}</div>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  if (sec.kind === "clues") {
-                    return (
-                      <div key={sIdx} style={{ marginBottom: 10 }}>
-                        <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title ?? "线索"}（{clues.length}）：</div>
-                        {clues.length === 0 ? (
-                          <div style={{ fontSize: 12, color: "var(--parchment-dim)" }}>{sec.emptyHint ?? "暂无记录"}</div>
-                        ) : clues.map((cl) => (
-                          <div key={cl.id} className="trace-item run">
-                            <div><b>{cl.title}</b>（{cl.region}）</div>
-                            <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{cl.summary}</div>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  if (sec.kind === "quest_radar" && allQuestSteps.length) {
-                    const { active, completed } = partitionVisibleQuests(allQuestSteps, flags);
-                    const visible = [...active, ...completed];
-                    return (
-                      <div key={sIdx} style={{ marginBottom: 10 }}>
-                        <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title ?? "探索目标"}：</div>
-                        {visible.map((q) => (
-                          <div key={q.id} className={`trace-item ${flags[q.completeFlag] ? "ok" : "run"}`}>
-                            <div style={{ display: "flex", justifyContent: "space-between" }}>
-                              <b>{q.targetName} ({q.targetChunk[0]},{q.targetChunk[1]})</b>
-                              <span>{flags[q.completeFlag] ? "✔" : "○"}</span>
-                            </div>
-                            <div style={{ color: "var(--parchment-dim)", marginTop: 2 }}>{q.description}</div>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  return null;
+                {renderPanelSections(pDef.sections, {
+                  panel: pDef,
+                  compiledMechanics,
+                  gaugeValues,
+                  inventory,
+                  clues,
+                  story,
+                  dynamicQuests: combinedDynamicQuests,
+                  discoveredQuestIds,
+                  chunks,
+                  regions,
+                  departedEntityIds,
+                  playerCoord,
+                  flags,
+                  onExecuteMechanicAction: handleExecuteMechanicAction,
                 })}
 
                 <div style={{ display: "flex", gap: 6, marginTop: 8, paddingTop: 6, borderTop: "1px dashed rgba(255,255,255,0.12)" }}>
@@ -2272,7 +2870,7 @@ export function App() {
             </div>
           )}
 
-          {/* 右上角常驻极简小地图（对话时柔和半透、绝不消失）与展开式大地图 */}
+          {/* 右上角常驻极简小地图（对话时柔和半透、战斗时隐藏）与展开式大地图 */}
           <Minimap
             chunks={chunks}
             generatingChunkKeys={generatingChunkKeys}
@@ -2280,7 +2878,10 @@ export function App() {
             playerCoord={playerCoord}
             activeQuestStep={activeQuestStep}
             activeQuests={activeVisibleQuests}
+            discoveredQuestIds={discoveredQuestIds}
+            dynamicQuests={combinedDynamicQuests}
             onPinQuest={handlePinQuest}
+            onUntrackQuest={handleUntrackQuest}
             compiledPanels={compiledPanels}
             compiledMechanics={compiledMechanics}
             customAssets={customAssets}
@@ -2292,9 +2893,13 @@ export function App() {
             gaugeValues={gaugeValues}
             story={story}
             expanded={mapExpanded}
+            hideCorner={Boolean(activeBattle)}
             dimCorner={Boolean(activeDialogue)}
             onToggleExpanded={() => setMapExpanded((v) => !v)}
-            onCloseExpanded={() => setMapExpanded(false)}
+            onCloseExpanded={() => {
+              setMapExpanded(false);
+              blurActiveElement();
+            }}
             onOpenSource={(filePath) => {
               setDrawer("trace");
               void handleOpenRepoFile(filePath);

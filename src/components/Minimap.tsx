@@ -85,7 +85,10 @@ export interface MinimapProps {
   playerCoord: { cx: number; cy: number; tx: number; ty: number };
   activeQuestStep: QuestStep | null;
   activeQuests?: QuestStep[];
+  discoveredQuestIds?: string[];
+  dynamicQuests?: QuestStep[];
   onPinQuest?: (id: string) => void;
+  onUntrackQuest?: () => void;
   compiledPanels: Record<string, UIPanelDef>;
   compiledMechanics: Record<string, MechanicDef>;
   customAssets: Record<string, CustomAssetDef>;
@@ -112,6 +115,162 @@ interface MapOverlayMarker {
   label: string;
   color?: string;
   showEdgeArrow?: boolean;
+}
+
+export interface MapLabelInput {
+  id: string;
+  text: string;
+  anchorX: number;
+  anchorY: number;
+  width: number;
+  height: number;
+  /** 优先级：当前目标 ★ (30) > 自定义标记 (20) > 区域名 (10) */
+  priority: number;
+  preferredOffsetY?: number;
+  color?: string;
+  bgColor?: string;
+}
+
+export interface PlacedMapLabel extends MapLabelInput {
+  x: number;
+  y: number;
+  centerX: number;
+  centerY: number;
+  nudged: boolean;
+}
+
+function rectsOverlap(
+  ax: number, ay: number, aw: number, ah: number,
+  bx: number, by: number, bw: number, bh: number,
+  margin = 2,
+): boolean {
+  return !(
+    ax + aw + margin <= bx ||
+    bx + bw + margin <= ax ||
+    ay + ah + margin <= by ||
+    by + bh + margin <= ay
+  );
+}
+
+function rectOverlapArea(
+  ax: number, ay: number, aw: number, ah: number,
+  bx: number, by: number, bw: number, bh: number,
+  margin = 2,
+): number {
+  const ox = Math.max(0, Math.min(ax + aw + margin, bx + bw + margin) - Math.max(ax, bx));
+  const oy = Math.max(0, Math.min(ay + ah + margin, by + bh + margin) - Math.max(ay, by));
+  return ox * oy;
+}
+
+/**
+ * 大地图标签防重叠布局（A-9）：
+ * 按 priority 降序（当前目标 ★ > 自定义标记 > 区域名称）放置标签，
+ * 通过垂直偏移与水平错位避让已有边界框，杜绝标签堆叠成一团。
+ */
+export function layoutWorldMapLabels(
+  inputs: MapLabelInput[],
+  bounds: { width: number; height: number; pad?: number },
+): PlacedMapLabel[] {
+  const pad = bounds.pad ?? 4;
+  const sorted = [...inputs].sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    if (a.anchorY !== b.anchorY) return a.anchorY - b.anchorY;
+    if (a.anchorX !== b.anchorX) return a.anchorX - b.anchorX;
+    return a.id.localeCompare(b.id);
+  });
+
+  const placed: PlacedMapLabel[] = [];
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+  for (const item of sorted) {
+    const baseOy = item.preferredOffsetY ?? 0;
+    const stepY = item.height + 3;
+    const shiftX = Math.max(item.width * 0.65, 34);
+    const maxX = Math.max(pad, bounds.width - pad - item.width);
+    const maxY = Math.max(pad, bounds.height - pad - item.height);
+
+    const candidates: [number, number][] = [[0, baseOy]];
+    for (let k = 1; k <= 6; k++) {
+      candidates.push([0, baseOy - k * stepY]);
+      candidates.push([0, baseOy + k * stepY]);
+    }
+    const xOffsets = [-shiftX, shiftX, -shiftX * 1.65, shiftX * 1.65, -shiftX * 2.3, shiftX * 2.3];
+    for (const dx of xOffsets) {
+      candidates.push([dx, baseOy]);
+      for (let k = 1; k <= 4; k++) {
+        candidates.push([dx, baseOy - k * stepY]);
+        candidates.push([dx, baseOy + k * stepY]);
+      }
+    }
+
+    let bestX = clamp(item.anchorX - item.width / 2, pad, maxX);
+    let bestY = clamp(item.anchorY + baseOy - item.height / 2, pad, maxY);
+    let bestScore = Infinity;
+
+    for (const [dx, dy] of candidates) {
+      const cx = clamp(item.anchorX + dx - item.width / 2, pad, maxX);
+      const cy = clamp(item.anchorY + dy - item.height / 2, pad, maxY);
+      let hasHit = false;
+      let overlapSum = 0;
+      for (const p of placed) {
+        if (rectsOverlap(cx, cy, item.width, item.height, p.x, p.y, p.width, p.height, 2)) {
+          hasHit = true;
+          overlapSum += rectOverlapArea(cx, cy, item.width, item.height, p.x, p.y, p.width, p.height, 2);
+        }
+      }
+      if (!hasHit) {
+        bestX = cx;
+        bestY = cy;
+        bestScore = 0;
+        break;
+      }
+      const distPenalty = Math.hypot(cx + item.width / 2 - item.anchorX, cy + item.height / 2 - (item.anchorY + baseOy)) * 0.15;
+      const score = overlapSum * 10 + distPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = cx;
+        bestY = cy;
+      }
+    }
+
+    const centerX = bestX + item.width / 2;
+    const centerY = bestY + item.height / 2;
+    const nudged = Math.hypot(centerX - item.anchorX, centerY - (item.anchorY + baseOy)) > 4;
+    placed.push({
+      ...item,
+      x: Math.round(bestX),
+      y: Math.round(bestY),
+      centerX: Math.round(centerX),
+      centerY: Math.round(centerY),
+      nudged,
+    });
+  }
+
+  return placed;
+}
+
+/** A-4：若某条人物约定已被追踪为当前 activeQuestStep，则从青色菱形标记中去重 */
+export function dedupeCastRelocationsForMap(
+  relocations: CastRelocation[],
+  activeQuestStep: QuestStep | null,
+  resolvedTarget: ResolvedQuestTarget | null,
+): CastRelocation[] {
+  const active = relocations.filter((r) => r.status !== "met");
+  if (!activeQuestStep) return active;
+  return active.filter((r) => {
+    if (activeQuestStep.id === `rendezvous_${r.actorId}`) return false;
+    if (resolvedTarget?.entity && r.placedEntityId && resolvedTarget.entity.id === r.placedEntityId) return false;
+    const dest = r.placedChunk ?? r.targetChunk;
+    if (
+      resolvedTarget &&
+      resolvedTarget.chunk[0] === dest[0] &&
+      resolvedTarget.chunk[1] === dest[1] &&
+      (resolvedTarget.displayTargetName === r.name || activeQuestStep.targetName === r.name)
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 interface RenderMapOpts {
@@ -252,7 +411,7 @@ function renderMapToCanvas(opts: RenderMapOpts) {
       );
     }
 
-    // 区块内实体（仅绘制当前在场实体；NPC/Boss 清晰突出，非任务普通风物物件保持低调点位避免淹没目标）
+    // 区块内实体（仅绘制当前在场实体；NPC/Boss/敌人清晰突出，非任务普通风物物件保持低调点位避免淹没目标）
     for (const ent of chunk.entities ?? []) {
       if (!isEntityLive(ent, flags, departedEntitySet)) continue;
       const ex = baseX + (ent.x + 0.5) * pxPerTile;
@@ -267,6 +426,9 @@ function renderMapToCanvas(opts: RenderMapOpts) {
         ctx.strokeStyle = "#180d1e";
         ctx.lineWidth = 1;
         ctx.stroke();
+      } else if ((ent.kind as string) === "enemy") {
+        ctx.fillStyle = done ? "rgba(90, 181, 122, 0.55)" : "#ff8547";
+        ctx.fillRect(Math.round(ex - 1.5), Math.round(ey - 1.5), 3, 3);
       } else if (ent.kind === "npc") {
         ctx.fillStyle = done ? "#5ab57a" : "#ffd466";
         ctx.fillRect(Math.round(ex - 1.5), Math.round(ey - 1.5), 3, 3);
@@ -282,22 +444,31 @@ function renderMapToCanvas(opts: RenderMapOpts) {
     ctx.strokeRect(Math.floor(baseX) + 0.5, Math.floor(baseY) + 0.5, Math.round(pxPerChunk), Math.round(pxPerChunk));
   }
 
-  // 3) 规划区域名称标签（仅在展开大地图展示清晰标签；角落小地图不覆盖堆叠文字以免误认为已加载区块）
+  // 收集大地图文字标签，统一执行边界盒防重叠布局（A-9：★ 当前目标 > 自定义标记 > 区域名称）
+  const pendingLabels: MapLabelInput[] = [];
+
+  // 3) 规划区域名称标签（先收集，待与标记/任务标签统一防重叠）
   if (showRegionLabels && regions?.regions?.length) {
     ctx.save();
     ctx.font = showGrid ? "bold 11px sans-serif" : "10px sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
     for (const r of regions.regions) {
       const rx = toCanvasX(r.center[0] + 0.5);
       const ry = toCanvasY(r.center[1] + 0.5);
       if (rx < -30 || rx > W + 30 || ry < -16 || ry > H + 16) continue;
       const label = r.name.length > 7 && !showGrid ? r.name.slice(0, 6) : r.name;
-      ctx.fillStyle = "rgba(16, 10, 24, 0.75)";
-      const tw = ctx.measureText(label).width + 6;
-      ctx.fillRect(Math.round(rx - tw / 2), Math.round(ry - 7), Math.round(tw), 14);
-      ctx.fillStyle = "rgba(244, 235, 217, 0.88)";
-      ctx.fillText(label, Math.round(rx), Math.round(ry));
+      const tw = Math.ceil(ctx.measureText(label).width) + 8;
+      pendingLabels.push({
+        id: `region:${r.id}`,
+        text: label,
+        anchorX: rx,
+        anchorY: ry,
+        width: tw,
+        height: 15,
+        priority: 10,
+        preferredOffsetY: 0,
+        color: "rgba(244, 235, 217, 0.92)",
+        bgColor: "rgba(16, 10, 24, 0.80)",
+      });
     }
     ctx.restore();
   }
@@ -307,7 +478,8 @@ function renderMapToCanvas(opts: RenderMapOpts) {
     ctx.save();
     ctx.font = "bold 10px sans-serif";
     ctx.textAlign = "center";
-    for (const mk of overlayMarkers) {
+    for (let idx = 0; idx < overlayMarkers.length; idx++) {
+      const mk = overlayMarkers[idx];
       const mx = toCanvasX(mk.cx + (mk.tile ? (mk.tile[0] + 0.5) / CHUNK_SIZE : 0.5));
       const my = toCanvasY(mk.cy + (mk.tile ? (mk.tile[1] + 0.5) / CHUNK_SIZE : 0.5));
       const color = mk.color || "#7ee8fa";
@@ -364,11 +536,19 @@ function renderMapToCanvas(opts: RenderMapOpts) {
       ctx.fill();
       if (showMarkerLabels && mk.label) {
         const text = mk.label.slice(0, 12);
-        const tw = ctx.measureText(text).width + 6;
-        ctx.fillStyle = "rgba(16, 10, 24, 0.85)";
-        ctx.fillRect(Math.round(mx - tw / 2), Math.round(my - 19), Math.round(tw), 12);
-        ctx.fillStyle = color;
-        ctx.fillText(text, Math.round(mx), Math.round(my - 10));
+        const tw = Math.ceil(ctx.measureText(text).width) + 8;
+        pendingLabels.push({
+          id: `marker:${idx}:${mk.cx},${mk.cy}:${text}`,
+          text,
+          anchorX: mx,
+          anchorY: my,
+          width: tw,
+          height: 14,
+          priority: 20,
+          preferredOffsetY: -14,
+          color,
+          bgColor: "rgba(16, 10, 24, 0.88)",
+        });
       }
     }
     ctx.restore();
@@ -406,12 +586,19 @@ function renderMapToCanvas(opts: RenderMapOpts) {
       if (showMarkerLabels) {
         const lbl = `★ ${resolvedTarget.displayTargetName.slice(0, 10)}`;
         ctx.font = "bold 10px sans-serif";
-        ctx.textAlign = "center";
-        const tw = ctx.measureText(lbl).width + 6;
-        ctx.fillStyle = "rgba(18, 12, 26, 0.88)";
-        ctx.fillRect(Math.round(qx - tw / 2), Math.round(qy - 21), Math.round(tw), 13);
-        ctx.fillStyle = "#ffe57f";
-        ctx.fillText(lbl, Math.round(qx), Math.round(qy - 11));
+        const tw = Math.ceil(ctx.measureText(lbl).width) + 8;
+        pendingLabels.push({
+          id: `quest:${activeQuestStep.id}`,
+          text: lbl,
+          anchorX: qx,
+          anchorY: qy,
+          width: tw,
+          height: 15,
+          priority: 30,
+          preferredOffsetY: -16,
+          color: "#ffe57f",
+          bgColor: "rgba(24, 14, 34, 0.94)",
+        });
       }
     } else {
       const cxMid = W / 2;
@@ -448,6 +635,42 @@ function renderMapToCanvas(opts: RenderMapOpts) {
     ctx.restore();
   }
 
+  // 5.5) 统一绘制防重叠后的标签（按优先级升序绘制，确保高优先级始终位于顶层）
+  if (pendingLabels.length > 0) {
+    const placed = layoutWorldMapLabels(pendingLabels, { width: W, height: H, pad: 4 });
+    const drawOrder = [...placed].sort((a, b) => a.priority - b.priority);
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const lb of drawOrder) {
+      if (lb.nudged) {
+        ctx.save();
+        ctx.strokeStyle = lb.priority >= 30
+          ? "rgba(255, 229, 127, 0.55)"
+          : lb.priority >= 20
+            ? "rgba(126, 232, 250, 0.45)"
+            : "rgba(244, 235, 217, 0.30)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(lb.anchorX, lb.anchorY);
+        ctx.lineTo(lb.centerX, lb.centerY);
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.font = lb.priority >= 20 ? "bold 10px sans-serif" : (showGrid ? "bold 11px sans-serif" : "10px sans-serif");
+      ctx.fillStyle = lb.bgColor ?? "rgba(16, 10, 24, 0.84)";
+      ctx.fillRect(lb.x, lb.y, lb.width, lb.height);
+      if (lb.priority >= 30) {
+        ctx.strokeStyle = "rgba(255, 229, 127, 0.65)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lb.x + 0.5, lb.y + 0.5, lb.width - 1, lb.height - 1);
+      }
+      ctx.fillStyle = lb.color ?? "#f4ebd9";
+      ctx.fillText(lb.text, lb.centerX, lb.centerY);
+    }
+    ctx.restore();
+  }
+
   // 6) 玩家当前位置（高亮闪烁点）
   const px = toCanvasX((playerCoord.tx + 0.5) / CHUNK_SIZE);
   const py = toCanvasY((playerCoord.ty + 0.5) / CHUNK_SIZE);
@@ -472,7 +695,8 @@ function renderMapToCanvas(opts: RenderMapOpts) {
 
 export function Minimap(props: MinimapProps) {
   const {
-    chunks, generatingChunkKeys = [], regions, playerCoord, activeQuestStep, activeQuests = [], onPinQuest,
+    chunks, generatingChunkKeys = [], regions, playerCoord, activeQuestStep, activeQuests = [],
+    discoveredQuestIds = [], dynamicQuests = [], onPinQuest, onUntrackQuest,
     compiledPanels, compiledMechanics, customAssets, flags, departedEntityIds = [], castRelocations = [],
     inventory, clues, gaugeValues, story, expanded, hideCorner = false, dimCorner = false,
     onToggleExpanded, onCloseExpanded, onOpenSource, onExecuteMechanicAction,
@@ -489,7 +713,9 @@ export function Minimap(props: MinimapProps) {
     ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, departedEntitySet)
     : null;
   const activeRelocations = castRelocations.filter((r) => r.status !== "met");
-  const castMarkers: MapOverlayMarker[] = activeRelocations.map((r) => {
+  // A-4：若某条人物约定已作为当前 activeQuestStep 追踪，从青色菱形中去重，避免金色星与青色菱形重叠
+  const dedupedRelocations = dedupeCastRelocationsForMap(castRelocations, activeQuestStep, resolvedTarget);
+  const castMarkers: MapOverlayMarker[] = dedupedRelocations.map((r) => {
     const dest = r.placedChunk ?? r.targetChunk;
     return {
       cx: dest[0],
@@ -625,7 +851,7 @@ export function Minimap(props: MinimapProps) {
     hideCorner,
   ]);
 
-  // 角落小地图始终明确告诉玩家“金色标点指的是谁/哪儿”，无论在视野内还是视野外！
+  // B-4：仅在存在活跃追踪目标时展示小地图底部目标条；0 任务或取消追踪时保持纯洁小地图（无冗余底部栏）
   let targetPillLabel: string | null = null;
   if (activeQuestStep && resolvedTarget) {
     const dirText = formatShortDirection(playerCoord.cx, playerCoord.cy, resolvedTarget.chunk);
@@ -633,8 +859,8 @@ export function Minimap(props: MinimapProps) {
     targetPillLabel = dirText === "本地"
       ? `★ ${shortName}`
       : `★ ${dirText}·${shortName}`;
-  } else if (activeRelocations.length > 0) {
-    const r0 = activeRelocations[0];
+  } else if (dedupedRelocations.length > 0 && activeQuests.length > 0) {
+    const r0 = dedupedRelocations[0];
     const dest = r0.placedChunk ?? r0.targetChunk;
     const dirText = formatShortDirection(playerCoord.cx, playerCoord.cy, dest);
     targetPillLabel = `◇ ${dirText}·${r0.name}`;
@@ -644,10 +870,11 @@ export function Minimap(props: MinimapProps) {
 
   return (
     <>
-      {/* 右上角常驻小地图（清晰可见 + 单行追踪目标条；点击或按 M 展开大地图） */}
+      {/* 右上角常驻小地图（0 任务时纯地形+玩家+周边NPC点，无目标条；点击或按 M 展开大地图） */}
       {!hideCorner && (
         <div
           className={`minimap-corner ${dimCorner ? "dimmed" : ""}`}
+          data-testid="minimap-corner"
           role="button"
           tabIndex={0}
           title={targetPillLabel ? `${mapTitle} · ${targetPillLabel} [M]` : `${mapTitle} [M]`}
@@ -658,13 +885,11 @@ export function Minimap(props: MinimapProps) {
             <span className="minimap-compass-n">北</span>
             <span className="minimap-corner-key">M</span>
           </div>
-          <div className="minimap-footer-bar">
-            {targetPillLabel ? (
+          {targetPillLabel && (
+            <div className="minimap-footer-bar" data-testid="minimap-footer">
               <span className="minimap-target-text">{targetPillLabel}</span>
-            ) : (
-              <span className="minimap-idle-text">舆图</span>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -739,6 +964,12 @@ export function Minimap(props: MinimapProps) {
                       inventory,
                       clues,
                       story,
+                      dynamicQuests,
+                      discoveredQuestIds,
+                      chunks,
+                      regions,
+                      departedEntityIds,
+                      playerCoord,
                       flags,
                       onExecuteMechanicAction,
                     })}
@@ -761,7 +992,19 @@ export function Minimap(props: MinimapProps) {
 
                 {activeQuestStep && resolvedTarget && (
                   <div className="trace-item run" style={{ marginBottom: 8 }}>
-                    <div style={{ color: "var(--gold)", fontWeight: 700 }}>★ 当前指引：{activeQuestStep.title}</div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                      <span style={{ color: "var(--gold)", fontWeight: 700 }}>★ 当前指引：{activeQuestStep.title}</span>
+                      {onUntrackQuest && (
+                        <button
+                          type="button"
+                          className="pixel-btn"
+                          style={{ padding: "1px 6px", fontSize: 10 }}
+                          onClick={onUntrackQuest}
+                        >
+                          取消追踪
+                        </button>
+                      )}
+                    </div>
                     <div style={{ marginTop: 3, color: "var(--parchment)" }}>
                       目标：<b>{resolvedTarget.displayTargetName}</b>
                       {resolvedTarget.entity ? `（格 ${resolvedTarget.tile[0]},${resolvedTarget.tile[1]}）` : "（区域方位）"}
@@ -775,7 +1018,7 @@ export function Minimap(props: MinimapProps) {
                   </div>
                 )}
 
-                {activeQuests.length > 1 && onPinQuest && (
+                {activeQuests.length > 0 && onPinQuest && (
                   <div style={{ marginBottom: 8 }}>
                     <div style={{ fontSize: 12, color: "var(--gold)", fontWeight: 700, marginBottom: 4 }}>
                       切换追踪任务（{activeQuests.length}）
@@ -789,9 +1032,12 @@ export function Minimap(props: MinimapProps) {
                           key={q.id}
                           type="button"
                           className={`worldmap-quest-switch ${isTracked ? "active" : ""}`}
-                          onClick={() => onPinQuest(q.id)}
+                          onClick={() => {
+                            if (isTracked && onUntrackQuest) onUntrackQuest();
+                            else onPinQuest(q.id);
+                          }}
                         >
-                          <span>{isTracked ? "▶ " : "· "}{q.title}</span>
+                          <span>{isTracked ? "★ " : "· "}{q.title}</span>
                           <span className="worldmap-quest-dir">{dirShort}</span>
                         </button>
                       );

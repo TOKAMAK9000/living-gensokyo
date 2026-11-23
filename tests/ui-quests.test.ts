@@ -1,0 +1,272 @@
+import { describe, expect, it } from "vitest";
+import {
+  UNTRACKED_QUEST_ID,
+  formatQuestCategoryLabel,
+  isRendezvousQuest,
+  mergeQuestSteps,
+  partitionVisibleQuests,
+  pickTrackedQuestStep,
+} from "../src/components/QuestTracker";
+import {
+  MapLabelInput,
+  dedupeCastRelocationsForMap,
+  layoutWorldMapLabels,
+} from "../src/components/Minimap";
+import {
+  checkAndArmBootSentinel,
+  markBootCrashed,
+  markBootHealthy,
+} from "../src/persistence";
+import {
+  CastRelocation,
+  ChunkData,
+  QuestStep,
+  RegionsData,
+} from "../shared/world/types";
+import {
+  entityCanFulfillQuest,
+  relocationToQuestStep,
+  resolveQuestTarget,
+} from "../shared/world/questLink";
+
+function makeQuest(overrides: Partial<QuestStep> & Pick<QuestStep, "id" | "title" | "completeFlag">): QuestStep {
+  return {
+    chapterIndex: 0,
+    description: `${overrides.title} 描述`,
+    targetChunk: [0, -1],
+    targetName: overrides.title,
+    hint: "沿路探索",
+    ...overrides,
+  };
+}
+
+function makeChunk(cx: number, cy: number, region: string, entities: ChunkData["entities"] = []): ChunkData {
+  return {
+    cx,
+    cy,
+    biome: "forest",
+    region,
+    title: `${region}_${cx}_${cy}`,
+    ground: new Array(256).fill("grass"),
+    overlay: new Array(256).fill(null),
+    structures: [],
+    entities,
+    origin: "agent",
+  };
+}
+
+describe("BotW 零开局任务与 NPC 发现机制（B-1 / B-2 / B-4 / B-5）", () => {
+  const storyQuestChain: QuestStep[] = [
+    makeQuest({ id: "q_main_0", track: "main", title: "探查神社红雾", completeFlag: "flag_main_0" }),
+    makeQuest({ id: "q_side_0", track: "side", title: "林道旁的魔法使", completeFlag: "flag_side_0" }),
+    makeQuest({ id: "q_rumor_0", track: "rumor", title: "人里的夏咳", completeFlag: "flag_rumor_0" }),
+  ];
+
+  it("B-1：开局 discoveredQuestIds 为空时，即使 story.questChain 含无条件主线/支线/传闻，也严格返回 0 条活跃任务", () => {
+    const empty = partitionVisibleQuests(storyQuestChain, {}, []);
+    expect(empty.active).toEqual([]);
+    expect(empty.completed).toEqual([]);
+    expect(pickTrackedQuestStep(storyQuestChain, {}, null, [])).toBeNull();
+
+    // 即使玩家踏入其他区块设置了某个 flag，未通过 NPC 发现的任务依然不会自动塞满 HUD
+    const afterFlag = partitionVisibleQuests(storyQuestChain, { flag_reached_trail: true }, new Set());
+    expect(afterFlag.active).toEqual([]);
+    expect(pickTrackedQuestStep(storyQuestChain, { flag_reached_trail: true }, null, new Set())).toBeNull();
+  });
+
+  it("B-2：仅当 NPC 对话激活 activate_quest 或 move_npc 约定后，对应任务才显现并保留来源 NPC 信息", () => {
+    const withProvenance: QuestStep[] = storyQuestChain.map((q) =>
+      q.id === "q_main_0"
+        ? { ...q, sourceNpcId: "npc_marisa", sourceNpcName: "雾雨魔理沙", discoveredVia: "npc_dialogue" }
+        : q,
+    );
+    const afterTalk = partitionVisibleQuests(withProvenance, {}, ["q_main_0"]);
+    expect(afterTalk.active.map((q) => q.id)).toEqual(["q_main_0"]);
+    expect(afterTalk.active[0].sourceNpcName).toBe("雾雨魔理沙");
+    expect(formatQuestCategoryLabel(afterTalk.active[0])).toBe("主线");
+
+    const tracked = pickTrackedQuestStep(withProvenance, {}, null, ["q_main_0"]);
+    expect(tracked?.id).toBe("q_main_0");
+
+    // 完成后归入 completed 分组
+    const doneState = partitionVisibleQuests(withProvenance, { flag_main_0: true }, ["q_main_0"]);
+    expect(doneState.active).toEqual([]);
+    expect(doneState.completed.map((q) => q.id)).toEqual(["q_main_0"]);
+  });
+
+  it("B-4 / B-5：支持显式取消追踪（UNTRACKED_QUEST_ID）进入纯自由探索，并正确归类人物约定", () => {
+    const reloc: CastRelocation = {
+      id: "rel_1",
+      actorId: "marisa",
+      name: "雾雨魔理沙",
+      fromChunk: [0, 0],
+      targetRegion: "misty_lake",
+      targetChunk: [0, -3],
+      arrivalNote: "在雾之湖汇合",
+      status: "pending",
+      ts: 1,
+    };
+    const rendStep = relocationToQuestStep(reloc, null);
+    expect(isRendezvousQuest(rendStep)).toBe(true);
+    expect(formatQuestCategoryLabel(rendStep)).toBe("人物约定");
+
+    const combined = mergeQuestSteps(storyQuestChain, [rendStep]);
+    const discovered = ["q_main_0", rendStep.id];
+
+    // 默认优先追踪主线
+    expect(pickTrackedQuestStep(combined, {}, null, discovered)?.id).toBe("q_main_0");
+    // 手动切换追踪到人物约定
+    expect(pickTrackedQuestStep(combined, {}, rendStep.id, discovered)?.id).toBe(rendStep.id);
+    // 取消追踪进入纯自由探索
+    expect(pickTrackedQuestStep(combined, {}, UNTRACKED_QUEST_ID, discovered)).toBeNull();
+  });
+});
+
+describe("目标解析一致性、人物约定去重与大地图防重叠（A-2 / A-3 / A-4 / A-9）", () => {
+  const regions: RegionsData = {
+    start: { chunk: [0, 0], tile: [7, 9] },
+    bounds: { minX: -4, minY: -5, maxX: 4, maxY: 4 },
+    regions: [
+      { id: "hakurei_shrine", name: "博丽神社", biome: "shrine_grounds", center: [0, 0], radius: 1, description: "起点" },
+      { id: "misty_lake", name: "雾之湖", biome: "lake", center: [0, -3], radius: 1.5, description: "北方湖泊" },
+    ],
+  };
+
+  it("A-2 & A-3：resolveQuestTarget 能够识别 DialogueNode 级 setFlag 并统一吸附到真实实体坐标", () => {
+    const cirnoChunk = makeChunk(1, -3, "misty_lake", [
+      {
+        id: "ent_cirno",
+        kind: "npc",
+        name: "琪露诺",
+        x: 9,
+        y: 6,
+        marker: "!",
+        appearance: { hair: "#66b2ff", outfit: "#2c6ed5", accent: "#ffffff" },
+        dialogue: [
+          {
+            speaker: "琪露诺",
+            text: "本小姐是最强的！告诉你红雾是从北边飘来的！",
+            setFlag: "flag_cirno_hint",
+          },
+        ],
+      },
+    ]);
+    const quest = makeQuest({
+      id: "q_lake_clue",
+      title: "调查雾之湖",
+      targetRegion: "misty_lake",
+      targetChunk: [0, -3],
+      targetName: "雾之湖线索",
+      completeFlag: "flag_cirno_hint",
+    });
+
+    expect(entityCanFulfillQuest(cirnoChunk.entities[0], quest)).toBe(true);
+    const resolved = resolveQuestTarget(quest, { "1,-3": cirnoChunk }, regions, {});
+    expect(resolved.chunk).toEqual([1, -3]);
+    expect(resolved.tile).toEqual([9, 6]);
+    expect(resolved.displayTargetName).toBe("琪露诺");
+    expect(resolved.isRegionOnly).toBe(false);
+  });
+
+  it("A-4：当某人物约定已作为当前 activeQuestStep 追踪时，dedupeCastRelocationsForMap 会将其去重", () => {
+    const relMarisa: CastRelocation = {
+      id: "rel_marisa",
+      actorId: "marisa",
+      name: "雾雨魔理沙",
+      fromChunk: [0, 0],
+      targetRegion: "misty_lake",
+      targetChunk: [0, -3],
+      arrivalNote: "湖畔汇合",
+      status: "pending",
+      ts: 1,
+    };
+    const relReimuFriend: CastRelocation = {
+      id: "rel_sanae",
+      actorId: "sanae",
+      name: "东风谷早苗",
+      fromChunk: [0, 0],
+      targetRegion: "hakurei_shrine",
+      targetChunk: [2, 0],
+      arrivalNote: "东边山路汇合",
+      status: "pending",
+      ts: 2,
+    };
+    const trackedRend = relocationToQuestStep(relMarisa, regions);
+    const resolved = resolveQuestTarget(trackedRend, {}, regions, {});
+    const deduped = dedupeCastRelocationsForMap([relMarisa, relReimuFriend], trackedRend, resolved);
+    expect(deduped.map((r) => r.actorId)).toEqual(["sanae"]);
+  });
+
+  it("A-9：layoutWorldMapLabels 将垂直堆叠的 10 个标签避让展开，零重叠且严格按优先级保位（★ > 自定义 > 区域）", () => {
+    const stacked: MapLabelInput[] = [
+      { id: "quest", text: "★ 雾雨魔理沙", anchorX: 260, anchorY: 200, width: 84, height: 15, priority: 30, preferredOffsetY: -16 },
+      { id: "mk1", text: "红雾源头", anchorX: 260, anchorY: 200, width: 64, height: 14, priority: 20, preferredOffsetY: -14 },
+      { id: "mk2", text: "神社结界", anchorX: 260, anchorY: 202, width: 64, height: 14, priority: 20, preferredOffsetY: -14 },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: `reg_${i}`,
+        text: `幻想乡区域${i + 1}`,
+        anchorX: 260,
+        anchorY: 198 + i * 2,
+        width: 74,
+        height: 15,
+        priority: 10,
+        preferredOffsetY: 0,
+      })),
+    ];
+
+    const placed = layoutWorldMapLabels(stacked, { width: 520, height: 420, pad: 4 });
+    expect(placed).toHaveLength(10);
+
+    // 最高优先级 ★ 当前目标保持在其首选位置，未被挤走
+    const questPlaced = placed.find((p) => p.id === "quest")!;
+    expect(questPlaced.nudged).toBe(false);
+
+    // 全部 10 个标签之间两两零重叠，且全部位于画布边界内
+    for (let i = 0; i < placed.length; i++) {
+      const a = placed[i];
+      expect(a.x).toBeGreaterThanOrEqual(4);
+      expect(a.y).toBeGreaterThanOrEqual(4);
+      expect(a.x + a.width).toBeLessThanOrEqual(516);
+      expect(a.y + a.height).toBeLessThanOrEqual(416);
+      for (let j = i + 1; j < placed.length; j++) {
+        const b = placed[j];
+        const overlaps = !(
+          a.x + a.width <= b.x ||
+          b.x + b.width <= a.x ||
+          a.y + a.height <= b.y ||
+          b.y + b.height <= a.y
+        );
+        expect(overlaps, `标签 ${a.id} 与 ${b.id} 不应重叠`).toBe(false);
+      }
+    }
+  });
+});
+
+describe("启动哨兵防误判回滚（PT-5）", () => {
+  it("快速连续刷新（未发生未捕获崩溃）不会误触发回滚，仅真实启动崩溃循环才触发", () => {
+    const store = new Map<string, string>();
+    const orig = (globalThis as Record<string, unknown>).localStorage;
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    try {
+      // 模拟连续 3 次在 markBootHealthy 前快速刷新（无崩溃）
+      expect(checkAndArmBootSentinel("head1").crashLoopDetected).toBe(false);
+      expect(checkAndArmBootSentinel("head1").crashLoopDetected).toBe(false);
+      expect(checkAndArmBootSentinel("head1").crashLoopDetected).toBe(false);
+
+      // 模拟一次真实崩溃后重启，再崩溃后重启才触发回滚
+      markBootCrashed("head2");
+      expect(checkAndArmBootSentinel("head2").crashLoopDetected).toBe(true);
+
+      // 正常健康启动后清除崩溃状态
+      markBootHealthy("head2");
+      expect(checkAndArmBootSentinel("head2").crashLoopDetected).toBe(false);
+    } finally {
+      if (orig === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else (globalThis as Record<string, unknown>).localStorage = orig;
+    }
+  });
+});
