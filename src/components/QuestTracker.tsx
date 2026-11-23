@@ -26,6 +26,30 @@ export type QuestStepWithProvenance = QuestStep & {
   discoveredVia?: "npc_dialogue" | "rendezvous";
 };
 
+export interface QuestProvenanceInfo {
+  sourceNpcId?: string;
+  sourceNpcName?: string;
+  discoveredVia?: "npc_dialogue" | "rendezvous";
+}
+
+/** R4-3：将运行态记录的委托人来源信息（sourceNpcId / sourceNpcName / discoveredVia）合并到任务列表上 */
+export function applyQuestProvenance(
+  steps: QuestStepWithProvenance[],
+  provenance?: Record<string, QuestProvenanceInfo>,
+): QuestStepWithProvenance[] {
+  if (!provenance) return steps;
+  return steps.map((step) => {
+    const prov = provenance[step.id];
+    if (!prov) return step;
+    return {
+      ...step,
+      sourceNpcId: prov.sourceNpcId ?? step.sourceNpcId,
+      sourceNpcName: prov.sourceNpcName ?? step.sourceNpcName,
+      discoveredVia: prov.discoveredVia ?? step.discoveredVia,
+    };
+  });
+}
+
 const TRACK_META: Record<"main" | "side" | "rumor", { label: string; short: string; color: string }> = {
   main: { label: "主线", short: "主", color: "var(--gold)" },
   side: { label: "支线", short: "支", color: "#7ee8fa" },
@@ -379,6 +403,7 @@ export interface QuestTrackerCardProps {
   story: StoryData | null;
   dynamicQuests?: QuestStepWithProvenance[];
   discoveredQuestIds?: string[];
+  questProvenance?: Record<string, QuestProvenanceInfo>;
   chunks?: Record<string, ChunkData>;
   regions?: RegionsData | null;
   departedEntityIds?: string[];
@@ -394,13 +419,13 @@ export interface QuestTrackerCardProps {
 
 export function QuestTrackerCard(props: QuestTrackerCardProps) {
   const {
-    story, dynamicQuests, discoveredQuestIds = [], chunks = {}, regions = null, departedEntityIds = [],
+    story, dynamicQuests, discoveredQuestIds = [], questProvenance, chunks = {}, regions = null, departedEntityIds = [],
     flags, playerCoord, pinnedQuestId, onUntrackQuest,
     onOpenJournal,
   } = props;
   const [collapsed, setCollapsed] = useState(false);
 
-  const questChain = mergeQuestSteps(story?.questChain, dynamicQuests);
+  const questChain = applyQuestProvenance(mergeQuestSteps(story?.questChain, dynamicQuests), questProvenance);
   const departedSet = new Set(departedEntityIds);
   const { active: rawActive } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
   const active = dedupeOverlappingRendezvousQuests(rawActive, chunks, regions, flags, departedSet);
@@ -529,6 +554,7 @@ export interface GensokyoJournalDrawerProps {
   story: StoryData | null;
   dynamicQuests?: QuestStepWithProvenance[];
   discoveredQuestIds?: string[];
+  questProvenance?: Record<string, QuestProvenanceInfo>;
   chunks?: Record<string, ChunkData>;
   regions?: RegionsData | null;
   departedEntityIds?: string[];
@@ -559,7 +585,7 @@ const ITEM_KIND_LABEL: Record<ItemDef["kind"], string> = {
 
 export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
   const {
-    story, dynamicQuests, discoveredQuestIds = [], chunks = {}, regions = null, departedEntityIds = [],
+    story, dynamicQuests, discoveredQuestIds = [], questProvenance, chunks = {}, regions = null, departedEntityIds = [],
     flags, playerCoord, pinnedQuestId, onPinQuest, onUntrackQuest, inventory, clues, dialogueLog,
     compiledMechanics, compiledPanels, gaugeValues,
     activeTab, onChangeTab, onClose, onExecuteMechanicAction, onOpenSource,
@@ -576,7 +602,7 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
 
   const questOverridePanel = Object.values(compiledPanels).find((p) => p.overrideSlot === "quests") ?? null;
   const mechanicsList = Object.values(compiledMechanics);
-  const questChain = mergeQuestSteps(story?.questChain, dynamicQuests);
+  const questChain = applyQuestProvenance(mergeQuestSteps(story?.questChain, dynamicQuests), questProvenance);
   const departedSet = new Set(departedEntityIds);
   const { active: rawActiveQuests, completed: completedQuests } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
   const activeQuests = dedupeOverlappingRendezvousQuests(rawActiveQuests, chunks, regions, flags, departedSet);
@@ -626,7 +652,7 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
           </span>
         </div>
         {step.sourceNpcName && (
-          <div style={{ fontSize: 11, color: "#f6d583", marginTop: 3 }}>
+          <div data-testid="journal-quest-source" style={{ fontSize: 11, color: "#f6d583", marginTop: 3 }}>
             来源：{step.sourceNpcName}
           </div>
         )}

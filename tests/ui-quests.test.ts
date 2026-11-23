@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   UNTRACKED_QUEST_ID,
+  applyQuestProvenance,
   dedupeOverlappingRendezvousQuests,
   formatQuestCategoryLabel,
   isRendezvousQuest,
@@ -14,9 +15,12 @@ import {
   layoutWorldMapLabels,
 } from "../src/components/Minimap";
 import {
+  PlayerCheckpoint,
   checkAndArmBootSentinel,
+  loadCheckpointSync,
   markBootCrashed,
   markBootHealthy,
+  saveCheckpointSync,
 } from "../src/persistence";
 import {
   CastRelocation,
@@ -489,6 +493,109 @@ describe("启动哨兵防误判回滚（PT-5）", () => {
       // 正常健康启动后清除崩溃状态
       markBootHealthy("head2");
       expect(checkAndArmBootSentinel("head2").crashLoopDetected).toBe(false);
+    } finally {
+      if (orig === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else (globalThis as Record<string, unknown>).localStorage = orig;
+    }
+  });
+});
+
+describe("R4-3 委托人来源持久化与 A-5 存档完整往返（R4-3 / R4-4 / A-5）", () => {
+  it("R4-3：applyQuestProvenance 将 questId 对话发现的委托人 sourceNpcName 正确附着到 story.questChain 步骤并保持不可变", () => {
+    const latentStoryChain: QuestStep[] = [
+      makeQuest({ id: "q_reimu_mist", track: "main", title: "追查红雾源头", completeFlag: "flag_mist_done" }),
+      makeQuest({ id: "q_kasen_herb", track: "side", title: "采集山麓灵草", completeFlag: "flag_herb_done" }),
+    ];
+    const provenance = {
+      q_reimu_mist: { sourceNpcId: "ent_reimu", sourceNpcName: "博丽灵梦", discoveredVia: "npc_dialogue" as const },
+    };
+
+    const enriched = applyQuestProvenance(mergeQuestSteps(latentStoryChain, []), provenance);
+    const { active } = partitionVisibleQuests(enriched, {}, ["q_reimu_mist"]);
+    expect(active).toHaveLength(1);
+    expect(active[0].id).toBe("q_reimu_mist");
+    expect(active[0].sourceNpcId).toBe("ent_reimu");
+    expect(active[0].sourceNpcName).toBe("博丽灵梦");
+    expect(active[0].discoveredVia).toBe("npc_dialogue");
+    // 原数组对象未被直接修改
+    expect(latentStoryChain[0].sourceNpcName).toBeUndefined();
+  });
+
+  it("A-5：PlayerCheckpoint 同步保存/读取往返完整保留所有运行态覆盖层与委托人来源", () => {
+    const store = new Map<string, string>();
+    const orig = (globalThis as Record<string, unknown>).localStorage;
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    try {
+      const checkpoint: PlayerCheckpoint = {
+        gameId: "th06",
+        wx: 120,
+        wy: 152,
+        dir: "up",
+        character: "marisa",
+        safeWx: 120,
+        safeWy: 152,
+        headCommit: "abc1234",
+        updatedAt: 1700000000000,
+        flags: { flag_talked_reimu: true, flag_kedama_defeated: true },
+        inventory: [{ id: "item_orb", name: "红雾灵珠", kind: "clue_item", desc: "蕴含红雾魔力的灵珠" }],
+        clues: [{ id: "clue_north", title: "北风中的红雾", region: "hakurei_shrine", summary: "雾气自西北湖畔涌来" }],
+        unlockedMechanics: ["mist_meter"],
+        unlockedPanels: ["mist_panel"],
+        dialogueLog: [
+          { role: "divider", speaker: "", text: "博丽神社 · 博丽灵梦" },
+          { role: "npc", speaker: "博丽灵梦", title: "乐园的巫女", text: "这红雾很不寻常，去北边看看吧。" },
+          { role: "player", speaker: "雾雨魔理沙", text: "包在我身上！" },
+        ],
+        discoveredQuestIds: ["q_reimu_mist", "rendezvous_kasen"],
+        questProvenance: {
+          q_reimu_mist: { sourceNpcId: "ent_reimu", sourceNpcName: "博丽灵梦", discoveredVia: "npc_dialogue" },
+          rendezvous_kasen: { sourceNpcId: "ent_kasen", sourceNpcName: "茨木华扇", discoveredVia: "rendezvous" },
+        },
+        departedEntityIds: ["ent_kasen"],
+        castRelocations: [
+          {
+            id: "rel_kasen",
+            actorId: "kasen",
+            name: "茨木华扇",
+            fromChunk: [0, 0],
+            departedEntityId: "ent_kasen",
+            targetRegion: "kourindou",
+            targetChunk: [-1, 0],
+            arrivalNote: "在西侧小径等候",
+            status: "pending",
+            ts: 1700000000000,
+          },
+        ],
+        dynamicQuests: [
+          makeQuest({
+            id: "dyn_kasen_tea",
+            track: "side",
+            title: "替华扇带一包茶",
+            completeFlag: "flag_tea_done",
+            sourceNpcId: "ent_kasen",
+            sourceNpcName: "茨木华扇",
+            discoveredVia: "npc_dialogue",
+          }),
+        ],
+        gaugeValues: { mist_density: 64 },
+        pinnedQuestId: "q_reimu_mist",
+      };
+
+      saveCheckpointSync(checkpoint);
+      const restored = loadCheckpointSync();
+      expect(restored).toEqual(checkpoint);
+      expect(restored?.discoveredQuestIds).toEqual(["q_reimu_mist", "rendezvous_kasen"]);
+      expect(restored?.questProvenance?.q_reimu_mist?.sourceNpcName).toBe("博丽灵梦");
+      expect(restored?.departedEntityIds).toEqual(["ent_kasen"]);
+      expect(restored?.castRelocations).toHaveLength(1);
+      expect(restored?.dynamicQuests).toHaveLength(1);
+      expect(restored?.gaugeValues).toEqual({ mist_density: 64 });
+      expect(restored?.pinnedQuestId).toBe("q_reimu_mist");
+      expect(restored?.dialogueLog).toHaveLength(3);
     } finally {
       if (orig === undefined) delete (globalThis as Record<string, unknown>).localStorage;
       else (globalThis as Record<string, unknown>).localStorage = orig;

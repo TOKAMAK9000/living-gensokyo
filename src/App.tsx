@@ -17,13 +17,14 @@ import { Minimap } from "./components/Minimap";
 import { DialogueBox, DialogueTurn, detectSpeakerRole } from "./components/DialogueBox";
 import {
   GensokyoJournalDrawer, JournalTab, QuestStepWithProvenance, QuestTrackerCard,
-  UNTRACKED_QUEST_ID, dedupeOverlappingRendezvousQuests, formatQuestCategoryLabel,
-  isRendezvousQuest, mergeQuestSteps, partitionVisibleQuests, renderPanelSections,
+  UNTRACKED_QUEST_ID, applyQuestProvenance, dedupeOverlappingRendezvousQuests,
+  formatQuestCategoryLabel, isRendezvousQuest, mergeQuestSteps, partitionVisibleQuests,
+  renderPanelSections,
 } from "./components/QuestTracker";
 import {
-  PlayerCheckpoint, appendJournal, checkAndArmBootSentinel, clearSavedProgress,
-  loadCheckpointSync, loadRepoSnapshotFromIDB, markBootCrashed, markBootHealthy,
-  saveCheckpointSync, saveRepoSnapshotToIDB,
+  PlayerCheckpoint, QuestProvenanceRecord, appendJournal, checkAndArmBootSentinel,
+  clearSavedProgress, loadCheckpointSync, loadRepoSnapshotFromIDB, markBootCrashed,
+  markBootHealthy, saveCheckpointSync, saveRepoSnapshotToIDB,
 } from "./persistence";
 import {
   CHUNK_SIZE, CastRelocation, ChunkData, ClueDef, CustomAssetDef, DialogueChoice, DynamicPanelId,
@@ -182,11 +183,7 @@ export function App() {
   const [castRelocations, setCastRelocations] = useState<CastRelocation[]>([]);
   const [dynamicQuests, setDynamicQuests] = useState<QuestStep[]>([]);
   const [discoveredQuestIds, setDiscoveredQuestIds] = useState<string[]>([]);
-  const [questProvenance, setQuestProvenance] = useState<Record<string, {
-    sourceNpcId?: string;
-    sourceNpcName?: string;
-    discoveredVia?: "npc_dialogue" | "rendezvous";
-  }>>({});
+  const [questProvenance, setQuestProvenance] = useState<Record<string, QuestProvenanceRecord>>({});
   const [questToasts, setQuestToasts] = useState<QuestDiscoveryToastItem[]>([]);
   const [serverPriorityTargets, setServerPriorityTargets] = useState<[number, number][]>([]);
   const [customGrowthPrompt, setCustomGrowthPrompt] = useState("");
@@ -248,14 +245,8 @@ export function App() {
       sourceNpcName: r.name,
       discoveredVia: "rendezvous" as const,
     }));
-  const enrichedStoryQuests: QuestStepWithProvenance[] = (story?.questChain ?? []).map((q) => {
-    const prov = questProvenance[q.id];
-    return prov ? { ...q, ...prov } : q;
-  });
-  const enrichedDynamicQuests: QuestStepWithProvenance[] = dynamicQuests.map((q) => {
-    const prov = questProvenance[q.id];
-    return prov ? { ...q, ...prov } : q;
-  });
+  const enrichedStoryQuests: QuestStepWithProvenance[] = applyQuestProvenance(story?.questChain ?? [], questProvenance);
+  const enrichedDynamicQuests: QuestStepWithProvenance[] = applyQuestProvenance(dynamicQuests, questProvenance);
   const combinedDynamicQuests = mergeQuestSteps(enrichedDynamicQuests, rendezvousQuests);
   const allQuestSteps = mergeQuestSteps(enrichedStoryQuests, combinedDynamicQuests);
   const departedEntitySet = new Set(departedEntityIds);
@@ -363,7 +354,7 @@ export function App() {
   function applyRuntimeOverlay(
     overlay: RuntimeWorldOverlay | undefined,
     engine: GameCanvasEngine | null = engineRef.current,
-    opts?: { silentToasts?: boolean },
+    opts?: { silentToasts?: boolean; fallbackSourceNpc?: { id?: string; name?: string } },
   ) {
     if (!overlay) return;
     const dep = Array.isArray(overlay.departedEntityIds) ? overlay.departedEntityIds : [];
@@ -394,8 +385,8 @@ export function App() {
       for (const dq of overlay.dynamicQuests) {
         registerDiscoveredQuest(dq.id, {
           step: dq,
-          sourceNpcId: dq.sourceNpcId,
-          sourceNpcName: dq.sourceNpcName,
+          sourceNpcId: dq.sourceNpcId ?? opts?.fallbackSourceNpc?.id,
+          sourceNpcName: dq.sourceNpcName ?? opts?.fallbackSourceNpc?.name,
           via: dq.discoveredVia ?? "npc_dialogue",
           silent: opts?.silentToasts,
         });
@@ -404,7 +395,12 @@ export function App() {
     if (Array.isArray(overlay.discoveredQuestIds)) {
       for (const qid of overlay.discoveredQuestIds) {
         if (!discoveredQuestIdsRef.current.has(qid)) {
-          registerDiscoveredQuest(qid, { silent: opts?.silentToasts });
+          registerDiscoveredQuest(qid, {
+            sourceNpcId: opts?.fallbackSourceNpc?.id,
+            sourceNpcName: opts?.fallbackSourceNpc?.name,
+            via: "npc_dialogue",
+            silent: opts?.silentToasts,
+          });
         }
       }
     }
@@ -1291,6 +1287,7 @@ export function App() {
       unlockedPanels,
       dialogueLog,
       discoveredQuestIds,
+      questProvenance,
       departedEntityIds,
       castRelocations,
       dynamicQuests,
@@ -1301,7 +1298,7 @@ export function App() {
     setSavedCheckpoint(cp);
   }, [
     flags, inventory, clues, unlockedMechanics, unlockedPanels, dialogueLog,
-    discoveredQuestIds, departedEntityIds, castRelocations, dynamicQuests, gaugeValues, pinnedQuestId,
+    discoveredQuestIds, questProvenance, departedEntityIds, castRelocations, dynamicQuests, gaugeValues, pinnedQuestId,
     playerCoord, head, inTitle, character, selectedGameId,
   ]);
 
@@ -1565,6 +1562,27 @@ export function App() {
       discoveredQuestIdsRef.current = restoredDiscovered;
       setDiscoveredQuestIds(Array.from(restoredDiscovered));
     }
+    const restoredProvenance: Record<string, QuestProvenanceRecord> = { ...(cp.questProvenance ?? {}) };
+    for (const dq of cp.dynamicQuests ?? []) {
+      if (dq.sourceNpcName && !restoredProvenance[dq.id]?.sourceNpcName) {
+        restoredProvenance[dq.id] = {
+          sourceNpcId: dq.sourceNpcId,
+          sourceNpcName: dq.sourceNpcName,
+          discoveredVia: dq.discoveredVia ?? "npc_dialogue",
+        };
+      }
+    }
+    for (const r of cp.castRelocations ?? []) {
+      const rid = `rendezvous_${r.actorId}`;
+      if (!restoredProvenance[rid]?.sourceNpcName) {
+        restoredProvenance[rid] = {
+          sourceNpcId: r.departedEntityId,
+          sourceNpcName: r.name,
+          discoveredVia: "rendezvous",
+        };
+      }
+    }
+    setQuestProvenance(restoredProvenance);
     if (cp.pinnedQuestId !== undefined) setPinnedQuestId(cp.pinnedQuestId);
     setDialogueLog(Array.isArray(cp.dialogueLog) ? cp.dialogueLog : []);
     setInTitle(false);
@@ -2158,7 +2176,11 @@ export function App() {
           });
         }
       }
-      if (res.runtimeOverlay) applyRuntimeOverlay(res.runtimeOverlay);
+      if (res.runtimeOverlay) {
+        applyRuntimeOverlay(res.runtimeOverlay, engineRef.current, {
+          fallbackSourceNpc: { id: dlg.entity.id, name: dlg.entity.name },
+        });
+      }
       const hero = PLAYER_CHARACTERS[character];
       const nextHistory = [
         ...(dlg.freeHistory ?? []),
@@ -2568,6 +2590,7 @@ export function App() {
                 story={story}
                 dynamicQuests={combinedDynamicQuests}
                 discoveredQuestIds={discoveredQuestIds}
+                questProvenance={questProvenance}
                 chunks={chunks}
                 regions={regions}
                 departedEntityIds={departedEntityIds}
@@ -2774,6 +2797,7 @@ export function App() {
               story={story}
               dynamicQuests={combinedDynamicQuests}
               discoveredQuestIds={discoveredQuestIds}
+              questProvenance={questProvenance}
               chunks={chunks}
               regions={regions}
               departedEntityIds={departedEntityIds}
