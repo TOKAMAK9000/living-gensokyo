@@ -9,6 +9,10 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { GameCanvasEngine, TileInspectInfo } from "./engine/canvas";
+import { OverworldCombatSnapshot } from "./engine/overworldCombat";
+import { StgBattleResult, StgSnapshot } from "./engine/stgEngine";
+import { CombatHud } from "./components/CombatHud";
+import { StgBattleOverlay } from "./components/StgBattleOverlay";
 import { Minimap } from "./components/Minimap";
 import { DialogueBox, DialogueTurn, detectSpeakerRole } from "./components/DialogueBox";
 import {
@@ -176,6 +180,7 @@ export function App() {
   const [customGrowthPrompt, setCustomGrowthPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
   const [generatingChunkKeys, setGeneratingChunkKeys] = useState<string[]>([]);
+  const [overworldCombatSnap, setOverworldCombatSnap] = useState<OverworldCombatSnapshot | null>(null);
   const [activeBattle, setActiveBattle] = useState<ActiveBattleState | null>(null);
   const [llmError, setLlmError] = useState<LlmErrorNotice | null>(null);
   const [llmErrorDismissed, setLlmErrorDismissed] = useState(false);
@@ -632,14 +637,11 @@ export function App() {
 
   // PT-2 / PT-4：打开标题页、对话、大地图、抽屉或 Boss STG 时冻结主画布移动与战斗输入
   useEffect(() => {
-    const eng = engineRef.current as (GameCanvasEngine & {
-      setInputBlocked?: (blocked: boolean) => void;
-      setPaused?: (paused: boolean) => void;
-    }) | null;
+    const eng = engineRef.current;
     if (!eng) return;
     const modalOpen = Boolean(inTitle || activeDialogue || mapExpanded || drawer || activeBattle);
-    eng.setInputBlocked?.(modalOpen);
-    eng.setPaused?.(modalOpen);
+    eng.setInputBlocked(modalOpen);
+    eng.setPaused(modalOpen);
   }, [inTitle, activeDialogue, mapExpanded, drawer, activeBattle]);
 
   // PT-1：暴露严格只读的 window.__GENSOKYO_DEBUG__ 检查器（零作弊/传送/修改器）
@@ -650,10 +652,7 @@ export function App() {
       enumerable: true,
       get: () => {
         const s = snapshotSourceRef.current;
-        const eng = engineRef.current as (GameCanvasEngine & {
-          getOverworldCombatSnapshot?: () => Record<string, unknown>;
-          getCombatDebugSnapshot?: () => Record<string, unknown>;
-        }) | null;
+        const eng = engineRef.current;
         const curCh = s.chunks[chunkKey(s.playerCoord.cx, s.playerCoord.cy)];
         const depSet = new Set(s.departedEntityIds);
         const visibleEntities = (curCh?.entities ?? [])
@@ -667,9 +666,8 @@ export function App() {
             done: Boolean(e.completedIfFlag && s.flags[e.completedIfFlag]),
             encounterId: e.encounterId ?? null,
           }));
-        const overworldCombat = eng?.getOverworldCombatSnapshot?.()
-          ?? eng?.getCombatDebugSnapshot?.()
-          ?? null;
+        const canvasDebug = eng?.getDebugSnapshot(performance.now()) ?? null;
+        const overworldCombat = canvasDebug?.overworldCombat ?? null;
         return Object.freeze({
           inTitle: s.inTitle,
           player: Object.freeze({
@@ -798,6 +796,47 @@ export function App() {
     };
     engine.onWatchdogAnomaly = (reason) => {
       showBanner(`⚠ 守护进程：${reason}`);
+    };
+    setOverworldCombatSnap(engine.combat.getSnapshot(performance.now()));
+    engine.onCombatChange = (snap) => {
+      setOverworldCombatSnap(snap);
+    };
+    engine.onEnemyDefeated = (entity, chunk) => {
+      const defeatFlag = entity.combat?.defeatFlag ?? entity.completedIfFlag;
+      const addedFlags: string[] = [];
+      if (defeatFlag) {
+        addedFlags.push(defeatFlag);
+        setFlags((prev) => (prev[defeatFlag] ? prev : { ...prev, [defeatFlag]: true }));
+      }
+      const dropItem = entity.combat?.dropItem;
+      if (dropItem) {
+        setInventory((prev) => (prev.some((x) => x.id === dropItem.id) ? prev : [...prev, dropItem]));
+        showBanner(`✦ 击退「${entity.name}」，获得「${dropItem.name}」`);
+      } else {
+        showBanner(`✦ 击退「${entity.name}」`);
+      }
+      postPlayerEvent({
+        type: "combat_enemy_defeated",
+        importance: "normal",
+        cx: chunk.cx,
+        cy: chunk.cy,
+        entityId: entity.id,
+        entityName: entity.name,
+        extraFlags: addedFlags,
+        summary: `在区块 (${chunk.cx},${chunk.cy}) 击退「${entity.name}」${dropItem ? `并拾获「${dropItem.name}」` : ""}`,
+        payload: {
+          defeatFlag: defeatFlag ?? null,
+          dropItemId: dropItem?.id ?? null,
+          dropItemName: dropItem?.name ?? null,
+        },
+      });
+    };
+    engine.onPlayerDowned = (info) => {
+      showBanner(
+        info.restoredToShrine
+          ? "体力耗尽，八云紫的隙间将你安全送回博丽神社整备"
+          : "体力耗尽，已退回附近安全点恢复状态",
+      );
     };
 
     engine.start();
@@ -1670,7 +1709,7 @@ export function App() {
   }
 
   /** C-9：Boss 弹幕战胜利回调 —— 写入 victoryFlag、发放奖励与线索、上报事件并平滑回到世界 */
-  function handleBattleVictory(stats?: { score?: number; graze?: number; durationSec?: number; livesRemaining?: number }) {
+  function handleBattleVictory(result: StgBattleResult) {
     const battle = snapshotSourceRef.current.activeBattle;
     stgDebugSnapshotRef.current = null;
     setActiveBattle(null);
@@ -1715,19 +1754,21 @@ export function App() {
       entityId: sourceEntity?.id,
       entityName: encounter.bossName,
       extraFlags: newFlags,
-      summary: `在弹幕战中战胜「${encounter.bossName}」${stats?.score ? `（得分 ${stats.score}）` : ""}`,
+      summary: `在弹幕战中战胜「${encounter.bossName}」（得分 ${result.score} · 擦弹 ${result.graze}）`,
       payload: {
         encounterId: encounter.id,
         victoryFlag: encounter.victoryFlag,
-        score: stats?.score ?? 0,
-        graze: stats?.graze ?? 0,
-        livesRemaining: stats?.livesRemaining ?? 0,
+        score: result.score,
+        graze: result.graze,
+        livesRemaining: result.livesRemaining,
+        bombsRemaining: result.bombsRemaining,
+        spellCardsCaptured: result.spellCardsCaptured,
       },
     });
   }
 
   /** C-9：Boss 弹幕战撤退/败北返回大地图 */
-  function handleBattleRetreat(stats?: { score?: number; graze?: number }) {
+  function handleBattleRetreat(result: StgBattleResult) {
     const battle = snapshotSourceRef.current.activeBattle;
     stgDebugSnapshotRef.current = null;
     setActiveBattle(null);
@@ -1744,8 +1785,8 @@ export function App() {
       summary: `与「${encounter.bossName}」的弹幕战暂告撤退`,
       payload: {
         encounterId: encounter.id,
-        score: stats?.score ?? 0,
-        graze: stats?.graze ?? 0,
+        score: result.score,
+        graze: result.graze,
       },
     });
   }
@@ -2127,6 +2168,7 @@ export function App() {
         if (res.compiled.story) setStory(res.compiled.story);
         if (res.compiled.regions) setRegions(res.compiled.regions);
         if (res.compiled.mechanics) setCompiledMechanics(res.compiled.mechanics);
+        if (res.compiled.encounters) setCompiledEncounters(res.compiled.encounters);
         if (res.compiled.panels) {
           setCompiledPanels(res.compiled.panels);
           setUnlockedPanels((prev) => Array.from(new Set([...prev, ...Object.keys(res.compiled.panels)])));
@@ -2147,6 +2189,7 @@ export function App() {
         if (res.panel.overrideSlot === "minimap") {
           setMapExpanded(true);
         } else if (res.panel.overrideSlot === "quests") {
+          setJournalTab("override");
           setDrawer("journal");
         } else {
           setDrawer(res.panel.id);
@@ -2726,7 +2769,7 @@ export function App() {
               <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>世界仓库源码文件：</div>
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 8 }}>
                 {repoFiles
-                  .filter((f) => f === "AGENTS.md" || f === "SEED_SCOPE.md" || f.startsWith("bible/") || f.startsWith("map/") || f.startsWith("mechanics/") || f.startsWith("ui/") || f.startsWith("assets/"))
+                  .filter((f) => f === "AGENTS.md" || f === "SEED_SCOPE.md" || f.startsWith("bible/") || f.startsWith("map/") || f.startsWith("mechanics/") || f.startsWith("encounters/") || f.startsWith("ui/") || f.startsWith("assets/"))
                   .map((f) => (
                     <button key={f} className="pixel-btn" style={{ fontSize: 11, padding: "3px 7px" }} onClick={() => void handleOpenRepoFile(f)}>
                       {f}
@@ -2907,8 +2950,30 @@ export function App() {
             onExecuteMechanicAction={handleExecuteMechanicAction}
           />
 
+          {/* C-5：左下角《奇奇怪界》式大地图即时战斗轻量 HUD（对话/大地图/STG 期间自动隐退） */}
+          {overworldCombatSnap && (
+            <CombatHud
+              character={character}
+              snapshot={overworldCombatSnap}
+              visible={!activeDialogue && !activeBattle && !mapExpanded}
+            />
+          )}
+
+          {/* C-6 / C-9：东方 Project 传统纵版 Boss STG 弹幕战全屏覆盖层 */}
+          {activeBattle && (
+            <StgBattleOverlay
+              encounter={activeBattle.encounter}
+              character={character}
+              onVictory={handleBattleVictory}
+              onRetreat={handleBattleRetreat}
+              onSnapshotChange={(snap: StgSnapshot) => {
+                stgDebugSnapshotRef.current = { ...snap };
+              }}
+            />
+          )}
+
           {/* 底部默认完全留空；仅在系统菜单中主动开启调试栏时才显示瓦片与日志 */}
-          {showDebugHud && !activeDialogue && (
+          {showDebugHud && !activeDialogue && !activeBattle && (
             <div className="hud-bottom-bar">
               {inspectInfo && inspectInfo.chunk && (
                 <div className="pixel-panel" style={{ padding: "4px 8px", fontSize: 11 }}>
