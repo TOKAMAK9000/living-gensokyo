@@ -31,6 +31,7 @@ export async function generateLiveNpcReply(opts: {
   history?: FreeDialogueTurn[];
   compiled: CompiledWorld;
   runtime: WorldRuntimeState;
+  signal?: AbortSignal;
 }): Promise<FreeDialogueReply> {
   const cfg = getLLMConfigFromEnv();
   if (!cfg.apiKey) {
@@ -81,6 +82,7 @@ ${baseDialogue}
         "Content-Type": "application/json",
         Authorization: `Bearer ${cfg.apiKey}`,
       },
+      signal: opts.signal,
       body: JSON.stringify({
         model: cfg.model,
         temperature: 0.8,
@@ -144,6 +146,9 @@ ${baseDialogue}
       wakeDirector: Boolean(parsed.wakeDirector),
     };
   } catch (err) {
+    if (opts.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      return { ok: false, error: "对话请求已中止" };
+    }
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }

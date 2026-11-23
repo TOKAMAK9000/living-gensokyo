@@ -17,7 +17,13 @@ import {
   generateChunkWithBuilder, generateGrowthWithRulesmithAndInterface,
   runDirectorCampaignPlan,
 } from "./agents";
-import { disposeCampaignSessions, refreshPiModels } from "./piRuntime";
+import { abortActiveAgentRuns, disposeCampaignSessions, refreshPiModels } from "./piRuntime";
+import {
+  CLIENT_DISCONNECT_ABORT_MS,
+  createDisconnectCleanupController,
+  resolveDisconnectAbortMs,
+} from "./disconnectCleanup";
+export { CLIENT_DISCONNECT_ABORT_MS, createDisconnectCleanupController, resolveDisconnectAbortMs };
 import { WorldRuntimeState, hasGeneratedOrthogonalNeighbor, isDirectorInitReady } from "./worldRuntime";
 import { createFixedShrineOriginChunk } from "../shared/world/shrineOrigin";
 import { chunkDataToSourceTS } from "../shared/world/serialize";
@@ -218,7 +224,49 @@ function scheduleReactiveDirector(reason: string, delayMs = 2800) {
   }, delayMs);
 }
 const sseClients = new Set<http.ServerResponse>();
+const activeDialogueAborts = new Set<AbortController>();
+let disconnectCleanupSeq = 0;
 const TRACE_LOG_FILE = path.join(process.cwd(), ".cache", "traces.jsonl");
+
+const disconnectGraceMs = resolveDisconnectAbortMs();
+const disconnectCleanup = createDisconnectCleanupController({
+  getClientCount: () => sseClients.size,
+  graceMs: disconnectGraceMs,
+  onCleanup: async () => {
+    if (sseClients.size > 0) return;
+    disconnectCleanupSeq += 1;
+    if (reactiveDirectorTimer) {
+      clearTimeout(reactiveDirectorTimer);
+      reactiveDirectorTimer = null;
+    }
+    let abortedDialogueCount = 0;
+    for (const ac of [...activeDialogueAborts]) {
+      if (!ac.signal.aborted) {
+        abortedDialogueCount += 1;
+        ac.abort();
+      }
+    }
+    const res = await abortActiveAgentRuns("前端页面已关闭，中止在途 LLM 调用并回滚未提交草稿");
+    if (sseClients.size === 0 && directorInitPending) {
+      directorInitPending = false;
+      directorPromise = null;
+    }
+    const headShort = repo ? repo.head.slice(0, 8) : "none";
+    const detail =
+      res.abortedCount > 0 || abortedDialogueCount > 0
+        ? `前端页面已关闭（宽限 ${disconnectGraceMs}ms 后仍无活跃连接）：已中止 ${res.abortedCount} 个在途 Agent 任务${abortedDialogueCount > 0 ? `与 ${abortedDialogueCount} 个自由对话请求` : ""}，回滚 ${res.rolledBackDirs.length} 个未提交工作区，保留干净版本 ${headShort}`
+        : `前端页面已关闭（宽限 ${disconnectGraceMs}ms 后仍无活跃连接）：无在途任务，保留干净版本 ${headShort}`;
+    console.log(`[gensokyo-server][disconnect-cleanup] ${detail}`);
+    pushTrace({
+      id: `disconnect_cleanup_${Date.now()}`,
+      ts: Date.now(),
+      agent: "system",
+      action: "disconnect-cleanup",
+      detail,
+      status: res.abortedCount > 0 || abortedDialogueCount > 0 ? "warn" : "ok",
+    });
+  },
+});
 
 function rotateCampaignSession(gameId: string, character: PlayerCharacterId): string {
   if (currentCampaignId) {
@@ -257,8 +305,13 @@ function getCurrentCampaignContext(): CampaignContext {
 
 function broadcast(event: string, payload: unknown) {
   const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const res of sseClients) {
-    try { res.write(msg); } catch { sseClients.delete(res); }
+  for (const res of [...sseClients]) {
+    try {
+      res.write(msg);
+    } catch {
+      sseClients.delete(res);
+      if (sseClients.size === 0) disconnectCleanup.onClientDisconnect();
+    }
   }
 }
 
@@ -429,6 +482,7 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
   if (inFlightChunks.has(key)) return inFlightChunks.get(key)!;
 
   const seq = campaignSeq;
+  const cleanupSeq = disconnectCleanupSeq;
   const campaign = getCurrentCampaignContext();
   let p: Promise<{ ok: boolean; chunk: unknown; error?: string }> | null = null;
   p = (async () => {
@@ -438,6 +492,9 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
       }
       if (seq !== campaignSeq) {
         return { ok: false, chunk: null, error: "战役已切换，已取消旧区块生成" };
+      }
+      if (cleanupSeq !== disconnectCleanupSeq) {
+        return { ok: false, chunk: null, error: "前端页面已关闭，已取消区块生成" };
       }
       if (worldRuntime.agentsPaused || worldRuntime.llmError?.fatal) {
         return { ok: false, chunk: null, error: "后台 Agent 生成已暂停（零兜底）" };
@@ -501,6 +558,7 @@ function getPublicLLMInfo() {
 function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
   if (!getLLMConfigFromEnv().apiKey) return;
   const seq = campaignSeq;
+  const cleanupSeq = disconnectCleanupSeq;
   directorInitPending = true;
   let dirTask: Promise<void> | null = null;
   dirTask = (async () => {
@@ -509,10 +567,10 @@ function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
         campaign, repo, () => compiled, pushTrace, getPlayerContext, undefined, getRuntimeHooks(seq),
       );
       if (dirRes.ok) await applyCommit(dirRes.touched, seq);
-      if (seq !== campaignSeq || !compiled.regions) return;
+      if (seq !== campaignSeq || cleanupSeq !== disconnectCleanupSeq || !compiled.regions) return;
       // 若 Director 尚未在 (0,0) 放置开场实体，在释放外围 Builder 门禁前先由 (0,0) 补位
       if ((compiled.chunks["0,0"]?.entities?.length ?? 0) === 0 && !worldRuntime.agentsPaused && !worldRuntime.llmError?.fatal) {
-        for (let attempt = 0; attempt < 2 && seq === campaignSeq; attempt++) {
+        for (let attempt = 0; attempt < 2 && seq === campaignSeq && cleanupSeq === disconnectCleanupSeq; attempt++) {
           const r0 = await generateChunkWithBuilder(
             0, 0, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks(seq),
           );
@@ -528,7 +586,7 @@ function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
         if (directorPromise === dirTask) directorPromise = null;
       }
     }
-    if (seq === campaignSeq && isDirectorInitReady(compiled, directorInitPending)) {
+    if (seq === campaignSeq && cleanupSeq === disconnectCleanupSeq && isDirectorInitReady(compiled, directorInitPending)) {
       pumpPriorityChunks();
     }
   })();
@@ -628,7 +686,16 @@ const server = http.createServer(async (req, res) => {
     });
     res.write(`event: hello\ndata: ${JSON.stringify({ head: repo.head })}\n\n`);
     sseClients.add(res);
-    req.on("close", () => sseClients.delete(res));
+    disconnectCleanup.onClientConnect();
+    let closed = false;
+    const handleClose = () => {
+      if (closed) return;
+      closed = true;
+      sseClients.delete(res);
+      disconnectCleanup.onClientDisconnect();
+    };
+    req.on("close", handleClose);
+    res.on("close", handleClose);
     return;
   }
 
@@ -1013,15 +1080,33 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { ok: false, error: `区块 (${cx},${cy}) 中未找到实体 ${entityId}` });
       return;
     }
-    const r = await generateLiveNpcReply({
-      entity,
-      cx,
-      cy,
-      message,
-      history,
-      compiled,
-      runtime: worldRuntime,
-    });
+    const abortController = new AbortController();
+    activeDialogueAborts.add(abortController);
+    const onResponseClose = () => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+    res.on("close", onResponseClose);
+    let r;
+    try {
+      r = await generateLiveNpcReply({
+        entity,
+        cx,
+        cy,
+        message,
+        history,
+        compiled,
+        runtime: worldRuntime,
+        signal: abortController.signal,
+      });
+    } finally {
+      res.off("close", onResponseClose);
+      activeDialogueAborts.delete(abortController);
+    }
+    if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+      return;
+    }
     if (!r.ok || !r.reply) {
       sendJson(res, 200, { ok: false, error: r.error ?? "即时回应失败" });
       return;
@@ -1189,6 +1274,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 const port = Number(process.env.PORT || 8787);
-server.listen(port, "127.0.0.1", () => {
-  console.log(`[gensokyo-server] listening on http://127.0.0.1:${port}`);
-});
+if (!process.env.VITEST) {
+  server.listen(port, "127.0.0.1", () => {
+    console.log(`[gensokyo-server] listening on http://127.0.0.1:${port}`);
+  });
+}

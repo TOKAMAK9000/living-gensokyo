@@ -414,10 +414,12 @@ export function App() {
     if (Array.isArray(overlay.priorityTargets)) setServerPriorityTargets(overlay.priorityTargets);
   }
 
-  // 最新玩家完整快照引用（供事件上报、遥测与 SSE 回调读取最新值）
+  // 最新玩家完整快照引用（供事件上报、遥测、SSE 回调与页面关闭前同步落盘读取最新值）
   const snapshotSourceRef = useRef({
     inTitle,
+    selectedGameId,
     character,
+    head,
     playerCoord,
     chunks,
     regions,
@@ -427,13 +429,17 @@ export function App() {
     gaugeValues,
     unlockedMechanics,
     unlockedPanels,
+    dialogueLog,
     discoveredQuestIds,
+    questProvenance,
     pinnedQuestId,
     activeVisibleQuests,
     activeQuestStep,
     resolvedActiveTarget,
     activeDialogue,
     departedEntityIds,
+    castRelocations,
+    dynamicQuests,
     drawer,
     journalTab,
     mapExpanded,
@@ -444,7 +450,9 @@ export function App() {
   });
   snapshotSourceRef.current = {
     inTitle,
+    selectedGameId,
     character,
+    head,
     playerCoord,
     chunks,
     regions,
@@ -454,13 +462,17 @@ export function App() {
     gaugeValues,
     unlockedMechanics,
     unlockedPanels,
+    dialogueLog,
     discoveredQuestIds,
+    questProvenance,
     pinnedQuestId,
     activeVisibleQuests,
     activeQuestStep,
     resolvedActiveTarget,
     activeDialogue,
     departedEntityIds,
+    castRelocations,
+    dynamicQuests,
     drawer,
     journalTab,
     mapExpanded,
@@ -1266,34 +1278,40 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [inTitle, unlockedPanels, compiledPanels, mapExpanded, drawer, journalTab, showDialogueHistory]);
 
-  // 持久化玩家状态（A-5：完整保存运行态覆盖层与 BotW 任务发现记录）
-  useEffect(() => {
-    if (inTitle || !engineRef.current) return;
+  function buildCurrentCheckpoint(): PlayerCheckpoint | null {
+    const s = snapshotSourceRef.current;
     const engine = engineRef.current;
-    const cp: PlayerCheckpoint = {
-      gameId: selectedGameId,
+    if (s.inTitle || !engine) return null;
+    return {
+      gameId: s.selectedGameId,
       wx: engine.wx,
       wy: engine.wy,
       dir: engine.dir,
-      character,
+      character: s.character,
       safeWx: engine.safeWx,
       safeWy: engine.safeWy,
-      headCommit: head,
+      headCommit: s.head,
       updatedAt: Date.now(),
-      flags,
-      inventory,
-      clues,
-      unlockedMechanics,
-      unlockedPanels,
-      dialogueLog,
-      discoveredQuestIds,
-      questProvenance,
-      departedEntityIds,
-      castRelocations,
-      dynamicQuests,
-      gaugeValues,
-      pinnedQuestId,
+      flags: s.flags,
+      inventory: s.inventory,
+      clues: s.clues,
+      unlockedMechanics: s.unlockedMechanics,
+      unlockedPanels: s.unlockedPanels,
+      dialogueLog: s.dialogueLog,
+      discoveredQuestIds: s.discoveredQuestIds,
+      questProvenance: s.questProvenance,
+      departedEntityIds: s.departedEntityIds,
+      castRelocations: s.castRelocations,
+      dynamicQuests: s.dynamicQuests,
+      gaugeValues: s.gaugeValues,
+      pinnedQuestId: s.pinnedQuestId,
     };
+  }
+
+  // 持久化玩家状态（A-5：完整保存运行态覆盖层与 BotW 任务发现记录）
+  useEffect(() => {
+    const cp = buildCurrentCheckpoint();
+    if (!cp) return;
     saveCheckpointSync(cp);
     setSavedCheckpoint(cp);
   }, [
@@ -1301,6 +1319,28 @@ export function App() {
     discoveredQuestIds, questProvenance, departedEntityIds, castRelocations, dynamicQuests, gaugeValues, pinnedQuestId,
     playerCoord, head, inTitle, character, selectedGameId,
   ]);
+
+  // 页面关闭/切出前同步落盘精确坐标、朝向、安全点与完整运行态快照，保证下次打开可从当前已提交版本继续游玩
+  useEffect(() => {
+    if (inTitle) return;
+    const flushCheckpointOnExit = () => {
+      const cp = buildCurrentCheckpoint();
+      if (cp) saveCheckpointSync(cp);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushCheckpointOnExit();
+      }
+    };
+    window.addEventListener("pagehide", flushCheckpointOnExit);
+    window.addEventListener("beforeunload", flushCheckpointOnExit);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", flushCheckpointOnExit);
+      window.removeEventListener("beforeunload", flushCheckpointOnExit);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [inTitle]);
 
   // 观察期自动转正
   useEffect(() => {

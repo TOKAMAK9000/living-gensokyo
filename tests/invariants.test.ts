@@ -7,8 +7,9 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BIOMES } from "../shared/catalog/biomes";
 import { PREFABS } from "../shared/catalog/prefabs";
 import { createFixedShrineOriginChunk } from "../shared/world/shrineOrigin";
@@ -33,6 +34,7 @@ import {
   runDirectorCampaignPlan,
 } from "../server/agents";
 import {
+  abortActiveAgentRuns,
   buildSanitizedEnv,
   checkBashCommandSafety,
   checkRunExecutionAllowed,
@@ -41,8 +43,14 @@ import {
   detectFatalLlmError,
   PI_COMPACTION_POLICY,
   PI_HARNESS_SETTINGS,
+  rollbackWorkspaceToRepoHead,
   shouldRotateRoleSession,
 } from "../server/piRuntime";
+import {
+  CLIENT_DISCONNECT_ABORT_MS,
+  createDisconnectCleanupController,
+  resolveDisconnectAbortMs,
+} from "../server/disconnectCleanup";
 
 const testRegions: RegionsData = {
   start: { chunk: [0, 0], tile: [7, 9] },
@@ -2273,5 +2281,132 @@ export default defineChunk({
     });
     expect(emptyPatternEnc.data).toBeNull();
     expect(emptyPatternEnc.diagnostics.some((d) => d.severity === "error" && d.message.includes("非空 patterns"))).toBe(true);
+  });
+
+  it("Graceful disconnect: rolls back half-edited & newly drafted workspace files to repo.head while keeping committed files intact", async () => {
+    const origin = createFixedShrineOriginChunk();
+    const originSrc = chunkDataToSourceTS(origin);
+    const eastSrc = makeValidEastChunkSource();
+    const repo = new WorldRepo({
+      "map/chunks/c_0_0.chunk.ts": originSrc,
+    });
+    const wt1 = repo.checkoutWorkingTree();
+    wt1.write("map/chunks/c_1_0.chunk.ts", eastSrc);
+    const committed = repo.commitWorkingTree(wt1, "builder: commit east road", "builder", "stable");
+    const committedHead = repo.head;
+    expect(committedHead).toBe(committed.id);
+
+    const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "gsk-rollback-test-"));
+    try {
+      // 初始化干净工作区
+      rollbackWorkspaceToRepoHead(repo, workspaceDir);
+      expect(fs.readFileSync(path.join(workspaceDir, "map/chunks/c_0_0.chunk.ts"), "utf8")).toBe(originSrc);
+      expect(fs.readFileSync(path.join(workspaceDir, "map/chunks/c_1_0.chunk.ts"), "utf8")).toBe(eastSrc);
+
+      // 模拟 Agent 在中途被关闭页面打断：半途改坏已提交文件 + 新建未提交草稿与临时子目录
+      fs.writeFileSync(
+        path.join(workspaceDir, "map/chunks/c_1_0.chunk.ts"),
+        "export default defineChunk({ biome: 'BROKEN_HALF_WRITTEN",
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(workspaceDir, "map/chunks/c_2_0.chunk.ts"),
+        "export default defineChunk({ biome: 'uncommitted_draft' });",
+        "utf8",
+      );
+      fs.mkdirSync(path.join(workspaceDir, "mechanics/drafts"), { recursive: true });
+      fs.writeFileSync(
+        path.join(workspaceDir, "mechanics/drafts/half_mech.ts"),
+        "// half edited draft",
+        "utf8",
+      );
+
+      // 执行回滚：已提交文件必须完整还原，未提交草稿与空目录必须彻底清理，且 repo.head 保持原样
+      rollbackWorkspaceToRepoHead(repo, workspaceDir);
+
+      expect(repo.head).toBe(committedHead);
+      expect(repo.readFile("map/chunks/c_0_0.chunk.ts")).toBe(originSrc);
+      expect(repo.readFile("map/chunks/c_1_0.chunk.ts")).toBe(eastSrc);
+      expect(repo.readFile("map/chunks/c_2_0.chunk.ts")).toBeUndefined();
+
+      expect(fs.readFileSync(path.join(workspaceDir, "map/chunks/c_0_0.chunk.ts"), "utf8")).toBe(originSrc);
+      expect(fs.readFileSync(path.join(workspaceDir, "map/chunks/c_1_0.chunk.ts"), "utf8")).toBe(eastSrc);
+      expect(fs.existsSync(path.join(workspaceDir, "map/chunks/c_2_0.chunk.ts"))).toBe(false);
+      expect(fs.existsSync(path.join(workspaceDir, "mechanics/drafts/half_mech.ts"))).toBe(false);
+      expect(fs.existsSync(path.join(workspaceDir, "mechanics"))).toBe(false);
+
+      // 空闲时调用 abortActiveAgentRuns 幂等安全返回 0
+      const idleAbort = await abortActiveAgentRuns("test idle");
+      expect(idleAbort).toEqual({ abortedCount: 0, rolledBackDirs: [] });
+    } finally {
+      fs.rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Graceful disconnect controller: cancels cleanup on quick reconnect and triggers abort cleanup after grace window", () => {
+    expect(CLIENT_DISCONNECT_ABORT_MS).toBe(3500);
+    expect(resolveDisconnectAbortMs(undefined)).toBe(3500);
+    expect(resolveDisconnectAbortMs("1200")).toBe(1200);
+    expect(resolveDisconnectAbortMs("invalid")).toBe(3500);
+    expect(resolveDisconnectAbortMs("-10")).toBe(3500);
+
+    vi.useFakeTimers();
+    try {
+      let clients = 2;
+      let cleanups = 0;
+      let armedCount = 0;
+      let cancelledCount = 0;
+
+      const controller = createDisconnectCleanupController({
+        getClientCount: () => clients,
+        graceMs: CLIENT_DISCONNECT_ABORT_MS,
+        onCleanup: () => {
+          cleanups += 1;
+        },
+        onArmed: () => {
+          armedCount += 1;
+        },
+        onCancelled: () => {
+          cancelledCount += 1;
+        },
+      });
+
+      // 1) 仍有其他标签页在线时断开一个连接：不启动宽限定时器
+      clients = 1;
+      controller.onClientDisconnect();
+      expect(controller.isPending()).toBe(false);
+      expect(armedCount).toBe(0);
+
+      // 2) 最后一个连接断开 -> 宽限期内（模拟 F5 快速刷新）重连 -> 取消清理，不误杀在途任务
+      clients = 0;
+      controller.onClientDisconnect();
+      expect(controller.isPending()).toBe(true);
+      expect(armedCount).toBe(1);
+
+      vi.advanceTimersByTime(CLIENT_DISCONNECT_ABORT_MS - 500);
+      expect(cleanups).toBe(0);
+
+      clients = 1;
+      controller.onClientConnect();
+      expect(controller.isPending()).toBe(false);
+      expect(cancelledCount).toBe(1);
+
+      vi.advanceTimersByTime(CLIENT_DISCONNECT_ABORT_MS * 2);
+      expect(cleanups).toBe(0);
+
+      // 3) 全部连接断开并超过宽限期 -> 触发中止与收尾清理
+      clients = 0;
+      controller.onClientDisconnect();
+      expect(controller.isPending()).toBe(true);
+      vi.advanceTimersByTime(CLIENT_DISCONNECT_ABORT_MS - 1);
+      expect(cleanups).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(cleanups).toBe(1);
+      expect(controller.isPending()).toBe(false);
+
+      controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

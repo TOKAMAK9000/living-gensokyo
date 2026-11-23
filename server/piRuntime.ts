@@ -258,6 +258,8 @@ interface ActiveRunContext {
   lastNudgeSignature?: string;
   /** 冲突变基后的基线内容（文件 -> 视为“基线”的内容） */
   rebasedBase: Record<string, string | undefined>;
+  /** 是否已由外部优雅断开/中止流程强制终止 */
+  aborted?: boolean;
 }
 
 export const PI_COMPACTION_POLICY = {
@@ -295,7 +297,10 @@ interface RoleSession {
   lastInputTokens: number;
 }
 
+type ActiveConversationHandle = Awaited<ReturnType<Harness["createConversation"]>>;
+
 const activeRuns = new Map<ConversationId, ActiveRunContext>();
+const activeConversations = new Map<ConversationId, ActiveConversationHandle>();
 const roleSessions = new Map<string, RoleSession>();
 const sharedModels = createConfiguredModels(getLLMConfigFromEnv());
 let harnessPromise: Promise<Harness> | null = null;
@@ -444,6 +449,60 @@ function syncWorkspaceFromWorkingTree(wt: WorkingTree, workspaceDir: string): vo
   prune(workspaceDir);
 }
 
+/** 将指定工作区目录干净回滚至仓库当前 HEAD 快照（恢复被半途修改的文件并清除未提交的新建草稿） */
+export function rollbackWorkspaceToRepoHead(repo: WorldRepo, workspaceDir: string): void {
+  syncWorkspaceFromWorkingTree(repo.checkoutWorkingTree(), workspaceDir);
+}
+
+/**
+ * 优雅中止全部在途 Agent 任务：
+ * 1. 立即触发熔断标记并调用 pi-durable `conversation.abort(..., { background: true })` 切断在途 LLM HTTP 流；
+ * 2. 清空受影响会话的 `conversationId`，避免半途打断的工具轮次污染后续对话；
+ * 3. 将工作区目录回滚至 `repo.head` 最新干净快照，不留任何编辑到一半的草稿文件。
+ */
+export async function abortActiveAgentRuns(
+  reason = "前端页面已关闭，中止在途 LLM 调用并回滚未提交草稿",
+): Promise<{ abortedCount: number; rolledBackDirs: string[] }> {
+  const entries = [...activeRuns.entries()];
+  const abortPromises: Promise<unknown>[] = [];
+  const rolledBackSet = new Set<string>();
+
+  for (const [convId, runCtx] of entries) {
+    runCtx.aborted = true;
+    runCtx.lastError = reason;
+    runCtx.loopGuard.tripFatal(reason);
+    if (runCtx.session) {
+      runCtx.session.conversationId = null;
+    }
+    emitTrace(runCtx.sink, runCtx.role, "abort-run", reason, "warn");
+    const conv = activeConversations.get(convId);
+    if (conv) {
+      abortPromises.push(
+        conv.abort(BACKGROUND_CONTEXT, { background: true }).catch(() => undefined),
+      );
+    }
+  }
+
+  if (abortPromises.length > 0) {
+    await Promise.allSettled(abortPromises);
+  }
+
+  for (const [, runCtx] of entries) {
+    if (runCtx.session?.disposed) continue;
+    try {
+      rollbackWorkspaceToRepoHead(runCtx.repo, runCtx.runDir);
+      rolledBackSet.add(runCtx.runDir);
+    } catch {
+      /* ignore rollback fs errors on already-removed dir */
+    }
+  }
+
+  return {
+    abortedCount: entries.length,
+    rolledBackDirs: [...rolledBackSet],
+  };
+}
+
 /** 清理指定战役下的所有持久化角色会话及其工作区目录 */
 export function disposeCampaignSessions(campaignId: string): void {
   for (const [key, sess] of [...roleSessions.entries()]) {
@@ -516,7 +575,7 @@ function currentCheckTargets(runCtx: ActiveRunContext): string[] {
  * 玩家无需干等整个长任务结束）。
  */
 async function tryIncrementalPublish(runCtx: ActiveRunContext): Promise<string[]> {
-  if (!runCtx.onIncrementalCommit || runCtx.isStale?.()) return [];
+  if (!runCtx.onIncrementalCommit || runCtx.isStale?.() || runCtx.aborted || runCtx.loopGuard.tripped) return [];
   if (runCtx.wt.touched.size === 0) return [];
   if (detectConflicts(runCtx).length > 0) return [];
 
@@ -1345,6 +1404,7 @@ export async function runPiAgentTask(opts: {
       rebasedBase: {},
     };
 
+    let passed = false;
     try {
       const harness = await getHarness();
       let conversation = conversationId ? await harness.conversation(conversationId, BACKGROUND_CONTEXT) : undefined;
@@ -1375,6 +1435,7 @@ export async function runPiAgentTask(opts: {
       }
 
       activeRuns.set(conversation.id, runCtx);
+      activeConversations.set(conversation.id, conversation);
 
       emitTrace(
         opts.sink,
@@ -1387,28 +1448,31 @@ export async function runPiAgentTask(opts: {
       const submission = await conversation.submit({ type: "input", content: userBrief }, BACKGROUND_CONTEXT);
       const settled = await submission.wait(BACKGROUND_CONTEXT);
 
-      const runCompleted = settled.status === "done";
+      const runCompleted = settled.status === "done" && !runCtx.aborted;
       if (!runCompleted) {
-        const live = await harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT);
-        if (live?.runFailure) {
-          const failMsg = `${live.runFailure.reason}${live.runFailure.detail ? `: ${live.runFailure.detail}` : ""}`;
-          runCtx.lastError = failMsg;
-          emitTrace(opts.sink, opts.role, `run-${live.runFailure.reason}`, failMsg.slice(0, 320), "err");
-          const fatal = detectFatalLlmError(failMsg);
-          if (fatal && !runCtx.fatalLlmError) {
-            runCtx.fatalLlmError = fatal;
-            runCtx.onFatalLlmError?.(fatal);
-          }
+        if (runCtx.aborted) {
+          emitTrace(opts.sink, opts.role, "run-aborted", runCtx.lastError.slice(0, 320), "warn");
         } else {
-          runCtx.lastError = `Pi run ended with status=${settled.status}`;
-          emitTrace(opts.sink, opts.role, "run-unanswered", runCtx.lastError, "err");
+          const live = await harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT);
+          if (live?.runFailure) {
+            const failMsg = `${live.runFailure.reason}${live.runFailure.detail ? `: ${live.runFailure.detail}` : ""}`;
+            runCtx.lastError = failMsg;
+            emitTrace(opts.sink, opts.role, `run-${live.runFailure.reason}`, failMsg.slice(0, 320), "err");
+            const fatal = detectFatalLlmError(failMsg);
+            if (fatal && !runCtx.fatalLlmError) {
+              runCtx.fatalLlmError = fatal;
+              runCtx.onFatalLlmError?.(fatal);
+            }
+          } else {
+            runCtx.lastError = `Pi run ended with status=${settled.status}`;
+            emitTrace(opts.sink, opts.role, "run-unanswered", runCtx.lastError, "err");
+          }
         }
       }
 
-      let passed = false;
       let finalCompiled: CompiledWorld = opts.getCompiled();
       let alreadyPublishedAll = false;
-      if (runCompleted) {
+      if (runCompleted && !runCtx.aborted && !opts.isStale?.()) {
         syncAllEligibleFiles(runCtx);
 
         const missing = requiredFiles.filter((f) => !wt.touched.has(f) && !runCtx.everTouched.has(f));
@@ -1419,11 +1483,11 @@ export async function runPiAgentTask(opts: {
         } else if (wt.touched.size > 0) {
           // 闸门检查本次任务改动过的“全部”文件，而不仅是目标文件：顺手写的规则/界面/素材同样要能跑
           const finalChk = await checkWorkingTree(wt, currentCheckTargets(runCtx), opts.getCompiled());
-          passed = finalChk.ok;
+          passed = finalChk.ok && !runCtx.aborted && !opts.isStale?.();
           finalCompiled = finalChk.compiled;
-          if (!passed) {
+          if (!finalChk.ok) {
             runCtx.lastError = formatDiagnosticsReport(finalChk.diagnostics);
-          } else {
+          } else if (passed) {
             // 与提交同步（中间无 await）：检查在本任务期间被其他 Agent 改过的同一文件，避免静默覆盖
             const conflicts = detectConflicts(runCtx);
             if (conflicts.length > 0) {
@@ -1442,8 +1506,8 @@ export async function runPiAgentTask(opts: {
         emitTrace(
           opts.sink,
           "gate",
-          "reject",
-          `${requiredFiles.join(", ")} 未通过确定性闸门（不做兜底）：${runCtx.lastError.slice(0, 300)}`,
+          runCtx.aborted ? "aborted-rollback" : "reject",
+          `${requiredFiles.join(", ")} ${runCtx.aborted ? "已中止并回滚未提交草稿" : "未通过确定性闸门（不做兜底）"}：${runCtx.lastError.slice(0, 300)}`,
           "warn",
         );
         return { ok: false, compiled: opts.getCompiled(), error: runCtx.lastError };
@@ -1478,26 +1542,38 @@ export async function runPiAgentTask(opts: {
       session.tasksCompleted += 1;
       return { ok: true, commitId: commit.id, compiled: finalCompiled, touched: [...wt.touched] };
     } catch (e: unknown) {
+      passed = false;
       const errMsg = e instanceof Error ? e.message : String(e);
-      runCtx.lastError = errMsg;
-      const fatal = detectFatalLlmError(errMsg);
-      if (fatal && !runCtx.fatalLlmError) {
-        runCtx.fatalLlmError = fatal;
-        runCtx.onFatalLlmError?.(fatal);
+      if (!runCtx.aborted) {
+        runCtx.lastError = errMsg;
+        const fatal = detectFatalLlmError(errMsg);
+        if (fatal && !runCtx.fatalLlmError) {
+          runCtx.fatalLlmError = fatal;
+          runCtx.onFatalLlmError?.(fatal);
+        }
+        emitTrace(opts.sink, opts.role, "runtime-error", errMsg.slice(0, 320), "err");
       }
-      emitTrace(opts.sink, opts.role, "runtime-error", errMsg.slice(0, 320), "err");
       emitTrace(
         opts.sink,
         "gate",
-        "reject",
-        `${requiredFiles.join(", ")} 执行异常（不做兜底）：${errMsg.slice(0, 300)}`,
+        runCtx.aborted ? "aborted-rollback" : "reject",
+        `${requiredFiles.join(", ")} ${runCtx.aborted ? "已中止并回滚未提交草稿" : "执行异常（不做兜底）"}：${runCtx.lastError.slice(0, 300)}`,
         "warn",
       );
-      return { ok: false, compiled: opts.getCompiled(), error: errMsg };
+      return { ok: false, compiled: opts.getCompiled(), error: runCtx.lastError };
     } finally {
-      if (conversationId) activeRuns.delete(conversationId);
+      if (conversationId) {
+        activeRuns.delete(conversationId);
+        activeConversations.delete(conversationId);
+      }
       if (ephemeral) {
         disposeCampaignSessions(campaignId);
+      } else if (!passed && !session.disposed) {
+        try {
+          rollbackWorkspaceToRepoHead(opts.repo, session.workspaceDir);
+        } catch {
+          /* ignore rollback fs errors */
+        }
       }
     }
   };
