@@ -1325,15 +1325,15 @@ canvas {
   }
 }
 
-/* ───────── BotW 风格任务发现横幅（B-3）、单任务追踪卡（B-4）与 LLM 异常提示（PT-5） ───────── */
+/* ───────── BotW 风格任务发现横幅（B-3）、统一顶部通知栈（R2-7）、单任务追踪卡（B-4）与 LLM 异常提示（PT-5） ───────── */
 @keyframes botwToastIn {
-  0% { opacity: 0; transform: translate(-50%, -10px) scale(0.97); }
-  100% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  0% { opacity: 0; transform: translateY(-8px) scale(0.97); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-.botw-toast-stack {
+.top-notice-stack {
   position: fixed;
-  top: 56px;
+  top: 52px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 52;
@@ -1342,12 +1342,23 @@ canvas {
   align-items: center;
   gap: 8px;
   pointer-events: none;
-  width: min(440px, 90vw);
+  width: min(500px, 92vw);
+}
+
+.top-banner-pill {
+  pointer-events: auto;
+  padding: 8px 16px;
+  color: var(--gold);
+  font-size: 13.5px;
+  font-weight: 700;
+  text-align: center;
+  max-width: 100%;
+  animation: botwToastIn 0.2s ease-out;
 }
 
 .botw-quest-toast {
   pointer-events: auto;
-  width: 100%;
+  width: min(440px, 100%);
   padding: 10px 18px 11px;
   background: linear-gradient(180deg, rgba(22, 14, 34, 0.94), rgba(14, 9, 24, 0.92));
   border-top: 2px solid var(--gold);

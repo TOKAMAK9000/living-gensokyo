@@ -74,6 +74,34 @@ describe("BotW 零开局任务与 NPC 发现机制（B-1 / B-2 / B-4 / B-5）", 
     expect(pickTrackedQuestStep(storyQuestChain, { flag_reached_trail: true }, null, new Set())).toBeNull();
   });
 
+  it("R2-1：静态写入 story.questChain 的 discoveredVia: 'npc_dialogue' / 'rendezvous' 在 discoveredQuestIds 为空时绝不能绕过零任务门禁", () => {
+    const poisonedStoryQuests: QuestStep[] = [
+      makeQuest({
+        id: "q_static_npc",
+        track: "main",
+        title: "静态标记为对话发现的主线",
+        completeFlag: "flag_static_npc",
+        discoveredVia: "npc_dialogue",
+        sourceNpcName: "博丽灵梦",
+      }),
+      makeQuest({
+        id: "q_static_rend",
+        track: "side",
+        group: "人物约定",
+        title: "静态标记为约定的支线",
+        completeFlag: "flag_static_rend",
+        discoveredVia: "rendezvous",
+      }),
+    ];
+    expect(partitionVisibleQuests(poisonedStoryQuests, {}, []).active).toEqual([]);
+    expect(partitionVisibleQuests(poisonedStoryQuests, {}, new Set()).active).toEqual([]);
+    expect(pickTrackedQuestStep(poisonedStoryQuests, {}, null, [])).toBeNull();
+
+    // 仅当真正通过运行态加入 discoveredQuestIds 后才显现
+    const afterRuntimeDiscover = partitionVisibleQuests(poisonedStoryQuests, {}, ["q_static_npc"]);
+    expect(afterRuntimeDiscover.active.map((q) => q.id)).toEqual(["q_static_npc"]);
+  });
+
   it("B-2：仅当 NPC 对话激活 activate_quest 或 move_npc 约定后，对应任务才显现并保留来源 NPC 信息", () => {
     const withProvenance: QuestStep[] = storyQuestChain.map((q) =>
       q.id === "q_main_0"
@@ -239,6 +267,67 @@ describe("目标解析一致性、人物约定去重与大地图防重叠（A-2 
         expect(overlaps, `标签 ${a.id} 与 ${b.id} 不应重叠`).toBe(false);
       }
     }
+  });
+
+  it("R2-8：layoutWorldMapLabels 对 ~1.5 区块内同名的自定义标记与区域标签去重，远距同名或不同名标签则保留", () => {
+    const labels: MapLabelInput[] = [
+      {
+        id: "marker:0:0,-2:雾之湖",
+        text: "雾之湖",
+        anchorX: 260,
+        anchorY: 160,
+        width: 52,
+        height: 14,
+        priority: 20,
+        preferredOffsetY: -14,
+        kind: "marker",
+        chunkCoord: [0, -2],
+      },
+      {
+        id: "region:misty_lake",
+        text: "雾之湖",
+        anchorX: 260,
+        anchorY: 175,
+        width: 52,
+        height: 15,
+        priority: 10,
+        preferredOffsetY: 0,
+        kind: "region",
+        chunkCoord: [0, -3], // 距 marker 1.0 区块 <= 1.5 -> 应去重
+      },
+      {
+        id: "region:far_same_name",
+        text: "雾之湖",
+        anchorX: 120,
+        anchorY: 320,
+        width: 52,
+        height: 15,
+        priority: 10,
+        preferredOffsetY: 0,
+        kind: "region",
+        chunkCoord: [-4, 2], // 距 marker > 1.5 区块 -> 保留
+      },
+      {
+        id: "region:shrine",
+        text: "博丽神社",
+        anchorX: 260,
+        anchorY: 260,
+        width: 60,
+        height: 15,
+        priority: 10,
+        preferredOffsetY: 0,
+        kind: "region",
+        chunkCoord: [0, 0], // 不同名 -> 保留
+      },
+    ];
+
+    const placed = layoutWorldMapLabels(labels, { width: 520, height: 420, pad: 4 });
+    const ids = placed.map((p) => p.id);
+    expect(ids).toContain("marker:0:0,-2:雾之湖");
+    expect(ids).not.toContain("region:misty_lake");
+    expect(ids).toContain("region:far_same_name");
+    expect(ids).toContain("region:shrine");
+    expect(placed.find((p) => p.id === "marker:0:0,-2:雾之湖")?.nudged).toBe(false);
   });
 });
 
