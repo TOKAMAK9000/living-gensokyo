@@ -21,6 +21,31 @@ import { TILE_BY_ID } from "../../shared/catalog/tiles";
 import { hash2 } from "../../shared/rng";
 import { CHUNK_SIZE, ChunkData, CustomAssetDef, WorldEntity, chunkKey } from "../../shared/world/types";
 import { isTilePassableInChunk } from "../../shared/world/validator";
+import {
+  OverworldCombatEngine,
+  OverworldCombatSnapshot,
+  dirToAngle,
+  isOverworldCombatEnemy,
+} from "./overworldCombat";
+
+export interface CanvasDebugSnapshot {
+  player: {
+    cx: number;
+    cy: number;
+    tx: number;
+    ty: number;
+    wx: number;
+    wy: number;
+    dir: "down" | "left" | "right" | "up";
+    character: "reimu" | "marisa";
+    moving: boolean;
+  };
+  loadedChunks: string[];
+  visibleEntityCount: number;
+  inputBlocked: boolean;
+  paused: boolean;
+  overworldCombat: OverworldCombatSnapshot;
+}
 
 export interface AssetManifest {
   version: number;
@@ -74,6 +99,15 @@ export class GameCanvasEngine {
 
   private keys = new Set<string>();
   private walkTarget: { wx: number; wy: number } | null = null;
+  private inputBlocked = false;
+  private paused = false;
+  private mouseFireHeld = false;
+  private lastMouseWorldX = 0;
+  private lastMouseWorldY = 0;
+  private lastCombatSig = "";
+
+  /** 大地图《奇奇怪界》式即时战斗运行时（纯引擎底座，仅驱动 Agent 放置的敌机） */
+  public readonly combat = new OverworldCombatEngine();
 
   private manifest: AssetManifest | null = null;
   private atlasImg: HTMLImageElement | null = null;
@@ -91,6 +125,20 @@ export class GameCanvasEngine {
   public onNearbyEntityChange?: (near: { entity: WorldEntity; chunk: ChunkData } | null) => void;
   /** 当运行时不变式检测到异常（例如新挂载区块把玩家卡住）时回调 */
   public onWatchdogAnomaly?: (reason: string) => void;
+  /** 当大地图即时战斗状态变化时回调（供 CombatHud 渲染） */
+  public onCombatChange?: (snapshot: OverworldCombatSnapshot) => void;
+  /** 当大地图敌机被玩家击破时回调（写入 defeatFlag / dropItem / 上报 combat_enemy_defeated） */
+  public onEnemyDefeated?: (entity: WorldEntity, chunk: ChunkData) => void;
+  /** 当大地图玩家体力归零并安全撤回神社/安全点时回调（零损档） */
+  public onPlayerDowned?: (info: { restoredToShrine: boolean }) => void;
+
+  private boundKeyDown?: (e: KeyboardEvent) => void;
+  private boundKeyUp?: (e: KeyboardEvent) => void;
+  private boundBlur?: () => void;
+  private boundMouseDown?: (e: MouseEvent) => void;
+  private boundMouseMove?: (e: MouseEvent) => void;
+  private boundMouseUp?: () => void;
+  private boundContextMenu?: (e: MouseEvent) => void;
 
   /** 已完成的交互状态标记（由 Agent 定义的实体使用） */
   public flags: Record<string, boolean> = {};
@@ -287,6 +335,7 @@ export class GameCanvasEngine {
     this.chunks.clear();
     this.failedChunks.clear();
     this.failedChunkRetryAt.clear();
+    this.combat.clearRuntimeEntities();
     for (const [k, c] of Object.entries(chunksMap)) {
       this.chunks.set(k, c);
       if (!prevKeys.has(k)) {
@@ -376,6 +425,88 @@ export class GameCanvasEngine {
     });
   }
 
+  /** 冻结/恢复玩家键盘与鼠标输入（对话/手账/世界地图/STG 覆盖层打开时调用，立刻清空按键状态防位移泄漏） */
+  public setInputBlocked(blocked: boolean): void {
+    this.inputBlocked = blocked;
+    if (blocked) {
+      this.clearPendingInputs();
+    }
+  }
+
+  /** 暂停/恢复大地图物理与战斗模拟（冻结移动、敌机巡逻、弹幕飞行与碰撞，保障对话与弹窗安全） */
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      this.clearPendingInputs();
+    }
+  }
+
+  public isInputBlocked(): boolean {
+    return this.inputBlocked;
+  }
+
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
+  private clearPendingInputs(): void {
+    this.keys.clear();
+    this.walkTarget = null;
+    this.pendingInteractEntity = null;
+    this.mouseFireHeld = false;
+    this.moving = false;
+  }
+
+  /** 供只读调试快照（window.__GENSOKYO_DEBUG__）采集实时状态，严禁暴露作弊/修改器 */
+  public getDebugSnapshot(now = performance.now()): CanvasDebugSnapshot {
+    const tx = Math.floor(this.wx / 16);
+    const ty = Math.floor(this.wy / 16);
+    const cx = Math.floor(tx / CHUNK_SIZE);
+    const cy = Math.floor(ty / CHUNK_SIZE);
+    let visibleEntityCount = 0;
+    for (const chunk of this.chunks.values()) {
+      for (const ent of chunk.entities ?? []) {
+        if (this.isEntityVisible(ent)) visibleEntityCount += 1;
+      }
+    }
+    return {
+      player: {
+        cx,
+        cy,
+        tx,
+        ty,
+        wx: Math.round(this.wx * 10) / 10,
+        wy: Math.round(this.wy * 10) / 10,
+        dir: this.dir,
+        character: this.character,
+        moving: this.moving,
+      },
+      loadedChunks: Array.from(this.chunks.keys()),
+      visibleEntityCount,
+      inputBlocked: this.inputBlocked,
+      paused: this.paused,
+      overworldCombat: this.combat.getSnapshot(now),
+    };
+  }
+
+  /** 弹幕/御札可越过水面飞行，但会被墙体、悬崖、树木与实体建筑阻挡 */
+  public isProjectilePassable(wx: number, wy: number): boolean {
+    const gx = Math.floor(wx / 16);
+    const gy = Math.floor(wy / 16);
+    const cx = Math.floor(gx / CHUNK_SIZE);
+    const cy = Math.floor(gy / CHUNK_SIZE);
+    const lx = ((gx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const ly = ((gy % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const chunk = this.chunks.get(chunkKey(cx, cy));
+    if (!chunk) return false;
+    const idx = ly * CHUNK_SIZE + lx;
+    const gId = chunk.ground[idx];
+    if (gId === "water_shallow" || gId === "water_deep" || gId === "lava") {
+      return true;
+    }
+    return isTilePassableInChunk(chunk, lx, ly, this.customAssets);
+  }
+
   public isWorldPassable(wx: number, wy: number): boolean {
     const gx = Math.floor(wx / 16);
     const gy = Math.floor(wy / 16);
@@ -400,54 +531,174 @@ export class GameCanvasEngine {
     return true;
   }
 
+  private screenToWorld(clientX: number, clientY: number): { worldX: number; worldY: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    return {
+      worldX: this.camX + (sx - this.canvas.width / 2) / this.zoom,
+      worldY: this.camY + (sy - this.canvas.height / 2) / this.zoom,
+    };
+  }
+
+  private computeKeyboardAimAngle(): number {
+    const facing = dirToAngle(this.dir);
+    const nearest = this.combat.findNearestEnemy(this.wx, this.wy - 4, 150);
+    if (nearest) {
+      const toEnemy = Math.atan2(nearest.wy - 6 - (this.wy - 4), nearest.wx - this.wx);
+      let diff = toEnemy - facing;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      if (Math.abs(diff) <= Math.PI * 0.35) {
+        return toEnemy;
+      }
+    }
+    return facing;
+  }
+
+  private currentMoveInput(): { dx: number; dy: number } {
+    let dx = 0;
+    let dy = 0;
+    if (this.keys.has("w") || this.keys.has("arrowup")) dy -= 1;
+    if (this.keys.has("s") || this.keys.has("arrowdown")) dy += 1;
+    if (this.keys.has("a") || this.keys.has("arrowleft")) dx -= 1;
+    if (this.keys.has("d") || this.keys.has("arrowright")) dx += 1;
+    return { dx, dy };
+  }
+
   private bindInput(): void {
-    window.addEventListener("keydown", (e) => {
+    this.boundKeyDown = (e: KeyboardEvent) => {
+      if (this.inputBlocked || this.paused) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
         return;
       }
       const k = e.key.toLowerCase();
-      if ((k === "e" || k === " " || k === "enter") && this.nearbyEntity) {
+      if ((k === "e" || k === "enter" || (k === " " && this.nearbyEntity)) && this.nearbyEntity) {
         e.preventDefault();
         this.onInteractEntity?.(this.nearbyEntity.entity, this.nearbyEntity.chunk);
         return;
       }
-      this.keys.add(k);
-      this.walkTarget = null;
-      this.pendingInteractEntity = null;
-    });
-    window.addEventListener("keyup", (e) => {
+      const now = performance.now();
+      if (k === "c" || (k === " " && !this.nearbyEntity)) {
+        e.preventDefault();
+        const { dx, dy } = this.currentMoveInput();
+        this.combat.triggerDodge(this.wx, this.wy, dx, dy, this.dir, this.character, now);
+        this.walkTarget = null;
+        this.pendingInteractEntity = null;
+        return;
+      }
+      if (k === "x") {
+        e.preventDefault();
+        this.combat.triggerMelee(this.wx, this.wy, this.computeKeyboardAimAngle(), this.character, now, {
+          onEnemyDefeated: (ent, ch) => this.onEnemyDefeated?.(ent, ch),
+        });
+        return;
+      }
+      if (k === "z") {
+        e.preventDefault();
+        this.keys.add("z");
+        this.combat.firePlayerShot(this.wx, this.wy, this.computeKeyboardAimAngle(), this.character, now);
+        return;
+      }
+      if (
+        k === "w" || k === "a" || k === "s" || k === "d" ||
+        k === "arrowup" || k === "arrowdown" || k === "arrowleft" || k === "arrowright" ||
+        k === "shift"
+      ) {
+        this.keys.add(k);
+        this.walkTarget = null;
+        this.pendingInteractEntity = null;
+      }
+    };
+
+    this.boundKeyUp = (e: KeyboardEvent) => {
       this.keys.delete(e.key.toLowerCase());
-    });
-    window.addEventListener("blur", () => this.keys.clear());
+    };
 
-    this.canvas.addEventListener("mousedown", (e) => {
-      const rect = this.canvas.getBoundingClientRect();
-      const sx = e.clientX - rect.left;
-      const sy = e.clientY - rect.top;
-      const worldX = this.camX + (sx - this.canvas.width / 2) / this.zoom;
-      const worldY = this.camY + (sy - this.canvas.height / 2) / this.zoom;
+    this.boundBlur = () => {
+      this.clearPendingInputs();
+    };
 
-      // 检查是否点击了某个实体（半径 18px 内）
-      const hit = this.findEntityNearWorldPx(worldX, worldY, 20);
-      if (hit) {
-        const entWx = (hit.chunk.cx * CHUNK_SIZE + hit.entity.x + 0.5) * 16;
-        const entWy = (hit.chunk.cy * CHUNK_SIZE + hit.entity.y + 0.5) * 16;
-        if (Math.hypot(entWx - this.wx, entWy - this.wy) <= 42) {
-          this.onInteractEntity?.(hit.entity, hit.chunk);
-          return;
-        }
-        this.walkTarget = { wx: entWx, wy: entWy };
-        this.pendingInteractEntity = hit;
+    this.boundMouseDown = (e: MouseEvent) => {
+      if (this.inputBlocked || this.paused) return;
+      const { worldX, worldY } = this.screenToWorld(e.clientX, e.clientY);
+      this.lastMouseWorldX = worldX;
+      this.lastMouseWorldY = worldY;
+      const now = performance.now();
+
+      // 右键：拂尘/扫帚消弹近战斩
+      if (e.button === 2) {
+        e.preventDefault();
+        const ang = Math.atan2(worldY - (this.wy - 4), worldX - this.wx);
+        this.combat.triggerMelee(this.wx, this.wy, ang, this.character, now, {
+          onEnemyDefeated: (ent, ch) => this.onEnemyDefeated?.(ent, ch),
+        });
         return;
       }
 
-      if (e.button === 0 && !e.shiftKey) {
-        this.walkTarget = { wx: worldX, wy: worldY };
-        this.pendingInteractEntity = null;
+      if (e.button === 0) {
+        // 先检查是否点击了可交互的非敌机实体（NPC / Boss / 线索 / 宝箱 / 奉纳点）
+        const hit = this.findEntityNearWorldPx(worldX, worldY, 20);
+        if (hit) {
+          const entWx = (hit.chunk.cx * CHUNK_SIZE + hit.entity.x + 0.5) * 16;
+          const entWy = (hit.chunk.cy * CHUNK_SIZE + hit.entity.y + 0.5) * 16;
+          if (Math.hypot(entWx - this.wx, entWy - this.wy) <= 42) {
+            this.onInteractEntity?.(hit.entity, hit.chunk);
+            return;
+          }
+          this.walkTarget = { wx: entWx, wy: entWy };
+          this.pendingInteractEntity = hit;
+          return;
+        }
+
+        const info = this.inspectAtWorldPx(worldX, worldY);
+        this.onInspectTile?.(info);
+
+        if (e.altKey) {
+          this.walkTarget = { wx: worldX, wy: worldY };
+          this.pendingInteractEntity = null;
+          return;
+        }
+
+        // 左键（未点中可交互 NPC 时）：朝点击方向发射灵梦御札 / 魔理沙星弹
+        const ang = Math.atan2(worldY - (this.wy - 4), worldX - this.wx);
+        this.updateFacingFromAngle(ang);
+        this.combat.firePlayerShot(this.wx, this.wy, ang, this.character, now);
+        this.mouseFireHeld = true;
       }
-      const info = this.inspectAtWorldPx(worldX, worldY);
-      this.onInspectTile?.(info);
-    });
+    };
+
+    this.boundMouseMove = (e: MouseEvent) => {
+      if (!this.mouseFireHeld) return;
+      const { worldX, worldY } = this.screenToWorld(e.clientX, e.clientY);
+      this.lastMouseWorldX = worldX;
+      this.lastMouseWorldY = worldY;
+    };
+
+    this.boundMouseUp = () => {
+      this.mouseFireHeld = false;
+    };
+
+    this.boundContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("keydown", this.boundKeyDown);
+      window.addEventListener("keyup", this.boundKeyUp);
+      window.addEventListener("blur", this.boundBlur);
+      window.addEventListener("mouseup", this.boundMouseUp);
+    }
+    this.canvas.addEventListener("mousedown", this.boundMouseDown);
+    this.canvas.addEventListener("mousemove", this.boundMouseMove);
+    this.canvas.addEventListener("contextmenu", this.boundContextMenu);
+  }
+
+  private updateFacingFromAngle(ang: number): void {
+    const cx = Math.cos(ang);
+    const cy = Math.sin(ang);
+    if (Math.abs(cx) > Math.abs(cy)) this.dir = cx < 0 ? "left" : "right";
+    else this.dir = cy < 0 ? "up" : "down";
   }
 
   public findEntityNearWorldPx(worldX: number, worldY: number, maxRadiusPx = 38): { entity: WorldEntity; chunk: ChunkData; distPx: number } | null {
@@ -455,6 +706,8 @@ export class GameCanvasEngine {
     for (const chunk of this.chunks.values()) {
       for (const ent of chunk.entities ?? []) {
         if (!this.isEntityVisible(ent)) continue;
+        // 纯即时战斗敌机不抢占 [E] 对话或左键交互
+        if (isOverworldCombatEnemy(ent) && ent.kind !== "boss") continue;
         const ex = (chunk.cx * CHUNK_SIZE + ent.x + 0.5) * 16;
         const ey = (chunk.cy * CHUNK_SIZE + ent.y + 0.5) * 16;
         const d = Math.hypot(worldX - ex, worldY - ey);
@@ -516,75 +769,174 @@ export class GameCanvasEngine {
   }
 
   public stop(): void {
-    cancelAnimationFrame(this.rafId);
+    if (typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.rafId);
+    }
+    if (typeof window !== "undefined") {
+      if (this.boundKeyDown) window.removeEventListener("keydown", this.boundKeyDown);
+      if (this.boundKeyUp) window.removeEventListener("keyup", this.boundKeyUp);
+      if (this.boundBlur) window.removeEventListener("blur", this.boundBlur);
+      if (this.boundMouseUp) window.removeEventListener("mouseup", this.boundMouseUp);
+    }
+    if (this.boundMouseDown) this.canvas.removeEventListener("mousedown", this.boundMouseDown);
+    if (this.boundMouseMove) this.canvas.removeEventListener("mousemove", this.boundMouseMove);
+    if (this.boundContextMenu) this.canvas.removeEventListener("contextmenu", this.boundContextMenu);
+  }
+
+  /** 无头测试辅助：按指定步长推进单帧模拟 */
+  public stepSimulation(dt: number, now = performance.now()): void {
+    this.update(dt, now);
+  }
+
+  private emitCombatSnapshotIfChanged(now: number): void {
+    if (!this.onCombatChange) return;
+    const snap = this.combat.getSnapshot(now);
+    const sig = `${Math.ceil(snap.hp)}:${Math.floor(snap.spirit)}:${snap.activeEnemyCount}:${snap.isDodging ? 1 : 0}:${snap.playerBulletCount > 0 ? 1 : 0}:${snap.enemyBulletCount > 0 ? 1 : 0}:${snap.defeatedCount}:${snap.canceledBulletsCount}`;
+    if (sig !== this.lastCombatSig) {
+      this.lastCombatSig = sig;
+      this.onCombatChange(snap);
+    }
   }
 
   private update(dt: number, now: number): void {
-    let dx = 0, dy = 0;
-    if (this.keys.has("w") || this.keys.has("arrowup")) dy -= 1;
-    if (this.keys.has("s") || this.keys.has("arrowdown")) dy += 1;
-    if (this.keys.has("a") || this.keys.has("arrowleft")) dx -= 1;
-    if (this.keys.has("d") || this.keys.has("arrowright")) dx += 1;
+    // PT-3 & PT-4：弹窗/对话/大地图/STG 战斗期间完全冻结大地图模拟与敌弹更新
+    if (this.paused) {
+      this.moving = false;
+      return;
+    }
 
-    if (dx === 0 && dy === 0 && this.walkTarget) {
-      const tx = this.walkTarget.wx - this.wx;
-      const ty = this.walkTarget.wy - this.wy;
-      if (Math.hypot(tx, ty) < 3) {
-        this.walkTarget = null;
-      } else {
-        dx = tx;
-        dy = ty;
+    // 同步当前已加载区块中的 Agent 敌机（绝不自动补怪）
+    this.combat.syncEnemiesFromChunks(this.chunks, this.flags, (ent) => this.isEntityVisible(ent), now);
+
+    // 连续按住 Z 或鼠标左键射击
+    if (!this.inputBlocked) {
+      if (this.keys.has("z")) {
+        this.combat.firePlayerShot(this.wx, this.wy, this.computeKeyboardAimAngle(), this.character, now);
+      } else if (this.mouseFireHeld) {
+        const ang = Math.atan2(this.lastMouseWorldY - (this.wy - 4), this.lastMouseWorldX - this.wx);
+        this.updateFacingFromAngle(ang);
+        this.combat.firePlayerShot(this.wx, this.wy, ang, this.character, now);
       }
     }
 
-    const len = Math.hypot(dx, dy);
-    if (len > 0.001) {
-      dx /= len;
-      dy /= len;
-      if (Math.abs(dx) > Math.abs(dy)) this.dir = dx < 0 ? "left" : "right";
-      else this.dir = dy < 0 ? "up" : "down";
-
-      const speed = this.keys.has("shift") ? 96 : 64; // px/s
-      const nx = this.wx + dx * speed * dt;
-      const ny = this.wy + dy * speed * dt;
-
-      // 带半径 4px 的滑动碰撞盒
-      const canStay = (px: number, py: number) =>
-        this.isWorldPassable(px - 4, py - 2) &&
-        this.isWorldPassable(px + 4, py - 2) &&
-        this.isWorldPassable(px - 4, py + 2) &&
-        this.isWorldPassable(px + 4, py + 2);
-
-      let moved = false;
-      if (canStay(nx, this.wy)) { this.wx = nx; moved = true; }
-      if (canStay(this.wx, ny)) { this.wy = ny; moved = true; }
-      if (!moved && this.walkTarget) this.walkTarget = null;
-
-      // 若玩家正试图迈入尚未生成的相邻区块，记录短暂边界提示并立刻触发高优先拉取
-      if (!moved) {
-        const probeWx = this.wx + dx * 10;
-        const probeWy = this.wy + dy * 10;
-        const pcx = Math.floor(probeWx / (CHUNK_SIZE * 16));
-        const pcy = Math.floor(probeWy / (CHUNK_SIZE * 16));
-        const pk = chunkKey(pcx, pcy);
-        if (!this.chunks.has(pk)) {
-          this.blockedFrontier = { cx: pcx, cy: pcy, wx: probeWx, wy: probeWy, until: now + 1800 };
-          if (this.prefetchEnabled && !this.generatingChunks.has(pk)) {
-            this.generatingChunks.add(pk);
-            this.onNeedChunk?.(pcx, pcy);
+    const curCx = Math.floor(this.wx / (CHUNK_SIZE * 16));
+    const curCy = Math.floor(this.wy / (CHUNK_SIZE * 16));
+    const combatStep = this.combat.update(
+      dt,
+      now,
+      {
+        wx: this.wx,
+        wy: this.wy,
+        dir: this.dir,
+        character: this.character,
+        inShrine: curCx === 0 && curCy === 0,
+      },
+      {
+        isWorldPassable: (wx, wy) => this.isWorldPassable(wx, wy),
+        isProjectilePassable: (wx, wy) => this.isProjectilePassable(wx, wy),
+        isEntityVisible: (ent) => this.isEntityVisible(ent),
+        onEnemyDefeated: (entity, chunk) => {
+          this.onEnemyDefeated?.(entity, chunk);
+        },
+        onPlayerDowned: () => {
+          const shrineReady = this.chunks.has(chunkKey(0, 0));
+          if (shrineReady) {
+            this.wx = 7.5 * 16;
+            this.wy = 9.5 * 16;
+            this.safeWx = this.wx;
+            this.safeWy = this.wy;
+          } else {
+            this.wx = this.safeWx;
+            this.wy = this.safeWy;
           }
-        }
-      }
+          const ncx = Math.floor(this.wx / (CHUNK_SIZE * 16));
+          const ncy = Math.floor(this.wy / (CHUNK_SIZE * 16));
+          this.onPlayerMoved?.(ncx, ncy, this.wx, this.wy);
+          this.onPlayerDowned?.({ restoredToShrine: shrineReady });
+        },
+      },
+    );
 
-      this.moving = moved;
-      if (moved) {
-        this.walkTime += dt * 8;
+    // 带半径 4px 的滑动碰撞盒
+    const canStay = (px: number, py: number) =>
+      this.isWorldPassable(px - 4, py - 2) &&
+      this.isWorldPassable(px + 4, py - 2) &&
+      this.isWorldPassable(px - 4, py + 2) &&
+      this.isWorldPassable(px + 4, py + 2);
+
+    if (combatStep.playerDeltaX !== 0 || combatStep.playerDeltaY !== 0) {
+      let dodged = false;
+      const nx = this.wx + combatStep.playerDeltaX;
+      const ny = this.wy + combatStep.playerDeltaY;
+      if (canStay(nx, this.wy)) { this.wx = nx; dodged = true; }
+      if (canStay(this.wx, ny)) { this.wy = ny; dodged = true; }
+      this.moving = dodged;
+      if (dodged) {
         this.safeWx = this.wx;
         this.safeWy = this.wy;
         const cx = Math.floor(this.wx / (CHUNK_SIZE * 16));
         const cy = Math.floor(this.wy / (CHUNK_SIZE * 16));
         this.onPlayerMoved?.(cx, cy, this.wx, this.wy);
         this.checkFrontierPrefetch();
+      }
+    } else if (!this.inputBlocked) {
+      let { dx, dy } = this.currentMoveInput();
+
+      if (dx === 0 && dy === 0 && this.walkTarget) {
+        const tx = this.walkTarget.wx - this.wx;
+        const ty = this.walkTarget.wy - this.wy;
+        if (Math.hypot(tx, ty) < 3) {
+          this.walkTarget = null;
+        } else {
+          dx = tx;
+          dy = ty;
+        }
+      }
+
+      const len = Math.hypot(dx, dy);
+      if (len > 0.001) {
+        dx /= len;
+        dy /= len;
+        if (Math.abs(dx) > Math.abs(dy)) this.dir = dx < 0 ? "left" : "right";
+        else this.dir = dy < 0 ? "up" : "down";
+
+        const speed = this.keys.has("shift") ? 96 : 64; // px/s
+        const nx = this.wx + dx * speed * dt;
+        const ny = this.wy + dy * speed * dt;
+
+        let moved = false;
+        if (canStay(nx, this.wy)) { this.wx = nx; moved = true; }
+        if (canStay(this.wx, ny)) { this.wy = ny; moved = true; }
+        if (!moved && this.walkTarget) this.walkTarget = null;
+
+        // 若玩家正试图迈入尚未生成的相邻区块，记录短暂边界提示并立刻触发高优先拉取
+        if (!moved) {
+          const probeWx = this.wx + dx * 10;
+          const probeWy = this.wy + dy * 10;
+          const pcx = Math.floor(probeWx / (CHUNK_SIZE * 16));
+          const pcy = Math.floor(probeWy / (CHUNK_SIZE * 16));
+          const pk = chunkKey(pcx, pcy);
+          if (!this.chunks.has(pk)) {
+            this.blockedFrontier = { cx: pcx, cy: pcy, wx: probeWx, wy: probeWy, until: now + 1800 };
+            if (this.prefetchEnabled && !this.generatingChunks.has(pk)) {
+              this.generatingChunks.add(pk);
+              this.onNeedChunk?.(pcx, pcy);
+            }
+          }
+        }
+
+        this.moving = moved;
+        if (moved) {
+          this.walkTime += dt * 8;
+          this.safeWx = this.wx;
+          this.safeWy = this.wy;
+          const cx = Math.floor(this.wx / (CHUNK_SIZE * 16));
+          const cy = Math.floor(this.wy / (CHUNK_SIZE * 16));
+          this.onPlayerMoved?.(cx, cy, this.wx, this.wy);
+          this.checkFrontierPrefetch();
+        }
+      } else {
+        this.moving = false;
       }
     } else {
       this.moving = false;
@@ -607,7 +959,8 @@ export class GameCanvasEngine {
       this.walkTarget = null;
       this.onInteractEntity?.(target.entity, target.chunk);
     }
-    void now;
+
+    this.emitCombatSnapshotIfChanged(now);
   }
 
   /** 当玩家走进一个区块或靠近边界时，按剧情/NPC约定/任务目标与面朝方向优先级触发区块预取 */
@@ -845,9 +1198,10 @@ export class GameCanvasEngine {
           });
         }
 
-        // 可交互实体（NPC / Boss / 异变线索 / 宝箱 / 奉纳点）加入 Y-sort（遵守 appearIfFlag / disappearIfFlag / departedEntityIds）
+        // 可交互实体（NPC / Boss / 异变线索 / 宝箱 / 奉纳点）加入 Y-sort（大地图即时战斗敌机改由 combat 引擎实时绘制）
         for (const ent of chunk.entities ?? []) {
           if (!this.isEntityVisible(ent)) continue;
+          if (isOverworldCombatEnemy(ent)) continue;
           const idx = Math.min(255, ent.y * CHUNK_SIZE + ent.x);
           const unlock = rev ? rev.unlockAt[idx] : 0;
           if (now < unlock) continue;
@@ -919,16 +1273,29 @@ export class GameCanvasEngine {
       this.departingAnims = stillActive;
     }
 
-    // 2) 玩家加入 Y-sort
+    // 1.6) 大地图实时战斗敌机（仅限 Agent 放置并由 combat 管理的敌机）加入 Y-sort
+    for (const enemy of this.combat.enemies.values()) {
+      if (enemy.defeated) continue;
+      ySortedDrawables.push({
+        sortY: enemy.wy,
+        draw: () => this.combat.renderEnemy(ctx, enemy, now),
+      });
+    }
+
+    // 2) 玩家加入 Y-sort（含闪避残影与受击闪烁）
+    this.combat.renderAfterimages(ctx, now);
     ySortedDrawables.push({
       sortY: this.wy,
       draw: () => {
-        this.drawPlayer(ctx);
+        this.drawPlayer(ctx, now);
       },
     });
 
     ySortedDrawables.sort((a, b) => a.sortY - b.sortY);
     for (const item of ySortedDrawables) item.draw();
+
+    // 2.5) 大地图战斗投射物、近战消弹弧、灵力珠与火花粒子
+    this.combat.renderEffects(ctx, now);
 
     // 3) 当前所在群系的环境氛围色调与轻量氛围粒子
     const curChunk = this.chunks.get(chunkKey(Math.floor(this.wx / 256), Math.floor(this.wy / 256)));
@@ -1140,16 +1507,23 @@ export class GameCanvasEngine {
     ctx.fillRect(wx, wy - overhang * 16, w * 16, (h + overhang) * 16);
   }
 
-  private drawPlayer(ctx: CanvasRenderingContext2D): void {
+  private drawPlayer(ctx: CanvasRenderingContext2D, now = performance.now()): void {
     const sp = this.manifest?.sprites[this.character];
     const img = this.spriteImgs.get(this.character);
     const dirIdx = ["down", "left", "right", "up"].indexOf(this.dir);
     const frameIdx = this.moving ? (Math.floor(this.walkTime) % 4) : 0;
+    const invulnBlink =
+      this.combat.isInvulnerable(now) &&
+      !this.combat.isDodging(now) &&
+      Math.floor(now / 70) % 2 === 0;
 
+    ctx.save();
+    if (invulnBlink) ctx.globalAlpha = 0.45;
     if (sp && img) {
       const sx = frameIdx * sp.frameW;
       const sy = Math.max(0, dirIdx) * sp.frameH;
       ctx.drawImage(img, sx, sy, sp.frameW, sp.frameH, Math.round(this.wx - sp.frameW / 2), Math.round(this.wy - sp.frameH + 2), sp.frameW, sp.frameH);
+      ctx.restore();
       return;
     }
     // 兜底绘制巫女/魔法使小人
@@ -1161,6 +1535,7 @@ export class GameCanvasEngine {
     ctx.fillRect(x + 3, y + 10, 10, 11);
     ctx.fillStyle = "#f5d6b8";
     ctx.fillRect(x + 4, y + 3, 8, 7);
+    ctx.restore();
   }
 
   /** 绘制由 Agent 生成的可交互实体 */
