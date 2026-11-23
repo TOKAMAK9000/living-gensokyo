@@ -178,15 +178,35 @@ export function layoutWorldMapLabels(
   const pad = bounds.pad ?? 4;
   const dedupeRadiusPx = bounds.dedupeRadiusPx ?? 64;
 
-  // R2-8：同名 marker 与 region 在 ~1.5 区块内时，保留高优先级 marker，去掉重复 region 标签
+  // R3-5：先对同名自定义标记（marker-marker）在 <= 1.2 区块内去重，再执行 R2-8（region vs marker <= 1.5 区块）去重
   const isMarkerLike = (l: MapLabelInput) => l.kind === "marker" || (!l.kind && l.priority >= 20 && l.priority < 30);
   const isRegionLike = (l: MapLabelInput) => l.kind === "region" || (!l.kind && l.priority <= 10);
-  const markers = inputs.filter(isMarkerLike);
-  const filteredInputs = inputs.filter((item) => {
+
+  const keptMarkers: MapLabelInput[] = [];
+  const afterMarkerDedup: MapLabelInput[] = [];
+  for (const item of inputs) {
+    if (isMarkerLike(item)) {
+      const normText = item.text.trim();
+      const dupMarker = normText
+        ? keptMarkers.some((prev) => {
+            if (prev.text.trim() !== normText) return false;
+            if (item.chunkCoord && prev.chunkCoord) {
+              return Math.hypot(item.chunkCoord[0] - prev.chunkCoord[0], item.chunkCoord[1] - prev.chunkCoord[1]) <= 1.25;
+            }
+            return Math.hypot(item.anchorX - prev.anchorX, item.anchorY - prev.anchorY) <= dedupeRadiusPx * 0.8;
+          })
+        : false;
+      if (dupMarker) continue;
+      keptMarkers.push(item);
+    }
+    afterMarkerDedup.push(item);
+  }
+
+  const filteredInputs = afterMarkerDedup.filter((item) => {
     if (!isRegionLike(item)) return true;
     const normRegionText = item.text.trim();
     if (!normRegionText) return true;
-    for (const mk of markers) {
+    for (const mk of keptMarkers) {
       if (mk.text.trim() !== normRegionText) continue;
       if (item.chunkCoord && mk.chunkCoord) {
         const distChunks = Math.hypot(item.chunkCoord[0] - mk.chunkCoord[0], item.chunkCoord[1] - mk.chunkCoord[1]);

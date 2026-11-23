@@ -105,6 +105,81 @@ export function pickTrackedQuestStep(
   return active.find((s) => (s.track ?? "main") === "main" && !isRendezvousQuest(s)) ?? active[0];
 }
 
+function questMatchesActorNameOrId(
+  q: QuestStepWithProvenance,
+  resolvedName: string,
+  rendTargetName: string,
+  actorId: string,
+): boolean {
+  const normRend = rendTargetName.trim();
+  const normResolved = resolvedName.trim();
+  const normTarget = (q.targetName ?? "").trim();
+  const normTitle = (q.title ?? "").trim();
+  if (normRend) {
+    if (normResolved && (normResolved.includes(normRend) || normRend.includes(normResolved))) return true;
+    if (normTarget && (normTarget.includes(normRend) || normRend.includes(normTarget))) return true;
+    if (normTitle && normTitle.includes(normRend)) return true;
+  }
+  const lowActor = actorId.trim().toLowerCase();
+  if (lowActor.length >= 2) {
+    if (q.id.toLowerCase().includes(lowActor)) return true;
+    if (q.targetEntityId && q.targetEntityId.toLowerCase().includes(lowActor)) return true;
+  }
+  return false;
+}
+
+/**
+ * R3-3：当某条活跃的普通任务已经指向与 `rendezvous_<actorId>` 相同的角色/实体/目标区块时，
+ * 抑制重复的人物约定条目（保留信息更丰富的正式任务，同时底层约定追踪仍继续生效）。
+ */
+export function dedupeOverlappingRendezvousQuests(
+  activeSteps: QuestStepWithProvenance[],
+  chunks: Record<string, ChunkData>,
+  regions: RegionsData | null,
+  flags: Record<string, boolean>,
+  departedEntitySet?: Set<string>,
+): QuestStepWithProvenance[] {
+  const nonRendezvous = activeSteps.filter((s) => !isRendezvousQuest(s));
+  if (nonRendezvous.length === 0) return activeSteps;
+
+  const nonRendResolved = nonRendezvous.map((q) => ({
+    q,
+    resolved: resolveQuestTarget(q, chunks, regions, flags, departedEntitySet),
+  }));
+
+  return activeSteps.filter((step) => {
+    if (!isRendezvousQuest(step)) return true;
+    const actorId = step.id.startsWith("rendezvous_") ? step.id.slice("rendezvous_".length) : "";
+    const rResolved = resolveQuestTarget(step, chunks, regions, flags, departedEntitySet);
+
+    const overlaps = nonRendResolved.some(({ q, resolved: qResolved }) => {
+      // 1) 命中同一个在场实体或相同 actorId
+      if (qResolved.entity && rResolved.entity && qResolved.entity.id === rResolved.entity.id) return true;
+      if (actorId && qResolved.entity?.actorId && qResolved.entity.actorId === actorId) return true;
+      if (step.targetEntityId && q.targetEntityId && step.targetEntityId === q.targetEntityId) return true;
+
+      // 2) 同一目标区块且名称/actor 指向同一人物
+      const sameChunk = qResolved.chunk[0] === rResolved.chunk[0] && qResolved.chunk[1] === rResolved.chunk[1];
+      if (sameChunk && questMatchesActorNameOrId(q, qResolved.displayTargetName, step.targetName, actorId)) {
+        return true;
+      }
+
+      // 3) 同一目标区域（区块尚未落地时）且名称/actor 指向同一人物
+      if (
+        step.targetRegion &&
+        q.targetRegion === step.targetRegion &&
+        questMatchesActorNameOrId(q, qResolved.displayTargetName, step.targetName, actorId)
+      ) {
+        return true;
+      }
+
+      return false;
+    });
+
+    return !overlaps;
+  });
+}
+
 export function formatChunkDirection(fromCx: number, fromCy: number, targetChunk: [number, number]): string {
   const dx = targetChunk[0] - fromCx;
   const dy = targetChunk[1] - fromCy;
@@ -327,8 +402,14 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
 
   const questChain = mergeQuestSteps(story?.questChain, dynamicQuests);
   const departedSet = new Set(departedEntityIds);
-  const { active } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
-  const activeStep = pickTrackedQuestStep(questChain, flags, pinnedQuestId, discoveredQuestIds);
+  const { active: rawActive } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
+  const active = dedupeOverlappingRendezvousQuests(rawActive, chunks, regions, flags, departedSet);
+  const activeStep = pinnedQuestId === UNTRACKED_QUEST_ID
+    ? null
+    : (pinnedQuestId ? active.find((s) => s.id === pinnedQuestId) : undefined)
+      ?? active.find((s) => (s.track ?? "main") === "main" && !isRendezvousQuest(s))
+      ?? active[0]
+      ?? null;
 
   // B-1 / B-4：0 个已发现进行中任务时，左上角仅保留地名，绝不渲染空任务框或剧透任务！
   if (active.length === 0) {
@@ -497,8 +578,14 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
   const mechanicsList = Object.values(compiledMechanics);
   const questChain = mergeQuestSteps(story?.questChain, dynamicQuests);
   const departedSet = new Set(departedEntityIds);
-  const { active: activeQuests, completed: completedQuests } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
-  const trackedStep = pickTrackedQuestStep(questChain, flags, pinnedQuestId, discoveredQuestIds);
+  const { active: rawActiveQuests, completed: completedQuests } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
+  const activeQuests = dedupeOverlappingRendezvousQuests(rawActiveQuests, chunks, regions, flags, departedSet);
+  const trackedStep = pinnedQuestId === UNTRACKED_QUEST_ID
+    ? null
+    : (pinnedQuestId ? activeQuests.find((s) => s.id === pinnedQuestId) : undefined)
+      ?? activeQuests.find((s) => (s.track ?? "main") === "main" && !isRendezvousQuest(s))
+      ?? activeQuests[0]
+      ?? null;
 
   // B-5：BotW 式分组（主线 / 支线与传闻 / 人物约定 / 已完成）
   const mainQuests = activeQuests.filter((q) => !isRendezvousQuest(q) && (q.track ?? "main") === "main");

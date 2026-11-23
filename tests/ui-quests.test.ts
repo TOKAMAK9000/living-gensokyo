@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   UNTRACKED_QUEST_ID,
+  dedupeOverlappingRendezvousQuests,
   formatQuestCategoryLabel,
   isRendezvousQuest,
   mergeQuestSteps,
@@ -328,6 +329,141 @@ describe("目标解析一致性、人物约定去重与大地图防重叠（A-2 
     expect(ids).toContain("region:far_same_name");
     expect(ids).toContain("region:shrine");
     expect(placed.find((p) => p.id === "marker:0:0,-2:雾之湖")?.nudged).toBe(false);
+  });
+
+  it("R3-3：dedupeOverlappingRendezvousQuests 抑制与活跃任务重叠的 rendezvous_<actorId>，同时保留独立的人物约定", () => {
+    const trailChunk = makeChunk(0, -1, "yoiyami_trail", [
+      {
+        id: "ent_forest_rumia",
+        actorId: "rumia",
+        kind: "boss",
+        name: "宵暗林道的露米娅",
+        x: 7,
+        y: 6,
+        marker: "⚔",
+        appearance: { hair: "#f5d76e", outfit: "#201a28", accent: "#c9373b" },
+        completedIfFlag: "flag_rumia_defeated",
+        dialogue: [{ speaker: "露米娅", text: "是这样吗—" }],
+      },
+    ]);
+    const mainRumia = makeQuest({
+      id: "main_forest_rumia",
+      track: "main",
+      title: "宵暗林道的露米娅",
+      targetRegion: "yoiyami_trail",
+      targetChunk: [0, -1],
+      targetName: "露米娅",
+      completeFlag: "flag_rumia_defeated",
+    });
+    const rendRumia = relocationToQuestStep(
+      {
+        id: "rel_rumia",
+        actorId: "rumia",
+        name: "露米娅",
+        fromChunk: [0, 0],
+        targetRegion: "yoiyami_trail",
+        targetChunk: [0, -1],
+        arrivalNote: "在北边林道等你",
+        status: "placed",
+        placedChunk: [0, -1],
+        placedTile: [7, 6],
+        placedEntityId: "ent_forest_rumia",
+        ts: 1,
+      },
+      regions,
+    );
+    const rendMarisa = relocationToQuestStep(
+      {
+        id: "rel_marisa",
+        actorId: "marisa",
+        name: "雾雨魔理沙",
+        fromChunk: [0, 0],
+        targetRegion: "misty_lake",
+        targetChunk: [0, -3],
+        arrivalNote: "先去雾之湖汇合",
+        status: "pending",
+        ts: 2,
+      },
+      regions,
+    );
+
+    // 1) 实体已加载：rendezvous_rumia 与 main_forest_rumia 命中同一实体，抑制前者，保留 rendezvous_marisa
+    const dedupedLoaded = dedupeOverlappingRendezvousQuests(
+      [mainRumia, rendRumia, rendMarisa],
+      { "0,-1": trailChunk },
+      regions,
+      {},
+    );
+    expect(dedupedLoaded.map((q) => q.id)).toEqual(["main_forest_rumia", "rendezvous_marisa"]);
+
+    // 2) 实体尚未加载（纯区块/区域级）：依然识别同一角色+区块并抑制重复约定
+    const dedupedUnloaded = dedupeOverlappingRendezvousQuests(
+      [mainRumia, rendRumia, rendMarisa],
+      {},
+      regions,
+      {},
+    );
+    expect(dedupedUnloaded.map((q) => q.id)).toEqual(["main_forest_rumia", "rendezvous_marisa"]);
+  });
+
+  it("R3-5：layoutWorldMapLabels 对 <= 1.2 区块内同名的自定义标记（marker-marker）去重，远距或不同名标记则保留", () => {
+    const labels: MapLabelInput[] = [
+      {
+        id: "marker:0:0,-2:浓雾源头",
+        text: "浓雾源头",
+        anchorX: 260,
+        anchorY: 160,
+        width: 58,
+        height: 14,
+        priority: 20,
+        preferredOffsetY: -14,
+        kind: "marker",
+        chunkCoord: [0, -2],
+      },
+      {
+        id: "marker:1:1,-2:浓雾源头",
+        text: " 浓雾源头 ",
+        anchorX: 290,
+        anchorY: 160,
+        width: 58,
+        height: 14,
+        priority: 20,
+        preferredOffsetY: -14,
+        kind: "marker",
+        chunkCoord: [1, -2], // 距首个 marker 1.0 区块 <= 1.2 -> 去重
+      },
+      {
+        id: "marker:2:-3,-2:浓雾源头",
+        text: "浓雾源头",
+        anchorX: 120,
+        anchorY: 160,
+        width: 58,
+        height: 14,
+        priority: 20,
+        preferredOffsetY: -14,
+        kind: "marker",
+        chunkCoord: [-3, -2], // 距首个 marker 3.0 区块 > 1.2 -> 保留
+      },
+      {
+        id: "marker:3:0,-2:异常结界",
+        text: "异常结界",
+        anchorX: 260,
+        anchorY: 162,
+        width: 58,
+        height: 14,
+        priority: 20,
+        preferredOffsetY: -14,
+        kind: "marker",
+        chunkCoord: [0, -2], // 不同名 -> 保留
+      },
+    ];
+
+    const placed = layoutWorldMapLabels(labels, { width: 520, height: 420, pad: 4 });
+    const ids = placed.map((p) => p.id);
+    expect(ids).toContain("marker:0:0,-2:浓雾源头");
+    expect(ids).not.toContain("marker:1:1,-2:浓雾源头");
+    expect(ids).toContain("marker:2:-3,-2:浓雾源头");
+    expect(ids).toContain("marker:3:0,-2:异常结界");
   });
 });
 

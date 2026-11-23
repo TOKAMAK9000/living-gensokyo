@@ -1336,7 +1336,7 @@ canvas {
   top: 52px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 52;
+  z-index: 22;
   display: flex;
   flex-direction: column;
   align-items: center;
