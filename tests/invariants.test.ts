@@ -2241,6 +2241,9 @@ export default defineChunk({
       ],
     };
     expect(isDirectorInitReady({ regions: testRegions, story: storyRes.data!, chunks: { "0,0": originWithNpc } })).toBe(true);
+    // R3-5: 即使三件套文件已增量写入，只要 Director 开局任务仍在执行中 (directorInitPending === true)，外围 Builder 仍必须等待收敛
+    expect(isDirectorInitReady({ regions: testRegions, story: storyRes.data!, chunks: { "0,0": originWithNpc } }, true)).toBe(false);
+    expect(isDirectorInitReady({ regions: testRegions, story: storyRes.data!, chunks: { "0,0": originWithNpc } }, false)).toBe(true);
 
     // R2-3b: agentsPaused=true 立即中止进行中任务的工具调用与收尾提醒
     const guard = createRunLoopGuard();

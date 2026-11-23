@@ -69,10 +69,11 @@ export function resolveDestinationChunk(
 }
 
 /**
- * R2-3: 判断总导演是否已完成开局初始化（map/regions.ts + bible/story.ts + 起始神社 c_0_0.chunk.ts 实体均已就绪）。
- * 在开局三件套就绪前，禁止外围非 (0,0) Builder 抢跑，避免与导演发生角色重复/建筑撞车及浪费 API 轮次。
+ * R2-3 / R3-5: 判断总导演是否已完成开局初始化（开局 directorPromise 已收敛，且 map/regions.ts + bible/story.ts + 起始神社 c_0_0.chunk.ts 实体均已就绪）。
+ * 在开局三件套就绪且导演首轮彻底收尾前，禁止任何外围非 (0,0) Builder 抢跑，彻底消除角色重复/建筑撞车与浪费 API 轮次。
  */
-export function isDirectorInitReady(compiled: CompiledWorld): boolean {
+export function isDirectorInitReady(compiled: CompiledWorld, directorInitPending = false): boolean {
+  if (directorInitPending) return false;
   if (!compiled.regions || !compiled.story) return false;
   const originEntities = compiled.chunks["0,0"]?.entities?.length ?? 0;
   return originEntities > 0 || Object.keys(compiled.chunks).length > 1;

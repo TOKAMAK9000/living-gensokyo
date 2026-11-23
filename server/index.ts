@@ -81,6 +81,7 @@ let currentCharacter: PlayerCharacterId = "reimu";
 let currentCampaignId = "";
 let campaignSeq = 0;
 let directorPromise: Promise<void> | null = null;
+let directorInitPending = false;
 const traceHistory: TraceEvent[] = [];
 const telemetryLog: PlayerTelemetryEvent[] = [];
 const inFlightChunks = new Map<string, Promise<{ ok: boolean; chunk: unknown; error?: string }>>();
@@ -113,12 +114,12 @@ function getRuntimeHooks(seq = campaignSeq): AgentRuntimeHooks {
       pumpPriorityChunks();
     },
     onIncrementalCommit: (touched) => {
-      // R2-3: 仅当 Director 开局三件套（regions + story + 起始神社）齐备时才拉起外围预热；
-      // pumpPriorityChunks 自身也会严格检查 isDirectorInitReady(compiled)。
+      // R3-5: 开局 directorPromise 仍在执行时绝不提前拉起外围预热；待导演开局彻底收敛后再由 kickOffDirectorAndShrineEntities 启动预热。
       const maybeInitDone =
-        touched.includes("map/chunks/c_0_0.chunk.ts") ||
-        touched.includes("bible/story.ts") ||
-        touched.includes("map/regions.ts");
+        !directorInitPending &&
+        (touched.includes("map/chunks/c_0_0.chunk.ts") ||
+          touched.includes("bible/story.ts") ||
+          touched.includes("map/regions.ts"));
       return applyCommit(touched, seq, { triggerPrefetch: maybeInitDone });
     },
     onFatalLlmError: (notice) => {
@@ -159,7 +160,7 @@ function broadcastRuntimeState() {
 function pumpPriorityChunks() {
   if (
     !getLLMConfigFromEnv().apiKey ||
-    !isDirectorInitReady(compiled) ||
+    !isDirectorInitReady(compiled, directorInitPending) ||
     worldRuntime.agentsPaused ||
     worldRuntime.llmError?.fatal ||
     sseClients.size === 0
@@ -296,6 +297,7 @@ function pushTrace(ev: TraceEvent) {
 function initWorldForGame(gameId: string, character: PlayerCharacterId = "reimu") {
   campaignSeq += 1;
   directorPromise = null;
+  directorInitPending = false;
 
   const game = resolveGameEntry(gameId);
   currentGameId = game.id;
@@ -401,8 +403,8 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
     return Promise.resolve({ ok: false, chunk: null, error: "未配置 API Key，无法由 Agent 生成新区块" });
   }
   const isOriginChunk = cx === 0 && cy === 0;
-  // R2-3: 在总导演完成 map/regions.ts + bible/story.ts + c_0_0.chunk.ts 开局初始化前，严禁任何外围非 (0,0) 区块 Builder 抢跑！
-  if (!isOriginChunk && !isDirectorInitReady(compiled) && !directorPromise) {
+  // R2-3 / R3-5: 在总导演开局初始化完成（directorInitPending === false 且 regions + story + 起始神社实体就绪）前，严禁外围非 (0,0) Builder 抢跑！
+  if (!isOriginChunk && !isDirectorInitReady(compiled, directorInitPending) && !directorPromise) {
     return Promise.resolve({
       ok: false,
       chunk: null,
@@ -431,7 +433,7 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
   let p: Promise<{ ok: boolean; chunk: unknown; error?: string }> | null = null;
   p = (async () => {
     try {
-      if (!isOriginChunk && !isDirectorInitReady(compiled) && directorPromise) {
+      if (!isOriginChunk && (directorInitPending || !isDirectorInitReady(compiled, directorInitPending)) && directorPromise) {
         await directorPromise;
       }
       if (seq !== campaignSeq) {
@@ -440,7 +442,7 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
       if (worldRuntime.agentsPaused || worldRuntime.llmError?.fatal) {
         return { ok: false, chunk: null, error: "后台 Agent 生成已暂停（零兜底）" };
       }
-      if (!isOriginChunk && !isDirectorInitReady(compiled)) {
+      if (!isOriginChunk && !isDirectorInitReady(compiled, directorInitPending)) {
         return { ok: false, chunk: null, error: "总导演尚未完成开局初始化，跳过外围区块生成" };
       }
       if (compiled.chunks[key]) {
@@ -499,34 +501,38 @@ function getPublicLLMInfo() {
 function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
   if (!getLLMConfigFromEnv().apiKey) return;
   const seq = campaignSeq;
-  const dirTask = (async () => {
-    const dirRes = await runDirectorCampaignPlan(
-      campaign, repo, () => compiled, pushTrace, getPlayerContext, undefined, getRuntimeHooks(seq),
-    );
-    if (dirRes.ok) await applyCommit(dirRes.touched, seq);
-  })();
-  directorPromise = dirTask;
-
-  void dirTask.then(async () => {
-    if (seq !== campaignSeq || !compiled.regions) return;
-    // 若 Director 已同步把开场实体写进 (0,0)，无需再冷启动一次 Builder
-    if ((compiled.chunks["0,0"]?.entities?.length ?? 0) > 0) {
-      pumpPriorityChunks();
-      return;
-    }
-    for (let attempt = 0; attempt < 2 && seq === campaignSeq; attempt++) {
-      const r0 = await generateChunkWithBuilder(
-        0, 0, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks(seq),
+  directorInitPending = true;
+  let dirTask: Promise<void> | null = null;
+  dirTask = (async () => {
+    try {
+      const dirRes = await runDirectorCampaignPlan(
+        campaign, repo, () => compiled, pushTrace, getPlayerContext, undefined, getRuntimeHooks(seq),
       );
-      if (r0.ok) {
-        await applyCommit(r0.touched, seq);
-        if ((compiled.chunks["0,0"]?.entities?.length ?? 0) > 0) {
-          pumpPriorityChunks();
-          return;
+      if (dirRes.ok) await applyCommit(dirRes.touched, seq);
+      if (seq !== campaignSeq || !compiled.regions) return;
+      // 若 Director 尚未在 (0,0) 放置开场实体，在释放外围 Builder 门禁前先由 (0,0) 补位
+      if ((compiled.chunks["0,0"]?.entities?.length ?? 0) === 0 && !worldRuntime.agentsPaused && !worldRuntime.llmError?.fatal) {
+        for (let attempt = 0; attempt < 2 && seq === campaignSeq; attempt++) {
+          const r0 = await generateChunkWithBuilder(
+            0, 0, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks(seq),
+          );
+          if (r0.ok) {
+            await applyCommit(r0.touched, seq);
+            if ((compiled.chunks["0,0"]?.entities?.length ?? 0) > 0) break;
+          }
         }
       }
+    } finally {
+      if (seq === campaignSeq) {
+        directorInitPending = false;
+        if (directorPromise === dirTask) directorPromise = null;
+      }
     }
-  });
+    if (seq === campaignSeq && isDirectorInitReady(compiled, directorInitPending)) {
+      pumpPriorityChunks();
+    }
+  })();
+  directorPromise = dirTask;
 }
 
 /** 渐进式续写剧本：当前已发现并解锁的主线目标全部完成（或全部已发现目标完成）时，自动唤起总导演展开下一幕 */
@@ -721,6 +727,8 @@ const server = http.createServer(async (req, res) => {
     const rechecked = await checkWorkingTree(wt);
     compiled = rechecked.compiled;
     campaignSeq += 1;
+    directorPromise = null;
+    directorInitPending = false;
     rotateCampaignSession(currentGameId, currentCharacter);
     pushTrace({
       id: `rb_${Date.now()}`, ts: Date.now(), agent: "gate",
@@ -802,6 +810,8 @@ const server = http.createServer(async (req, res) => {
         currentIncidentName = resolveGameEntry(currentGameId).incident ?? currentIncidentName;
       }
       campaignSeq += 1;
+      directorPromise = null;
+      directorInitPending = false;
       inFlightChunks.clear();
       if (reactiveDirectorTimer) {
         clearTimeout(reactiveDirectorTimer);
