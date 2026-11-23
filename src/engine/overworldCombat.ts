@@ -14,6 +14,7 @@ import {
   OverworldEnemyCombatDef,
   OverworldEnemyPattern,
   WorldEntity,
+  chunkKey,
 } from "../../shared/world/types";
 
 export type { OverworldEnemyCombatDef, OverworldEnemyPattern };
@@ -127,6 +128,8 @@ export interface OverworldCombatSnapshot {
   meleeCooldownRatio: number;
   dodgeCooldownRatio: number;
   activeEnemyCount: number;
+  /** 当前所在区块内或临近索敌范围内的敌影数（位于 (0,0) 博丽神社安全区内恒为 0，供 HUD 保持境内平稳） */
+  localEnemyCount: number;
   playerBulletCount: number;
   enemyBulletCount: number;
   defeatedCount: number;
@@ -199,6 +202,8 @@ export class OverworldCombatEngine {
 
   private nextProjectileId = 1;
   private lastAfterimageAt = 0;
+  private lastPlayerWx = 7.5 * 16;
+  private lastPlayerWy = 9.5 * 16;
 
   public resetPlayer(): void {
     this.hp = this.maxHp;
@@ -621,6 +626,8 @@ export class OverworldCombatEngine {
   ): { playerDeltaX: number; playerDeltaY: number } {
     let playerDeltaX = 0;
     let playerDeltaY = 0;
+    this.lastPlayerWx = playerState.wx;
+    this.lastPlayerWy = playerState.wy;
     const projPassable = callbacks.isProjectilePassable ?? callbacks.isWorldPassable;
 
     // 1) 闪避位移与残影生成
@@ -930,12 +937,27 @@ export class OverworldCombatEngine {
     }
   }
 
-  public getSnapshot(now: number): OverworldCombatSnapshot {
+  public getSnapshot(now: number, playerPos?: { wx: number; wy: number }): OverworldCombatSnapshot {
     let playerBulletCount = 0;
     let enemyBulletCount = 0;
     for (const p of this.projectiles) {
       if (p.owner === "player") playerBulletCount += 1;
       else enemyBulletCount += 1;
+    }
+    const pwx = playerPos?.wx ?? this.lastPlayerWx;
+    const pwy = playerPos?.wy ?? this.lastPlayerWy;
+    let localEnemyCount = 0;
+    if (!isInShrineSafeZone(pwx, pwy)) {
+      const pcx = Math.floor(pwx / SHRINE_CHUNK_PX);
+      const pcy = Math.floor(pwy / SHRINE_CHUNK_PX);
+      const curChunkKey = chunkKey(pcx, pcy);
+      for (const enemy of this.enemies.values()) {
+        if (enemy.defeated) continue;
+        const dist = Math.hypot(enemy.wx - pwx, enemy.wy - pwy);
+        if (enemy.chunkKey === curChunkKey || dist <= enemy.aggroRadiusPx * 1.4) {
+          localEnemyCount += 1;
+        }
+      }
     }
     const meleeLeft = Math.max(0, this.meleeCooldownUntil - now);
     const dodgeLeft = Math.max(0, this.dodgeCooldownUntil - now);
@@ -950,6 +972,7 @@ export class OverworldCombatEngine {
       meleeCooldownRatio: Math.min(1, meleeLeft / 360),
       dodgeCooldownRatio: Math.min(1, dodgeLeft / 620),
       activeEnemyCount: this.enemies.size,
+      localEnemyCount,
       playerBulletCount,
       enemyBulletCount,
       defeatedCount: this.defeatedCount,
