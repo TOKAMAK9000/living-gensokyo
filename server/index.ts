@@ -110,16 +110,18 @@ function getPlayerContext(): PlayerContext {
   return { telemetry: telemetryLog.slice(), ...playerState };
 }
 
-function getRuntimeHooks(seq = campaignSeq): AgentRuntimeHooks {
+function getRuntimeHooks(seq = campaignSeq, cleanupSeq = disconnectCleanupSeq): AgentRuntimeHooks {
+  const isStale = () => seq !== campaignSeq || cleanupSeq !== disconnectCleanupSeq;
   return {
     runtime: worldRuntime,
     getInFlightChunks: () => new Set(inFlightChunks.keys()),
     onPrioritizeMap: () => {
-      if (seq !== campaignSeq) return;
+      if (isStale()) return;
       broadcastRuntimeState();
       pumpPriorityChunks();
     },
     onIncrementalCommit: (touched) => {
+      if (isStale()) return;
       // R3-5: 开局 directorPromise 仍在执行时绝不提前拉起外围预热；待导演开局彻底收敛后再由 kickOffDirectorAndShrineEntities 启动预热。
       const maybeInitDone =
         !directorInitPending &&
@@ -129,7 +131,7 @@ function getRuntimeHooks(seq = campaignSeq): AgentRuntimeHooks {
       return applyCommit(touched, seq, { triggerPrefetch: maybeInitDone });
     },
     onFatalLlmError: (notice) => {
-      if (seq !== campaignSeq) return;
+      if (isStale()) return;
       worldRuntime.llmError = notice;
       worldRuntime.agentsPaused = true;
       if (reactiveDirectorTimer) {
@@ -146,7 +148,7 @@ function getRuntimeHooks(seq = campaignSeq): AgentRuntimeHooks {
       });
       broadcastRuntimeState();
     },
-    isStale: () => seq !== campaignSeq,
+    isStale,
   };
 }
 
@@ -506,10 +508,10 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
         return { ok: true, chunk: compiled.chunks[key] };
       }
       const res = await generateChunkWithBuilder(
-        cx, cy, campaign, repo, () => compiled, pushTrace, false, getPlayerContext, getRuntimeHooks(seq),
+        cx, cy, campaign, repo, () => compiled, pushTrace, false, getPlayerContext, getRuntimeHooks(seq, cleanupSeq),
       );
-      if (seq !== campaignSeq) {
-        return { ok: false, chunk: null, error: "战役已切换，已丢弃过期区块" };
+      if (seq !== campaignSeq || cleanupSeq !== disconnectCleanupSeq) {
+        return { ok: false, chunk: null, error: "战役已切换或页面已关闭，已丢弃过期区块" };
       }
       if (res.ok) {
         await applyCommit(res.touched, seq);
@@ -564,17 +566,17 @@ function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
   dirTask = (async () => {
     try {
       const dirRes = await runDirectorCampaignPlan(
-        campaign, repo, () => compiled, pushTrace, getPlayerContext, undefined, getRuntimeHooks(seq),
+        campaign, repo, () => compiled, pushTrace, getPlayerContext, undefined, getRuntimeHooks(seq, cleanupSeq),
       );
-      if (dirRes.ok) await applyCommit(dirRes.touched, seq);
+      if (dirRes.ok && cleanupSeq === disconnectCleanupSeq) await applyCommit(dirRes.touched, seq);
       if (seq !== campaignSeq || cleanupSeq !== disconnectCleanupSeq || !compiled.regions) return;
       // 若 Director 尚未在 (0,0) 放置开场实体，在释放外围 Builder 门禁前先由 (0,0) 补位
       if ((compiled.chunks["0,0"]?.entities?.length ?? 0) === 0 && !worldRuntime.agentsPaused && !worldRuntime.llmError?.fatal) {
         for (let attempt = 0; attempt < 2 && seq === campaignSeq && cleanupSeq === disconnectCleanupSeq; attempt++) {
           const r0 = await generateChunkWithBuilder(
-            0, 0, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks(seq),
+            0, 0, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks(seq, cleanupSeq),
           );
-          if (r0.ok) {
+          if (r0.ok && cleanupSeq === disconnectCleanupSeq) {
             await applyCommit(r0.touched, seq);
             if ((compiled.chunks["0,0"]?.entities?.length ?? 0) > 0) break;
           }
@@ -626,13 +628,14 @@ function maybeContinueStory() {
 let directorBusy = false;
 async function runDirectorTask(occasion?: string): Promise<{ ok: boolean; error?: string }> {
   const seq = campaignSeq;
+  const cleanupSeq = disconnectCleanupSeq;
   directorBusy = true;
   try {
     const res = await runDirectorCampaignPlan(
-      getCurrentCampaignContext(), repo, () => compiled, pushTrace, getPlayerContext, occasion, getRuntimeHooks(seq),
+      getCurrentCampaignContext(), repo, () => compiled, pushTrace, getPlayerContext, occasion, getRuntimeHooks(seq, cleanupSeq),
     );
-    if (res.ok) await applyCommit(res.touched, seq);
-    return { ok: res.ok && seq === campaignSeq, error: res.error };
+    if (res.ok && cleanupSeq === disconnectCleanupSeq) await applyCommit(res.touched, seq);
+    return { ok: res.ok && seq === campaignSeq && cleanupSeq === disconnectCleanupSeq, error: res.error };
   } finally {
     directorBusy = false;
   }
@@ -643,6 +646,7 @@ function startGrowth(mechanic: string | undefined, panel: string | undefined, co
   const key = `${mechanic ?? ""}|${panel ?? ""}`;
   if (inFlightGrowth.has(key)) return inFlightGrowth.get(key)!;
   const seq = campaignSeq;
+  const cleanupSeq = disconnectCleanupSeq;
   const p = (async () => {
     const res = await generateGrowthWithRulesmithAndInterface({
       campaign: getCurrentCampaignContext(),
@@ -652,10 +656,10 @@ function startGrowth(mechanic: string | undefined, panel: string | undefined, co
       repo,
       getCompiled: () => compiled,
       getPlayer: getPlayerContext,
-      runtimeHooks: getRuntimeHooks(seq),
+      runtimeHooks: getRuntimeHooks(seq, cleanupSeq),
       sink: pushTrace,
     });
-    if (res.ok) await applyCommit(res.touched, seq);
+    if (res.ok && cleanupSeq === disconnectCleanupSeq) await applyCommit(res.touched, seq);
     return res;
   })().finally(() => {
     if (inFlightGrowth.get(key) === p) inFlightGrowth.delete(key);
@@ -1212,9 +1216,10 @@ const server = http.createServer(async (req, res) => {
     if (mode === "regenerate_chunk") {
       const cx = Number(body.cx ?? 0);
       const cy = Number(body.cy ?? 0);
-      const r = await generateChunkWithBuilder(cx, cy, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks());
-      if (r.ok) await applyCommit(r.touched, seq);
-      sendJson(res, 200, { ok: r.ok && seq === campaignSeq, error: r.error, chunk: compiled.chunks[chunkKey(cx, cy)], ...worldPayload() });
+      const cleanupSeq = disconnectCleanupSeq;
+      const r = await generateChunkWithBuilder(cx, cy, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks(seq, cleanupSeq));
+      if (r.ok && cleanupSeq === disconnectCleanupSeq) await applyCommit(r.touched, seq);
+      sendJson(res, 200, { ok: r.ok && seq === campaignSeq && cleanupSeq === disconnectCleanupSeq, error: r.error, chunk: compiled.chunks[chunkKey(cx, cy)], ...worldPayload() });
       return;
     }
 

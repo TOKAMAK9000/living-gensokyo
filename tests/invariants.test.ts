@@ -44,6 +44,7 @@ import {
   PI_COMPACTION_POLICY,
   PI_HARNESS_SETTINGS,
   rollbackWorkspaceToRepoHead,
+  runPiAgentTask,
   shouldRotateRoleSession,
 } from "../server/piRuntime";
 import {
@@ -2407,6 +2408,83 @@ export default defineChunk({
       controller.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("Graceful disconnect: stale or abort-epoch-expired queued tasks exit immediately without calling prepare, touching workspace, or starting LLM", async () => {
+    const prevKey = process.env.DEEPSEEK_API_KEY;
+    process.env.DEEPSEEK_API_KEY = "sk-test-stale-guard-never-called";
+    const campaignId = `stale_guard_${Date.now().toString(36)}`;
+    const campaignDir = path.join(process.cwd(), ".cache", "worlds", "campaigns", campaignId);
+    try {
+      const origin = createFixedShrineOriginChunk();
+      const repo = new WorldRepo({
+        "map/chunks/c_0_0.chunk.ts": chunkDataToSourceTS(origin),
+      });
+      const compiled: CompiledWorld = { regions: null, story: null, chunks: { "0,0": origin } };
+      let prepareCalls = 0;
+
+      // 1) 调用前已过期 (isStale() === true)：立即退出，不创建工作区也不调用 prepare
+      const resAlreadyStale = await runPiAgentTask({
+        campaignId,
+        role: "builder",
+        systemPrompt: "test-stale-prompt",
+        repo,
+        getCompiled: () => compiled,
+        isStale: () => true,
+        prepare: () => {
+          prepareCalls += 1;
+          return { userBrief: "should never run" };
+        },
+        sink: () => {},
+      });
+      expect(resAlreadyStale.ok).toBe(false);
+      expect(prepareCalls).toBe(0);
+      expect(fs.existsSync(campaignDir)).toBe(false);
+
+      // 2) 在 session.queue 排队期间 isStale 变为 true（模拟页面关闭触发 disconnectCleanupSeq++）
+      let staleFlag = false;
+      const queuedPromise = runPiAgentTask({
+        campaignId,
+        role: "builder",
+        systemPrompt: "test-stale-prompt",
+        repo,
+        getCompiled: () => compiled,
+        isStale: () => staleFlag,
+        prepare: () => {
+          prepareCalls += 1;
+          return { userBrief: "should never run after stale" };
+        },
+        sink: () => {},
+      });
+      staleFlag = true;
+      const resQueuedStale = await queuedPromise;
+      expect(resQueuedStale.ok).toBe(false);
+      expect(prepareCalls).toBe(0);
+      expect(fs.existsSync(campaignDir)).toBe(false);
+
+      // 3) 排队期间 abortActiveAgentRuns() 被调用（即使未传 isStale，abortEpoch 变化也会拦截后续排队的任务）
+      const queuedAbortPromise = runPiAgentTask({
+        campaignId,
+        role: "director",
+        systemPrompt: "test-abort-epoch-prompt",
+        repo,
+        getCompiled: () => compiled,
+        prepare: () => {
+          prepareCalls += 1;
+          return { userBrief: "should never run after abortActiveAgentRuns" };
+        },
+        sink: () => {},
+      });
+      await abortActiveAgentRuns("page closed while queued");
+      const resQueuedAborted = await queuedAbortPromise;
+      expect(resQueuedAborted.ok).toBe(false);
+      expect(prepareCalls).toBe(0);
+      expect(fs.existsSync(campaignDir)).toBe(false);
+    } finally {
+      if (prevKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+      else process.env.DEEPSEEK_API_KEY = prevKey;
+      fs.rmSync(campaignDir, { recursive: true, force: true });
     }
   });
 });

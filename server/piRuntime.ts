@@ -304,6 +304,7 @@ const activeConversations = new Map<ConversationId, ActiveConversationHandle>();
 const roleSessions = new Map<string, RoleSession>();
 const sharedModels = createConfiguredModels(getLLMConfigFromEnv());
 let harnessPromise: Promise<Harness> | null = null;
+let abortEpoch = 0;
 
 export function emitTrace(
   sink: TraceSink,
@@ -463,6 +464,7 @@ export function rollbackWorkspaceToRepoHead(repo: WorldRepo, workspaceDir: strin
 export async function abortActiveAgentRuns(
   reason = "前端页面已关闭，中止在途 LLM 调用并回滚未提交草稿",
 ): Promise<{ abortedCount: number; rolledBackDirs: string[] }> {
+  abortEpoch += 1;
   const entries = [...activeRuns.entries()];
   const abortPromises: Promise<unknown>[] = [];
   const rolledBackSet = new Set<string>();
@@ -1313,6 +1315,9 @@ export async function runPiAgentTask(opts: {
   poolSize?: number;
   sink: TraceSink;
 }): Promise<PiAgentTaskResult> {
+  if (opts.isStale?.()) {
+    return { ok: false, compiled: opts.getCompiled(), error: "任务已过期或前端页面已关闭，跳过执行" };
+  }
   if (opts.runtime?.agentsPaused) {
     return { ok: false, compiled: opts.getCompiled(), error: "后台 Agent 生成已暂停（零兜底）" };
   }
@@ -1326,6 +1331,7 @@ export async function runPiAgentTask(opts: {
     return { ok: false, compiled: opts.getCompiled(), error: reason };
   }
 
+  const startAbortEpoch = abortEpoch;
   const ephemeral = !opts.campaignId;
   const campaignId = opts.campaignId ?? `ephemeral_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
   const session = getOrCreateRoleSession(campaignId, opts.role, opts.systemPrompt, cfg.model, opts.poolSize);
@@ -1335,6 +1341,10 @@ export async function runPiAgentTask(opts: {
   const runTask = async (): Promise<PiAgentTaskResult> => {
     if (session.disposed) {
       return { ok: false, compiled: opts.getCompiled(), error: "战役会话已切换，已取消旧任务" };
+    }
+    if (opts.isStale?.() || startAbortEpoch !== abortEpoch) {
+      if (ephemeral) disposeCampaignSessions(campaignId);
+      return { ok: false, compiled: opts.getCompiled(), error: "任务已过期或前端页面已关闭，已取消排队中的 Agent 任务" };
     }
     if (opts.runtime?.agentsPaused) {
       return { ok: false, compiled: opts.getCompiled(), error: "后台 Agent 生成已暂停（零兜底）" };
@@ -1432,6 +1442,11 @@ export async function runPiAgentTask(opts: {
           BACKGROUND_CONTEXT,
         );
         session.modelId = latestCfg.model;
+      }
+
+      if (opts.isStale?.() || startAbortEpoch !== abortEpoch || session.disposed) {
+        session.conversationId = null;
+        return { ok: false, compiled: opts.getCompiled(), error: "任务已过期或前端页面已关闭，中止启动 LLM 调用" };
       }
 
       activeRuns.set(conversation.id, runCtx);
