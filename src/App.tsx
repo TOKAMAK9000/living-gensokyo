@@ -17,8 +17,8 @@ import { Minimap } from "./components/Minimap";
 import { DialogueBox, DialogueTurn, detectSpeakerRole } from "./components/DialogueBox";
 import {
   GensokyoJournalDrawer, JournalTab, QuestStepWithProvenance, QuestTrackerCard,
-  UNTRACKED_QUEST_ID, formatQuestCategoryLabel, mergeQuestSteps, partitionVisibleQuests,
-  pickTrackedQuestStep, renderPanelSections,
+  UNTRACKED_QUEST_ID, dedupeOverlappingRendezvousQuests, formatQuestCategoryLabel,
+  isRendezvousQuest, mergeQuestSteps, partitionVisibleQuests, renderPanelSections,
 } from "./components/QuestTracker";
 import {
   PlayerCheckpoint, appendJournal, checkAndArmBootSentinel, clearSavedProgress,
@@ -120,6 +120,17 @@ function blurActiveElement(): void {
   if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
     document.activeElement.blur();
   }
+}
+
+/** R3-5：与后端 isDirectorInitReady 对齐，仅在 Director 完成 regions + story + (0,0) 初始实体（或已有多区块）后再开放客户端预取 */
+function isClientDirectorInitReady(
+  regionsData: RegionsData | null,
+  storyData: StoryData | null,
+  chunksMap: Record<string, ChunkData>,
+): boolean {
+  if (!regionsData || !storyData) return false;
+  const originEntities = chunksMap["0,0"]?.entities?.length ?? 0;
+  return originEntities > 0 || Object.keys(chunksMap).length > 1;
 }
 
 /** 清洗首尾引号与空白，用于识别 choice.reply 与 nextNode.text 重复开头 */
@@ -247,10 +258,23 @@ export function App() {
   });
   const combinedDynamicQuests = mergeQuestSteps(enrichedDynamicQuests, rendezvousQuests);
   const allQuestSteps = mergeQuestSteps(enrichedStoryQuests, combinedDynamicQuests);
-  const activeVisibleQuests = partitionVisibleQuests(allQuestSteps, flags, discoveredQuestIds).active;
-  const activeQuestStep = pickTrackedQuestStep(allQuestSteps, flags, pinnedQuestId, discoveredQuestIds);
+  const departedEntitySet = new Set(departedEntityIds);
+  const rawActiveVisibleQuests = partitionVisibleQuests(allQuestSteps, flags, discoveredQuestIds).active;
+  const activeVisibleQuests = dedupeOverlappingRendezvousQuests(
+    rawActiveVisibleQuests,
+    chunks,
+    regions,
+    flags,
+    departedEntitySet,
+  );
+  const activeQuestStep = pinnedQuestId === UNTRACKED_QUEST_ID
+    ? null
+    : (pinnedQuestId ? activeVisibleQuests.find((q) => q.id === pinnedQuestId) : undefined)
+      ?? activeVisibleQuests.find((q) => (q.track ?? "main") === "main" && !isRendezvousQuest(q))
+      ?? activeVisibleQuests[0]
+      ?? null;
   const resolvedActiveTarget = activeQuestStep
-    ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, new Set(departedEntityIds))
+    ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, departedEntitySet)
     : null;
 
   function pushQuestDiscoveryToast(step: QuestStepWithProvenance, sourceNpcName?: string) {
@@ -559,7 +583,8 @@ export function App() {
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
-    eng.prefetchEnabled = Boolean(regions) && !noPrefetchRef.current;
+    const directorReady = isClientDirectorInitReady(regions, story, chunks);
+    eng.prefetchEnabled = directorReady && !noPrefetchRef.current;
     eng.priorityTargetChunk = resolvedActiveTarget?.chunk ?? activeQuestStep?.targetChunk ?? null;
     eng.trackedTargetEntityId = resolvedActiveTarget?.entity?.id ?? null;
     eng.trackedTargetLabel = resolvedActiveTarget?.displayTargetName ?? null;
@@ -586,11 +611,13 @@ export function App() {
     for (const st of serverPriorityTargets) pushTarget(st);
 
     eng.priorityTargetChunks = targets;
-    if (!inTitle && regions && !noPrefetchRef.current) {
+    if (!inTitle && directorReady && !noPrefetchRef.current) {
       eng.checkFrontierPrefetch();
     }
   }, [
     regions,
+    story,
+    chunks,
     activeQuestStep?.id,
     resolvedActiveTarget?.entity?.id,
     resolvedActiveTarget?.chunk?.[0],
@@ -926,7 +953,8 @@ export function App() {
       setChunks(comp.chunks ?? {});
       setStory(comp.story);
       if (changed.has("map/regions.ts")) engine.clearFailedChunks();
-      engine.prefetchEnabled = Boolean(comp.regions) && !noPrefetchRef.current;
+      const directorReady = isClientDirectorInitReady(comp.regions, comp.story, comp.chunks ?? {});
+      engine.prefetchEnabled = directorReady && !noPrefetchRef.current;
       setRegions(comp.regions);
       if (data.runtimeOverlay) applyRuntimeOverlay(data.runtimeOverlay, engine);
       setCompiledMechanics(comp.mechanics ?? {});
@@ -946,7 +974,7 @@ export function App() {
       if (data.files) setRepoFiles(data.files);
       if (data.snapshot) void saveRepoSnapshotToIDB(data.snapshot);
       setGeneratingChunkKeys(Array.from(engine.generatingChunks));
-      if (comp.regions && !noPrefetchRef.current) engine.checkFrontierPrefetch();
+      if (directorReady && !noPrefetchRef.current) engine.checkFrontierPrefetch();
     });
     es.addEventListener("runtime-state", (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { overlay?: RuntimeWorldOverlay };
@@ -1307,7 +1335,7 @@ export function App() {
       encounters?: Record<string, EncounterDef>;
     } | undefined;
     if (comp) {
-      engine.prefetchEnabled = Boolean(comp.regions) && !noPrefetchRef.current;
+      engine.prefetchEnabled = isClientDirectorInitReady(comp.regions, comp.story, comp.chunks ?? {}) && !noPrefetchRef.current;
       setRegions(comp.regions);
       setStory(comp.story);
       setChunks(comp.chunks ?? {});
@@ -1631,11 +1659,21 @@ export function App() {
               ? prev
               : [...prev, optimisticReloc],
           );
+          // 若已有活跃任务（或本轮效果已激活任务）指向同一角色/地点，保留底层约定追踪但跳过重复横幅（R3-3）
+          const hasBatchActivate = effects.some((other) => other && other.type === "activate_quest");
+          const wouldBeSuppressed = dedupeOverlappingRendezvousQuests(
+            [...snapshotSourceRef.current.activeVisibleQuests, rendStep],
+            snapshotSourceRef.current.chunks,
+            regions,
+            snapshotSourceRef.current.flags,
+            new Set(snapshotSourceRef.current.departedEntityIds),
+          ).every((q) => q.id !== rendStep.id);
           registerDiscoveredQuest(rendStep.id, {
             step: rendStep,
             sourceNpcId: targetId,
             sourceNpcName: ef.name,
             via: "rendezvous",
+            silent: hasBatchActivate || wouldBeSuppressed,
           });
         }
 
@@ -2337,8 +2375,8 @@ export function App() {
     <div style={{ width: "100%", height: "100%", position: "relative" }}>
       <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
 
-      {/* R2-7：统一顶部通知栈（BotW 任务发现横幅与系统提示条纵向弹性排列，绝不重叠） */}
-      {(bannerMsg || (!inTitle && questToasts.length > 0)) && (
+      {/* R2-7 / R3-2：统一顶部通知栈（打开大地图/手账/抽屉/对话历史/弹幕战时主动退让，绝不浮在弹窗上方） */}
+      {!mapExpanded && !drawer && !activeBattle && !showDialogueHistory && (bannerMsg || (!inTitle && questToasts.length > 0)) && (
         <div className="top-notice-stack" data-testid="top-notice-stack">
           {!inTitle && questToasts.length > 0 && (
             <div data-testid="botw-quest-toast-stack" style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, width: "100%" }}>
