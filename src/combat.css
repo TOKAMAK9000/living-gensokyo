@@ -432,6 +432,10 @@
   padding: 18px;
 }
 
+.stg-pause-overlay {
+  backdrop-filter: blur(2px);
+}
+
 .stg-result-card {
   width: 100%;
   max-width: 310px;

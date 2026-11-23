@@ -362,6 +362,27 @@ describe("Overworld Combat & Pause Safety (PT-3, PT-4, C-2..C-5, AF-2)", () => {
     expect(enemy.wy).toBeLessThan(beforeReturnY - 25);
     expect(combat.projectiles.some((p) => p.owner === "enemy")).toBe(false);
   });
+
+  it("reports localEnemyCount === 0 inside (0,0) shrine while enemies exist in adjacent chunk (R3-1)", () => {
+    const combat = new OverworldCombatEngine();
+    const adjacentEnemy = makeEnemyEntity("fairy_south", 7, 2);
+    const chunks = new Map<string, ChunkData>([
+      [chunkKey(0, 0), makeOpenChunk(0, 0)],
+      [chunkKey(0, 1), makeOpenChunk(0, 1, [adjacentEnemy])],
+    ]);
+    const now = 8000;
+    combat.syncEnemiesFromChunks(chunks, {}, () => true, now);
+
+    // 玩家位于 (0,0) 博丽神社安全区内：全局有 1 只敌机，但 localEnemyCount 恒为 0（HUD 保持境内平稳）
+    const shrineSnap = combat.getSnapshot(now, { wx: 7.5 * 16, wy: 14.5 * 16 });
+    expect(shrineSnap.activeEnemyCount).toBe(1);
+    expect(shrineSnap.localEnemyCount).toBe(0);
+
+    // 玩家踏入 (0,1) 后，localEnemyCount 立即变为 1
+    const fieldSnap = combat.getSnapshot(now, { wx: 7.5 * 16, wy: (CHUNK_SIZE + 4) * 16 });
+    expect(fieldSnap.activeEnemyCount).toBe(1);
+    expect(fieldSnap.localEnemyCount).toBe(1);
+  });
 });
 
 describe("Dedicated Touhou Vertical Boss STG Engine (C-6..C-9, AF-4)", () => {
@@ -596,5 +617,53 @@ describe("Dedicated Touhou Vertical Boss STG Engine (C-6..C-9, AF-4)", () => {
     // 平衡后的双阶段 Boss（420+480=900 HP）在连续满输出下应持续 ~15-25s，不会 5 秒内融化
     expect(res.elapsedSec).toBeGreaterThanOrEqual(12);
     expect(res.elapsedSec).toBeLessThanOrEqual(35);
+  });
+
+  it("gives Reimu focused side-ofuda gentle homing and grants phase-transition grace invulnerability (R3-4)", () => {
+    const stg = new StgEngine(makeTestEncounter(), "reimu");
+    // 将 Boss 偏移至右侧，验证灵梦低速聚焦时两侧灵符会温和追踪向右偏转
+    stg.bossX = stg.playerX + 120;
+    stg.bossY = 104;
+    stg.setInput({ shoot: true, focus: true });
+    stg.update(0.02);
+
+    const amulets = stg.bullets.filter((b) => b.owner === "player" && b.shape === "amulet");
+    expect(amulets.length).toBe(2);
+    expect(amulets.every((b) => b.homing === true)).toBe(true);
+    const leftAmulet = amulets[0];
+    const initialVx = leftAmulet.vx;
+    for (let i = 0; i < 6; i++) stg.update(0.03);
+    expect(leftAmulet.vx).toBeGreaterThan(initialVx + 20);
+
+    // 切阶段（Phase 0 -> Phase 1）时应赋予 ~0.65s 转场保护无敌帧
+    stg.invulnTimer = 0;
+    stg.bossHp = 0;
+    stg.update(0.02);
+    expect(stg.phaseIndex).toBe(1);
+    expect(stg.invulnTimer).toBeGreaterThanOrEqual(0.6);
+  });
+
+  it("freezes bullets, movement, and timers cleanly when STG is paused (R3-6)", () => {
+    const stg = new StgEngine(makeTestEncounter(), "reimu");
+    stg.setInput({ right: true, shoot: true });
+    for (let i = 0; i < 20; i++) stg.update(0.04);
+    expect(stg.bullets.length).toBeGreaterThan(0);
+
+    stg.setPaused(true);
+    const snapBefore = stg.getSnapshot();
+    expect(snapBefore.paused).toBe(true);
+    const bulletPosBefore = stg.bullets.map((b) => ({ id: b.id, x: b.x, y: b.y }));
+
+    for (let i = 0; i < 15; i++) stg.update(0.05);
+    const snapAfter = stg.getSnapshot();
+    expect(snapAfter.playerX).toBe(snapBefore.playerX);
+    expect(snapAfter.phaseTimeLeft).toBe(snapBefore.phaseTimeLeft);
+    expect(snapAfter.elapsedSec).toBe(snapBefore.elapsedSec);
+    expect(stg.bullets.map((b) => ({ id: b.id, x: b.x, y: b.y }))).toEqual(bulletPosBefore);
+
+    stg.setPaused(false);
+    stg.update(0.05);
+    expect(stg.getSnapshot().paused).toBe(false);
+    expect(stg.getSnapshot().elapsedSec).toBeGreaterThan(snapAfter.elapsedSec);
   });
 });

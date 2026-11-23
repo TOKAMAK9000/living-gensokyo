@@ -28,13 +28,14 @@ export function CombatHud({ character, snapshot, visible = true }: CombatHudProp
       data-max-hp={Math.round(snapshot.maxHp)}
       data-spirit={Math.round(snapshot.spirit)}
       data-enemies={snapshot.activeEnemyCount}
+      data-local-enemies={snapshot.localEnemyCount}
       data-player-bullets={snapshot.playerBulletCount}
       data-enemy-bullets={snapshot.enemyBulletCount}
     >
       <div className="combat-hud-top">
         <span className="combat-hud-role">{roleLabel}</span>
-        {snapshot.activeEnemyCount > 0 ? (
-          <span className="combat-hud-enemies">⚔ 敌影 ×{snapshot.activeEnemyCount}</span>
+        {snapshot.localEnemyCount > 0 ? (
+          <span className="combat-hud-enemies">⚔ 敌影 ×{snapshot.localEnemyCount}</span>
         ) : (
           <span style={{ fontSize: "10px", color: "var(--parchment-dim, #bfae94)" }}>
             {snapshot.isDodging ? "残影闪避" : "境内平稳"}

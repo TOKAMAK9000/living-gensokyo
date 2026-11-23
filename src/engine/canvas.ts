@@ -485,7 +485,7 @@ export class GameCanvasEngine {
       visibleEntityCount,
       inputBlocked: this.inputBlocked,
       paused: this.paused,
-      overworldCombat: this.combat.getSnapshot(now),
+      overworldCombat: this.combat.getSnapshot(now, { wx: this.wx, wy: this.wy }),
     };
   }
 
@@ -790,8 +790,8 @@ export class GameCanvasEngine {
 
   private emitCombatSnapshotIfChanged(now: number): void {
     if (!this.onCombatChange) return;
-    const snap = this.combat.getSnapshot(now);
-    const sig = `${Math.ceil(snap.hp)}:${Math.floor(snap.spirit)}:${snap.activeEnemyCount}:${snap.isDodging ? 1 : 0}:${snap.playerBulletCount > 0 ? 1 : 0}:${snap.enemyBulletCount > 0 ? 1 : 0}:${snap.defeatedCount}:${snap.canceledBulletsCount}`;
+    const snap = this.combat.getSnapshot(now, { wx: this.wx, wy: this.wy });
+    const sig = `${Math.ceil(snap.hp)}:${Math.floor(snap.spirit)}:${snap.activeEnemyCount}:${snap.localEnemyCount}:${snap.isDodging ? 1 : 0}:${snap.playerBulletCount > 0 ? 1 : 0}:${snap.enemyBulletCount > 0 ? 1 : 0}:${snap.defeatedCount}:${snap.canceledBulletsCount}`;
     if (sig !== this.lastCombatSig) {
       this.lastCombatSig = sig;
       this.onCombatChange(snap);

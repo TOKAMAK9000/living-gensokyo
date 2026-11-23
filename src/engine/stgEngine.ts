@@ -82,6 +82,7 @@ export interface StgBullet {
   angle: number;
   grazed: boolean;
   homing?: boolean;
+  homingTurnRate?: number;
   age: number;
   /** 仅 freeze 弹幕使用：冻结阶段计时器 */
   freezeAt?: number;
@@ -132,6 +133,7 @@ export interface StgSnapshot {
   bossName: string;
   bossTitle: string;
   status: "intro" | "playing" | "victory" | "defeat";
+  paused: boolean;
   phaseIndex: number;
   phaseCount: number;
   phaseName: string;
@@ -215,6 +217,7 @@ export class StgEngine {
   public readonly character: "reimu" | "marisa";
 
   public status: "intro" | "playing" | "victory" | "defeat" = "playing";
+  public paused = false;
   public playerX = STG_WIDTH / 2;
   public playerY = STG_HEIGHT - 72;
   public bossX = STG_WIDTH / 2;
@@ -284,6 +287,7 @@ export class StgEngine {
 
   public reset(): void {
     this.status = "playing";
+    this.paused = false;
     this.playerX = STG_WIDTH / 2;
     this.playerY = STG_HEIGHT - 72;
     this.bossX = STG_WIDTH / 2;
@@ -337,6 +341,10 @@ export class StgEngine {
     this.phaseTimeLeft = Math.max(8, phase.durationSec ?? 32);
     this.phaseElapsed = 0;
     this.phaseClean = true;
+    // R3-4：切阶段/新符卡转场给予 ~0.65s 保护无敌帧，防止换阶段首帧暴毙
+    if (index > 0) {
+      this.invulnTimer = Math.max(this.invulnTimer, 0.65);
+    }
     this.bossTargetX = STG_WIDTH / 2;
     this.bossTargetY = 104;
     this.bossMoveTimer = 0.6;
@@ -365,6 +373,11 @@ export class StgEngine {
 
   public setInput(partial: Partial<StgInputState>): void {
     this.input = { ...this.input, ...partial };
+  }
+
+  /** R3-6：暂停/恢复 STG 弹幕战模拟（冻结子弹、移动、计时器与符卡倒计时） */
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
   }
 
   /** X 键符卡炸弹：扣减炸弹数、赋予无敌、真实清除全部敌弹与激光并造成 Boss 重创 */
@@ -417,6 +430,7 @@ export class StgEngine {
   }
 
   public update(dtRaw: number): void {
+    if (this.paused) return;
     const dt = Math.min(0.05, Math.max(0, dtRaw));
     this.bgScroll += dt * 42;
     this.updateParticlesAndStars(dt);
@@ -537,15 +551,15 @@ export class StgEngine {
           age: 0,
         });
       }
-      // 追踪灵符（低速聚焦时收束为高伤直线连射，高速散射时宽幅追踪）
+      // 追踪灵符（R3-4 经典灵梦 A 机：中央封魔针直线高伤，低速聚焦时两侧灵符仍保留温和追踪以便跟打巡游 Boss）
       const amuletSpecs = focused
         ? [
-            { ox: -11, vx: -18, vy: -480, dmg: 0.95, homing: false },
-            { ox: 11, vx: 18, vy: -480, dmg: 0.95, homing: false },
+            { ox: -11, vx: -18, vy: -480, dmg: 0.95, homing: true, turnRate: 2.8 },
+            { ox: 11, vx: 18, vy: -480, dmg: 0.95, homing: true, turnRate: 2.8 },
           ]
         : [
-            { ox: -16, vx: -95, vy: -390, dmg: 0.75, homing: true },
-            { ox: 16, vx: 95, vy: -390, dmg: 0.75, homing: true },
+            { ox: -16, vx: -95, vy: -390, dmg: 0.75, homing: true, turnRate: 7.5 },
+            { ox: 16, vx: 95, vy: -390, dmg: 0.75, homing: true, turnRate: 7.5 },
           ];
       for (const s of amuletSpecs) {
         this.bullets.push({
@@ -565,6 +579,7 @@ export class StgEngine {
           angle: Math.atan2(s.vy, s.vx),
           grazed: false,
           homing: s.homing,
+          homingTurnRate: s.turnRate,
           age: 0,
         });
       }
@@ -875,7 +890,8 @@ export class StgEngine {
         let diff = desired - cur;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        const turn = Math.max(-7.5 * dt, Math.min(7.5 * dt, diff));
+        const rate = b.homingTurnRate ?? 7.5;
+        const turn = Math.max(-rate * dt, Math.min(rate * dt, diff));
         const spd = Math.hypot(b.vx, b.vy);
         const nextAng = cur + turn;
         b.vx = Math.cos(nextAng) * spd;
@@ -1062,6 +1078,7 @@ export class StgEngine {
       bossName: this.encounter.bossName,
       bossTitle: this.encounter.bossTitle ?? "",
       status: this.status,
+      paused: this.paused,
       phaseIndex: this.phaseIndex,
       phaseCount: this.encounter.phases.length,
       phaseName: phase?.name ?? "",
@@ -1335,9 +1352,24 @@ export class StgEngine {
       ctx.restore();
     }
 
+    // R3-4：强化底边东方经典 Boss ENEMY 对位指示条 + 尖角标
+    const bx = Math.max(24, Math.min(STG_WIDTH - 24, this.bossX));
     ctx.save();
-    ctx.fillStyle = "rgba(227, 76, 80, 0.85)";
-    ctx.fillRect(this.bossX - 18, STG_HEIGHT - 4, 36, 4);
+    ctx.fillStyle = "rgba(18, 10, 26, 0.84)";
+    ctx.fillRect(bx - 24, STG_HEIGHT - 13, 48, 13);
+    ctx.fillStyle = "#e34c50";
+    ctx.fillRect(bx - 24, STG_HEIGHT - 3, 48, 3);
+    ctx.fillStyle = "#ffd166";
+    ctx.beginPath();
+    ctx.moveTo(bx, STG_HEIGHT - 16);
+    ctx.lineTo(bx - 5, STG_HEIGHT - 10);
+    ctx.lineTo(bx + 5, STG_HEIGHT - 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.font = "bold 8px monospace";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffe6a3";
+    ctx.fillText("ENEMY", bx, STG_HEIGHT - 4);
     ctx.restore();
 
     ctx.restore();

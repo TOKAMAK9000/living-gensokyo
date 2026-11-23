@@ -36,8 +36,13 @@ export function StgBattleOverlay({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<StgEngine | null>(null);
   const keysRef = useRef<Set<string>>(new Set());
+  const statusChangedAtRef = useRef<number>(0);
   const onSnapshotChangeRef = useRef(onSnapshotChange);
+  const onVictoryRef = useRef(onVictory);
+  const onRetreatRef = useRef(onRetreat);
   onSnapshotChangeRef.current = onSnapshotChange;
+  onVictoryRef.current = onVictory;
+  onRetreatRef.current = onRetreat;
 
   const [snap, setSnap] = useState<StgSnapshot>(() => {
     const tmp = new StgEngine(encounter, character);
@@ -49,8 +54,28 @@ export function StgBattleOverlay({
     engineRef.current = engine;
     const keys = keysRef.current;
     keys.clear();
+    statusChangedAtRef.current = 0;
+
+    const pushSnapshot = () => {
+      const cur = engine.getSnapshot();
+      setSnap(cur);
+      onSnapshotChangeRef.current?.(cur);
+      return cur;
+    };
 
     const syncKeys = () => {
+      if (engine.paused || engine.status !== "playing") {
+        engine.setInput({
+          up: false,
+          down: false,
+          left: false,
+          right: false,
+          focus: false,
+          shoot: false,
+          bomb: false,
+        });
+        return;
+      }
       engine.setInput({
         up: keys.has("w") || keys.has("arrowup"),
         down: keys.has("s") || keys.has("arrowdown"),
@@ -64,6 +89,38 @@ export function StgBattleOverlay({
 
     const onKeyDown = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
+
+      // R3-6：战斗中按 Esc 切换暂停菜单（不泄漏到底层大地图）
+      if (k === "escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat && engine.status === "playing") {
+          engine.setPaused(!engine.paused);
+          keys.clear();
+          syncKeys();
+          pushSnapshot();
+        }
+        return;
+      }
+
+      // R3-6：胜负结算界面支持 Enter / Space 快捷确认（带 0.5s 防误触保护）
+      if ((k === "enter" || k === " ") && (engine.status === "victory" || engine.status === "defeat")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat && performance.now() - statusChangedAtRef.current >= 500) {
+          if (engine.status === "victory") {
+            onVictoryRef.current(engine.getResult());
+          } else {
+            engine.reset();
+            statusChangedAtRef.current = 0;
+            keys.clear();
+            syncKeys();
+            pushSnapshot();
+          }
+        }
+        return;
+      }
+
       if (
         k === "w" || k === "a" || k === "s" || k === "d" ||
         k === "arrowup" || k === "arrowdown" || k === "arrowleft" || k === "arrowright" ||
@@ -90,9 +147,7 @@ export function StgBattleOverlay({
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
 
-    const initial = engine.getSnapshot();
-    setSnap(initial);
-    onSnapshotChangeRef.current?.(initial);
+    const initial = pushSnapshot();
 
     let rafId = 0;
     let lastTs = performance.now();
@@ -102,6 +157,7 @@ export function StgBattleOverlay({
     let lastLives = initial.lives;
     let lastBombs = initial.bombs;
     let lastFocused = initial.focused;
+    let lastPaused = initial.paused;
 
     const frame = (ts: number) => {
       const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
@@ -115,12 +171,18 @@ export function StgBattleOverlay({
       }
 
       const cur = engine.getSnapshot();
+      if (cur.status !== lastStatus && (cur.status === "victory" || cur.status === "defeat")) {
+        statusChangedAtRef.current = performance.now();
+        keys.clear();
+        syncKeys();
+      }
       const urgentChange =
         cur.status !== lastStatus ||
         cur.phaseIndex !== lastPhase ||
         cur.lives !== lastLives ||
         cur.bombs !== lastBombs ||
-        cur.focused !== lastFocused;
+        cur.focused !== lastFocused ||
+        cur.paused !== lastPaused;
 
       if (urgentChange || ts - lastUiSync >= 55) {
         lastUiSync = ts;
@@ -129,6 +191,7 @@ export function StgBattleOverlay({
         lastLives = cur.lives;
         lastBombs = cur.bombs;
         lastFocused = cur.focused;
+        lastPaused = cur.paused;
         setSnap(cur);
         onSnapshotChangeRef.current?.(cur);
       }
@@ -148,10 +211,22 @@ export function StgBattleOverlay({
     };
   }, [encounter, character]);
 
+  const handleResume = () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setPaused(false);
+    keysRef.current.clear();
+    const cur = engine.getSnapshot();
+    setSnap(cur);
+    onSnapshotChangeRef.current?.(cur);
+  };
+
   const handleRetry = () => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.reset();
+    statusChangedAtRef.current = 0;
+    keysRef.current.clear();
     const fresh = engine.getSnapshot();
     setSnap(fresh);
     onSnapshotChangeRef.current?.(fresh);
@@ -188,6 +263,7 @@ export function StgBattleOverlay({
       data-bombs={snap.bombs}
       data-graze={snap.graze}
       data-focused={snap.focused ? "true" : "false"}
+      data-paused={snap.paused ? "true" : "false"}
     >
       <div className="stg-shell">
         {/* 左侧：东方经典 384×448 纵版弹幕战区 */}
@@ -229,6 +305,44 @@ export function StgBattleOverlay({
             </div>
           )}
 
+          {/* R3-6：Esc 战斗暂停菜单（冻结弹幕与计时，零意外丢进度） */}
+          {snap.status === "playing" && snap.paused && (
+            <div className="stg-result-overlay stg-pause-overlay" data-testid="stg-pause-modal">
+              <div className="stg-result-card">
+                <div className="stg-result-title">⏸ 弾幕決闘 · 暂停</div>
+                <div style={{ fontSize: "12px", color: "var(--parchment-dim, #bfae94)" }}>
+                  按 Esc 或点击下方按钮继续当前阶段。
+                </div>
+                <div className="stg-result-actions">
+                  <button
+                    type="button"
+                    className="pixel-btn primary"
+                    data-testid="stg-pause-resume"
+                    onClick={handleResume}
+                  >
+                    继续弹幕战
+                  </button>
+                  <button
+                    type="button"
+                    className="pixel-btn"
+                    data-testid="stg-pause-retry"
+                    onClick={handleRetry}
+                  >
+                    原地重试
+                  </button>
+                  <button
+                    type="button"
+                    className="pixel-btn"
+                    data-testid="stg-pause-retreat"
+                    onClick={handleDefeatRetreat}
+                  >
+                    撤回大地图整备
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* 胜利结算 */}
           {snap.status === "victory" && (
             <div className="stg-result-overlay" data-testid="stg-victory-modal">
@@ -262,7 +376,7 @@ export function StgBattleOverlay({
                     data-testid="stg-victory-continue"
                     onClick={handleVictoryContinue}
                   >
-                    继续探索幻想乡
+                    继续探索幻想乡 [Enter]
                   </button>
                 </div>
               </div>
@@ -294,7 +408,7 @@ export function StgBattleOverlay({
                     data-testid="stg-defeat-retry"
                     onClick={handleRetry}
                   >
-                    原地重试
+                    原地重试 [Enter]
                   </button>
                   <button
                     type="button"
@@ -374,6 +488,10 @@ export function StgBattleOverlay({
             <div className="stg-control-row">
               <span>符卡清弹炸弹</span>
               <kbd>X</kbd>
+            </div>
+            <div className="stg-control-row">
+              <span>暂停 / 撤退</span>
+              <kbd>Esc</kbd>
             </div>
           </div>
         </aside>
