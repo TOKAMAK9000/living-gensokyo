@@ -1,149 +1,143 @@
 /**
- * DeepSeek / OpenAI 兼容 LLM 适配层。
+ * 基于 @earendil-works/pi-ai 的 LLM Provider 工厂与配置层。
  *
- * 同时支持：
- * 1) OpenAI Chat Completions API（`/v1/chat/completions`，DeepSeek 官方原生支持，`deepseek-chat` 带 tool_calls）
- * 2) OpenAI Responses API（`/v1/responses`，若用户在 `.env` 或网关中设置 `LLM_API=responses` 或请求报错自动切换）
+ * 支持 DeepSeek 与任意 OpenAI 兼容端点：
+ * - `LLM_API=chat`（默认）：使用 `openai-completions` 协议（DeepSeek 官方原生支持 `deepseek-chat` + tool calls）
+ * - `LLM_API=responses`：使用 `openai-responses` 协议
+ *
+ * 注意：`pi-ai@1.5.2` 内置的 `deepseekProvider()` 仅列出 `deepseek-flash` 与 `deepseek-v4-pro`，
+ * 因此这里按 `cfg.model` 动态构造模型定义并注册为 `gensokyo-llm` provider。
  */
 
-export interface ToolCall {
-  id: string;
-  name: string;
-  arguments: string;
-}
+import type { Model } from "@earendil-works/pi-ai";
+import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 
-export interface ChatMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string;
-  tool_call_id?: string;
-  tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[];
-}
+export const GENSOKYO_LLM_PROVIDER_ID = "gensokyo-llm";
 
 export interface LLMConfig {
   apiKey: string;
   baseUrl: string;
   model: string;
   apiMode: "chat" | "responses";
+  contextWindow: number;
+  /** 单次回复的最大输出 token（受模型服务端上限约束，可用 LLM_MAX_OUTPUT_TOKENS 覆盖） */
+  maxOutputTokens: number;
 }
 
 export function getLLMConfigFromEnv(): LLMConfig {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim() ?? "";
   const baseUrl = (process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com").replace(/\/+$/, "");
   const model = process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat";
-  const apiMode = (process.env.LLM_API?.trim() === "responses") ? "responses" : "chat";
-  return { apiKey, baseUrl, model, apiMode };
+  const apiMode = process.env.LLM_API?.trim() === "responses" ? "responses" : "chat";
+  const parsedWindow = Number(process.env.LLM_CONTEXT_WINDOW);
+  const contextWindow = Number.isFinite(parsedWindow) && parsedWindow >= 16_000
+    ? Math.floor(parsedWindow)
+    : 128_000;
+  const parsedOut = Number(process.env.LLM_MAX_OUTPUT_TOKENS);
+  // deepseek-chat 服务端上限为 8K；reasoner 类模型上限更高。其他端点请用 LLM_MAX_OUTPUT_TOKENS 显式设置。
+  const maxOutputTokens = Number.isFinite(parsedOut) && parsedOut >= 1024
+    ? Math.floor(parsedOut)
+    : model.includes("reasoner") ? 65_536 : 8_192;
+  return { apiKey, baseUrl, model, apiMode, contextWindow, maxOutputTokens };
 }
 
-export async function callLLMWithTools(
-  cfg: LLMConfig,
-  messages: ChatMessage[],
-  tools: unknown[],
-  timeoutMs = 38_000,
-): Promise<{ content: string; toolCalls: ToolCall[] }> {
-  if (!cfg.apiKey) {
-    throw new Error("未配置 DEEPSEEK_API_KEY");
+/**
+ * 规范化 OpenAI 兼容端点的 baseUrl：
+ * - 去除末尾斜杠及误填的 `/chat/completions` / `/responses`
+ * - `https://api.deepseek.com` 与 `https://api.deepseek.com/v1` 均可直接由 OpenAI SDK 拼接端点
+ * - `https://api.openai.com` 若缺少 `/v1` 则自动补齐 `/v1`
+ */
+export function normalizeLLMBaseUrl(rawBaseUrl: string): string {
+  let url = (rawBaseUrl.trim() || "https://api.deepseek.com").replace(/\/+$/, "");
+  url = url.replace(/\/chat\/completions$/i, "").replace(/\/responses$/i, "");
+  if (/^https?:\/\/api\.openai\.com$/i.test(url)) {
+    url = `${url}/v1`;
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    if (cfg.apiMode === "responses") {
-      try {
-        return await callResponsesEndpoint(cfg, messages, tools, ctrl.signal);
-      } catch {
-        // 自动回退到标准的 /chat/completions
-        return await callChatCompletionsEndpoint(cfg, messages, tools, ctrl.signal);
-      }
-    }
-    return await callChatCompletionsEndpoint(cfg, messages, tools, ctrl.signal);
-  } finally {
-    clearTimeout(timer);
-  }
+  return url;
 }
 
-async function callChatCompletionsEndpoint(
-  cfg: LLMConfig,
-  messages: ChatMessage[],
-  tools: unknown[],
-  signal: AbortSignal,
-): Promise<{ content: string; toolCalls: ToolCall[] }> {
-  const url = cfg.baseUrl.endsWith("/v1") ? `${cfg.baseUrl}/chat/completions` : `${cfg.baseUrl}/v1/chat/completions`;
-  // DeepSeek 支持 /chat/completions 与 /v1/chat/completions，这里用标准 /chat/completions
-  const endpoint = cfg.baseUrl.includes("deepseek.com") && !cfg.baseUrl.endsWith("/v1")
-    ? `${cfg.baseUrl}/chat/completions`
-    : url;
+export function configureModelsProvider(models: MutableModels, cfg: LLMConfig): MutableModels {
+  const normalizedBaseUrl = normalizeLLMBaseUrl(cfg.baseUrl);
+  const apiKey = cfg.apiKey.trim();
+  const isReasoning = cfg.model.includes("reasoner");
 
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${cfg.apiKey}`,
+  const auth = {
+    apiKey: {
+      name: "Configured LLM API key",
+      async check() {
+        return apiKey ? { type: "api_key" as const, source: "DEEPSEEK_API_KEY" } : undefined;
+      },
+      async resolve() {
+        if (!apiKey) return undefined;
+        return {
+          auth: { apiKey, baseUrl: normalizedBaseUrl },
+          source: "DEEPSEEK_API_KEY",
+        };
+      },
     },
-    body: JSON.stringify({
-      model: cfg.model,
-      messages,
-      tools,
-      tool_choice: "auto",
-      temperature: 0.6,
-      max_tokens: 3000,
-    }),
-    signal,
-  });
-
-  if (!res.ok) {
-    const txt = await res.text().catch(() => "");
-    throw new Error(`LLM HTTP ${res.status}: ${txt.slice(0, 240)}`);
-  }
-  const data = (await res.json()) as {
-    choices?: { message?: { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[];
   };
-  const msg = data.choices?.[0]?.message;
-  const toolCalls: ToolCall[] = (msg?.tool_calls ?? []).map((tc) => ({
-    id: tc.id,
-    name: tc.function.name,
-    arguments: tc.function.arguments,
-  }));
-  return { content: msg?.content ?? "", toolCalls };
+
+  if (cfg.apiMode === "responses") {
+    const responsesModel: Model<"openai-responses"> = {
+      id: cfg.model,
+      name: cfg.model,
+      type: "chat",
+      api: "openai-responses",
+      baseUrl: normalizedBaseUrl,
+      provider: GENSOKYO_LLM_PROVIDER_ID,
+      reasoning: isReasoning,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: cfg.contextWindow,
+      maxTokens: cfg.maxOutputTokens,
+    };
+    models.setProvider(
+      createProvider({
+        id: GENSOKYO_LLM_PROVIDER_ID,
+        name: "Configured LLM",
+        baseUrl: normalizedBaseUrl,
+        auth,
+        models: [responsesModel],
+        api: openAIResponsesApi(),
+      }),
+    );
+    return models;
+  }
+
+  const completionsModel: Model<"openai-completions"> = {
+    id: cfg.model,
+    name: cfg.model,
+    type: "chat",
+    api: "openai-completions",
+    baseUrl: normalizedBaseUrl,
+    provider: GENSOKYO_LLM_PROVIDER_ID,
+    reasoning: isReasoning,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: cfg.contextWindow,
+    maxTokens: cfg.maxOutputTokens,
+    compat: {
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      maxTokensField: "max_tokens",
+    },
+  };
+  models.setProvider(
+    createProvider({
+      id: GENSOKYO_LLM_PROVIDER_ID,
+      name: "Configured LLM",
+      baseUrl: normalizedBaseUrl,
+      auth,
+      models: [completionsModel],
+      api: openAICompletionsApi(),
+    }),
+  );
+  return models;
 }
 
-async function callResponsesEndpoint(
-  cfg: LLMConfig,
-  messages: ChatMessage[],
-  tools: unknown[],
-  signal: AbortSignal,
-): Promise<{ content: string; toolCalls: ToolCall[] }> {
-  const endpoint = cfg.baseUrl.endsWith("/v1") ? `${cfg.baseUrl}/responses` : `${cfg.baseUrl}/v1/responses`;
-  const flatTools = (tools as { function: { name: string; description: string; parameters: unknown } }[]).map((t) => ({
-    type: "function",
-    name: t.function.name,
-    description: t.function.description,
-    parameters: t.function.parameters,
-  }));
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${cfg.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: cfg.model,
-      input: messages.map((m) => ({ role: m.role === "tool" ? "user" : m.role, content: m.content })),
-      tools: flatTools,
-    }),
-    signal,
-  });
-  if (!res.ok) throw new Error(`Responses HTTP ${res.status}`);
-  const data = (await res.json()) as {
-    output_text?: string;
-    output?: { type: string; id?: string; call_id?: string; name?: string; arguments?: string; content?: { text?: string }[] }[];
-  };
-  const toolCalls: ToolCall[] = [];
-  let text = data.output_text ?? "";
-  for (const item of data.output ?? []) {
-    if (item.type === "function_call" && item.name) {
-      toolCalls.push({ id: item.call_id ?? item.id ?? "call_1", name: item.name, arguments: item.arguments ?? "{}" });
-    } else if (item.type === "message" && item.content) {
-      text += item.content.map((c) => c.text ?? "").join("");
-    }
-  }
-  return { content: text, toolCalls };
+export function createConfiguredModels(cfg: LLMConfig): MutableModels {
+  const models = createModels();
+  return configureModelsProvider(models, cfg);
 }

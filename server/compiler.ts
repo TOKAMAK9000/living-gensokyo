@@ -4,20 +4,22 @@
  * 给定一个 WorkingTree（或 Commit 的 files），在 QuickJS 沙箱中求值并校验：
  * 1. map/regions.ts         -> 区域图
  * 2. bible/story.ts         -> 剧本与动态任务链（questChain）
- * 3. map/chunks/*.chunk.ts  -> 16x16 地形 + 建筑 + 实体与对话（entities）
- * 4. mechanics/*.ts         -> 可执行规则与调合/调查动作（MechanicDef）
- * 5. ui/*.ui.ts             -> 动态像素交互面板定义（UIPanelDef）
+ * 3. assets/*.asset.ts      -> Agent 自绘像素素材（CustomAssetDef）
+ * 4. map/chunks/*.chunk.ts  -> 16x16 地形 + 建筑 + 实体与对话（entities）
+ * 5. mechanics/*.ts         -> 可执行规则与调合/调查动作（MechanicDef）
+ * 6. ui/*.ui.ts             -> 动态像素交互面板定义（UIPanelDef）
  */
 
 import { evalWorldModule } from "./sandbox";
 import { WorkingTree } from "./repo";
+import { resolveDestinationChunk } from "./worldRuntime";
 import {
-  ChunkData, Diagnostic, Dir, DIR_DELTA, MechanicDef, RegionsData,
-  StoryData, UIPanelDef, chunkKey, formatDiagnostic,
+  CHUNK_SIZE, ChunkData, CustomAssetDef, Diagnostic, Dir, DIR_DELTA, DIR_NAME, MechanicDef,
+  RegionsData, StoryData, UIPanelDef, chunkKey, formatDiagnostic,
 } from "../shared/world/types";
 import {
-  compileAndValidateChunk, validateMechanic, validateRegions,
-  validateStory, validateUIPanel,
+  compileAndValidateChunk, isTilePassableInChunk, validateCustomAsset, validateMechanic,
+  validateRegions, validateStory, validateUIPanel,
 } from "../shared/world/validator";
 
 export interface CompiledWorld {
@@ -26,6 +28,43 @@ export interface CompiledWorld {
   chunks: Record<string, ChunkData>;
   mechanics?: Record<string, MechanicDef>;
   panels?: Record<string, UIPanelDef>;
+  assets?: Record<string, CustomAssetDef>;
+}
+
+/**
+ * 增量合并编译后的世界状态，避免并行 Agent 任务用旧快照覆盖其他 Agent 刚提交的产物。
+ */
+export function mergeCompiledWorld(
+  current: CompiledWorld,
+  incoming: Partial<CompiledWorld>,
+): CompiledWorld {
+  const mergedChunks: Record<string, ChunkData> = { ...current.chunks };
+  if (incoming.chunks) {
+    for (const [k, ch] of Object.entries(incoming.chunks)) {
+      const prev = mergedChunks[k];
+      if (prev && prev.origin === "agent" && ch.origin === "seed") {
+        continue;
+      }
+      mergedChunks[k] = ch;
+    }
+  }
+  return {
+    regions: incoming.regions ?? current.regions,
+    story: incoming.story ?? current.story,
+    chunks: mergedChunks,
+    mechanics: {
+      ...(current.mechanics ?? {}),
+      ...(incoming.mechanics ?? {}),
+    },
+    panels: {
+      ...(current.panels ?? {}),
+      ...(incoming.panels ?? {}),
+    },
+    assets: {
+      ...(current.assets ?? {}),
+      ...(incoming.assets ?? {}),
+    },
+  };
 }
 
 function parseChunkCoords(filePath: string): [number, number] | null {
@@ -34,9 +73,14 @@ function parseChunkCoords(filePath: string): [number, number] | null {
   return [parseInt(m[1], 10), parseInt(m[2], 10)];
 }
 
+/**
+ * 编译并校验工作树。
+ * - `targets` 省略：全量编译与校验；
+ * - `targets` 为单个路径或路径数组：只（重新）求值并报告这些文件/目录，其他内容沿用 `existingCompiled`。
+ */
 export async function checkWorkingTree(
   wt: WorkingTree,
-  targetPath?: string,
+  targets?: string | string[],
   existingCompiled?: CompiledWorld,
 ): Promise<{ compiled: CompiledWorld; diagnostics: Diagnostic[]; ok: boolean }> {
   const diagnostics: Diagnostic[] = [];
@@ -45,11 +89,22 @@ export async function checkWorkingTree(
   const chunks: Record<string, ChunkData> = { ...(existingCompiled?.chunks ?? {}) };
   const mechanics: Record<string, MechanicDef> = { ...(existingCompiled?.mechanics ?? {}) };
   const panels: Record<string, UIPanelDef> = { ...(existingCompiled?.panels ?? {}) };
+  const assets: Record<string, CustomAssetDef> = { ...(existingCompiled?.assets ?? {}) };
 
-  const shouldCheck = (p: string) => !targetPath || p === targetPath || p.startsWith(targetPath.replace(/\/$/, "") + "/");
+  const targetList = targets === undefined
+    ? null
+    : (Array.isArray(targets) ? targets : [targets]).filter((t) => typeof t === "string" && t.trim());
+  const shouldCheck = (p: string) =>
+    !targetList ||
+    targetList.length === 0 ||
+    targetList.some((t) => p === t || p.startsWith(t.replace(/\/$/, "") + "/"));
+
+  const checkedFiles = new Set<string>();
+  const markChecked = (p: string) => checkedFiles.add(p);
 
   // 1) map/regions.ts
   if (wt.read("map/regions.ts") && (shouldCheck("map/regions.ts") || !regions)) {
+    markChecked("map/regions.ts");
     const ev = await evalWorldModule("map/regions.ts", wt.read("map/regions.ts")!);
     diagnostics.push(...ev.diagnostics);
     if (ev.value) {
@@ -61,18 +116,88 @@ export async function checkWorkingTree(
 
   // 2) bible/story.ts
   if (wt.read("bible/story.ts") && (shouldCheck("bible/story.ts") || !story)) {
+    markChecked("bible/story.ts");
     const ev = await evalWorldModule("bible/story.ts", wt.read("bible/story.ts")!);
     if (shouldCheck("bible/story.ts")) diagnostics.push(...ev.diagnostics);
     if (ev.value) {
-      const v = validateStory(ev.value, "agent");
-      if (shouldCheck("bible/story.ts")) diagnostics.push(...v.diagnostics);
+      const v = validateStory(ev.value, "agent", regions);
+      if (shouldCheck("bible/story.ts")) {
+        diagnostics.push(...v.diagnostics);
+        // 地图可达性节奏提醒：开局第一幕立刻指向过远（曼哈顿距离 > 4 且目标未生成）的区块时，提醒拉近首幕落脚点，避免玩家走出神社撞上大片空白
+        if (v.data) {
+          for (const q of v.data.questChain ?? []) {
+            const [tcx, tcy] = q.targetChunk;
+            // 方位词与坐标系自检：cx+ 为东、cx- 为西、cy+ 为南、cy- 为北，避免写出“坐标在 [2,2] 却提示玩家往西走”的误导文案
+            const navText = `${q.hint ?? ""} ${q.description ?? ""}`;
+            const actualParts: string[] = [];
+            if (tcy < 0) actualParts.push(`向北 ${-tcy}`);
+            else if (tcy > 0) actualParts.push(`向南 ${tcy}`);
+            if (tcx < 0) actualParts.push(`向西 ${-tcx}`);
+            else if (tcx > 0) actualParts.push(`向东 ${tcx}`);
+            const actualDir = actualParts.join("、") || "原点";
+            const badEastWest =
+              (tcx > 0 && /(?:向西|西面|西侧|西方|西南|西北|西边)/.test(navText) && !/(?:向东|东面|东侧|东方|东南|东北|东边)/.test(navText)) ||
+              (tcx < 0 && /(?:向东|东面|东侧|东方|东南|东北|东边)/.test(navText) && !/(?:向西|西面|西侧|西方|西南|西北|西边)/.test(navText));
+            const badNorthSouth =
+              (tcy > 0 && /(?:向北|北面|北侧|北方|东北|西北|北边)/.test(navText) && !/(?:向南|南面|南侧|南方|东南|西南|南边)/.test(navText)) ||
+              (tcy < 0 && /(?:向南|南面|南侧|南方|东南|西南|南边)/.test(navText) && !/(?:向北|北面|北侧|北方|东北|西北|北边)/.test(navText));
+            if (badEastWest || badNorthSouth) {
+              diagnostics.push({
+                severity: "warning",
+                file: "bible/story.ts",
+                message: `任务「${q.title}」的 targetChunk=[${tcx},${tcy}] 位于神社 (0,0) 的「${actualDir}」（规则：cx+向东、cx-向西、cy+向南、cy-向北），但文案中出现了相反的方位词，容易误导玩家走反方向，请校准文案或坐标。`,
+              });
+            }
+
+            if ((q.chapterIndex ?? 0) !== 0) continue;
+            if ((q.track ?? "main") === "rumor") continue;
+            const dist = Math.abs(tcx) + Math.abs(tcy);
+            if (dist > 4 && !chunks[chunkKey(tcx, tcy)]) {
+              diagnostics.push({
+                severity: "warning",
+                file: "bible/story.ts",
+                message: `首幕任务「${q.title}」指向 (${tcx},${tcy})，距离起始神社 (0,0) 高达 ${dist} 个区块且沿途尚未生成！玩家走出神社 1 屏就会撞上未生成地图。建议把首幕邻近区域中心与开篇第一站目标放在距 (0,0) 1～3 格的近处（如 [0,2]、[-2,1]、[0,-2]），远方深层区域留给后续章节。`,
+              });
+            }
+          }
+        }
+      }
       if (v.data) story = v.data;
     }
   }
 
-  // 3) map/chunks/*.chunk.ts
+  // 3) assets/*.asset.ts（在编译区块前先编译自绘像素素材，供 structures / customSprite 引用）
+  const assetFiles = wt.list("assets").filter((f) => f.endsWith(".asset.ts") || f.endsWith(".ts"));
+  for (const file of assetFiles) {
+    const inferredId = file.replace(/^assets\//, "").replace(/(\.asset)?\.ts$/, "");
+    const explicit = shouldCheck(file) || wt.touched.has(file);
+    if (!explicit && assets[inferredId]) continue;
+    markChecked(file);
+    const ev = await evalWorldModule(file, wt.read(file)!);
+    if (explicit) diagnostics.push(...ev.diagnostics);
+    if (!ev.value) continue;
+    const v = validateCustomAsset(file, ev.value, "agent");
+    if (explicit) diagnostics.push(...v.diagnostics);
+    if (v.data) assets[v.data.id] = v.data;
+  }
+
+  // 4) mechanics/*.ts（先于区块编译，便于区块里 blocksPassageUntilFlag 核对关联机制能否设置解除标记）
+  const mechFiles = wt.list("mechanics").filter((f) => f.endsWith(".ts") && shouldCheck(f));
+  for (const file of mechFiles) {
+    markChecked(file);
+    const ev = await evalWorldModule(file, wt.read(file)!);
+    diagnostics.push(...ev.diagnostics);
+    if (!ev.value) continue;
+    const v = validateMechanic(file, ev.value, "agent");
+    diagnostics.push(...v.diagnostics);
+    if (v.data) mechanics[v.data.id] = v.data;
+  }
+
+  // 5) map/chunks/*.chunk.ts
   const chunkFiles = wt.list("map/chunks").filter((f) => f.endsWith(".chunk.ts") && shouldCheck(f));
+  const checkedChunkCoords: { file: string; cx: number; cy: number }[] = [];
   for (const file of chunkFiles) {
+    markChecked(file);
     const coords = parseChunkCoords(file);
     if (!coords) {
       diagnostics.push({ severity: "error", file, message: "文件名格式必须为 c_<cx>_<cy>.chunk.ts" });
@@ -94,25 +219,294 @@ export async function checkWorkingTree(
       cx === 0 && cy === 0 && (!Array.isArray(rawEntities) || rawEntities.length === 0)
         ? "seed"
         : "agent";
-    const res = compileAndValidateChunk(cx, cy, ev.value, regions, neighbors, chunkOrigin);
+    const res = compileAndValidateChunk(cx, cy, ev.value, regions, neighbors, chunkOrigin, assets, mechanics);
     diagnostics.push(...res.diagnostics);
-    if (res.data) chunks[chunkKey(cx, cy)] = res.data;
+    if (res.data) {
+      chunks[chunkKey(cx, cy)] = res.data;
+      checkedChunkCoords.push({ file, cx, cy });
+    }
   }
 
-  // 4) mechanics/*.ts
-  const mechFiles = wt.list("mechanics").filter((f) => f.endsWith(".ts") && shouldCheck(f));
-  for (const file of mechFiles) {
-    const ev = await evalWorldModule(file, wt.read(file)!);
-    diagnostics.push(...ev.diagnostics);
-    if (!ev.value) continue;
-    const v = validateMechanic(file, ev.value, "agent");
-    diagnostics.push(...v.diagnostics);
-    if (v.data) mechanics[v.data.id] = v.data;
+  // 5.5) 严格四向连通约束：任何新生成的非起始区块必须能从现有已生成区域（以 (0,0) 为根）经由 N/S/W/E 直接联通，禁止凭空造远方孤岛
+  if (checkedChunkCoords.length > 0) {
+    const existingCoords = new Set<string>(Object.keys(chunks));
+    for (const f of wt.list("map/chunks")) {
+      if (!f.endsWith(".chunk.ts")) continue;
+      const c = parseChunkCoords(f);
+      if (c) existingCoords.add(chunkKey(c[0], c[1]));
+    }
+    if (existingCoords.has("0,0")) {
+      const reachable = new Set<string>(["0,0"]);
+      const queue: [number, number][] = [[0, 0]];
+      while (queue.length > 0) {
+        const [qx, qy] = queue.shift()!;
+        for (const dir of ["n", "s", "w", "e"] as Dir[]) {
+          const [dx, dy] = DIR_DELTA[dir];
+          const nx = qx + dx;
+          const ny = qy + dy;
+          const nk = chunkKey(nx, ny);
+          if (!reachable.has(nk) && existingCoords.has(nk)) {
+            reachable.add(nk);
+            queue.push([nx, ny]);
+          }
+        }
+      }
+      for (const item of checkedChunkCoords) {
+        const ck = chunkKey(item.cx, item.cy);
+        if (!reachable.has(ck)) {
+          delete chunks[ck];
+          existingCoords.delete(ck);
+          diagnostics.push({
+            severity: "error",
+            file: item.file,
+            message: `区块 (${item.cx},${item.cy}) 未与现有已生成区域直接四向联通（不得在远方凭空生成孤岛区块；请先生成与已生成区块四向相邻的前沿区块）。`,
+          });
+        }
+      }
+    }
+
+    // 5.5b) 真实格级可步行连通校验：不仅区块坐标要四向相邻，玩家还必须能真正从起始神社 (0,0) 步行走进新区块并触及其中所有实体！
+    // 防止湖岸/悬崖把整条边界或区块中段铺满深水 'W' 或墙，导致后续区块或实体沦为“看着相邻却根本走不进去的死岛”。
+    let walkableChunks: Set<string> | null = null;
+    const startChunk = chunks["0,0"];
+    if (startChunk) {
+      let sx = regions?.start?.tile?.[0] ?? 7;
+      let sy = regions?.start?.tile?.[1] ?? 9;
+      if (!isTilePassableInChunk(startChunk, sx, sy, assets)) {
+        outer: for (let y = 0; y < CHUNK_SIZE; y++) {
+          for (let x = 0; x < CHUNK_SIZE; x++) {
+            if (isTilePassableInChunk(startChunk, x, y, assets)) {
+              sx = x;
+              sy = y;
+              break outer;
+            }
+          }
+        }
+      }
+
+      const visitedTiles = new Set<string>();
+      walkableChunks = new Set<string>();
+      const tq: [number, number, number, number][] = [];
+      if (isTilePassableInChunk(startChunk, sx, sy, assets)) {
+        visitedTiles.add(`0,0,${sx},${sy}`);
+        walkableChunks.add("0,0");
+        tq.push([0, 0, sx, sy]);
+      }
+
+      let head = 0;
+      const dirs4: [number, number][] = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+      while (head < tq.length) {
+        const [qcx, qcy, qlx, qly] = tq[head++];
+        for (const [dx, dy] of dirs4) {
+          let ncx = qcx;
+          let ncy = qcy;
+          let nlx = qlx + dx;
+          let nly = qly + dy;
+          if (nlx < 0) { ncx--; nlx = CHUNK_SIZE - 1; }
+          else if (nlx >= CHUNK_SIZE) { ncx++; nlx = 0; }
+          if (nly < 0) { ncy--; nly = CHUNK_SIZE - 1; }
+          else if (nly >= CHUNK_SIZE) { ncy++; nly = 0; }
+          const nck = chunkKey(ncx, ncy);
+          const nc = chunks[nck];
+          if (!nc) continue;
+          const tk = `${nck},${nlx},${nly}`;
+          if (visitedTiles.has(tk)) continue;
+          if (!isTilePassableInChunk(nc, nlx, nly, assets)) continue;
+          visitedTiles.add(tk);
+          walkableChunks.add(nck);
+          tq.push([ncx, ncy, nlx, nly]);
+        }
+      }
+
+      for (const item of checkedChunkCoords) {
+        const ck = chunkKey(item.cx, item.cy);
+        const curChunk = chunks[ck];
+        if (!curChunk) continue;
+        if (!walkableChunks.has(ck)) {
+          // 精准诊断每个可达邻接区块的真实接缝堵点（区分“整条边被封死”、“边本身可走但邻块内部被深水截断”与“坐标未对齐”）
+          const seamNotes: string[] = [];
+          for (const dir of ["n", "s", "w", "e"] as Dir[]) {
+            const [dx, dy] = DIR_DELTA[dir];
+            const nbKey = chunkKey(item.cx + dx, item.cy + dy);
+            const nb = chunks[nbKey];
+            if (!nb || !walkableChunks.has(nbKey)) continue;
+            const nbPassableIndices: number[] = [];
+            const nbReachableIndices: number[] = [];
+            for (let i = 0; i < CHUNK_SIZE; i++) {
+              const [nx, ny] = dir === "n" ? [i, CHUNK_SIZE - 1] : dir === "s" ? [i, 0] : dir === "w" ? [CHUNK_SIZE - 1, i] : [0, i];
+              if (isTilePassableInChunk(nb, nx, ny, assets)) {
+                nbPassableIndices.push(i);
+                if (visitedTiles.has(`${nbKey},${nx},${ny}`)) {
+                  nbReachableIndices.push(i);
+                }
+              }
+            }
+            if (nbPassableIndices.length === 0) {
+              seamNotes.push(`${DIR_NAME[dir]}邻 (${nb.cx},${nb.cy}) 对接边 0 格可通行（被深水/墙封死）`);
+            } else if (nbReachableIndices.length === 0) {
+              seamNotes.push(
+                `${DIR_NAME[dir]}邻 (${nb.cx},${nb.cy}) 对接边虽有可通行格 [${nbPassableIndices.slice(0, 6).join(",")}${nbPassableIndices.length > 6 ? "…" : ""}]，但在 (${nb.cx},${nb.cy}) 内部被整行深水/墙截断、无法从 (0,0) 步行抵达该边！请先编辑 map/chunks/c_${nb.cx}_${nb.cy}.chunk.ts 打通内部通路（如架木桥 'H'）`,
+              );
+            } else {
+              seamNotes.push(`${DIR_NAME[dir]}邻 (${nb.cx},${nb.cy}) 从 (0,0) 可步行抵达的开放坐标 [${nbReachableIndices.slice(0, 6).join(",")}${nbReachableIndices.length > 6 ? "…" : ""}] 未对齐`);
+            }
+          }
+          delete chunks[ck];
+          existingCoords.delete(ck);
+          diagnostics.push({
+            severity: "error",
+            file: item.file,
+            message: `区块 (${item.cx},${item.cy}) 无法从起始神社 (0,0) 步行抵达（真实格级寻路不可达）！${seamNotes.length > 0 ? `接缝诊断：${seamNotes.join("；")}。` : ""}请确保与至少一个可达邻接区块在接缝处用可通行地块（草/土/石板/浅水 '~'/木桥 'H'/冰面 'i'）对齐连通，必要时先打通被深水封死的相邻湖岸。`,
+          });
+          continue;
+        }
+
+        // 检查本区块内每个实体是否都能从起始神社 (0,0) 真正步行抵达（防止区块中段一整行深水 'W'/悬崖把 NPC 孤立在死岸）
+        for (const ent of curChunk.entities ?? []) {
+          if (!visitedTiles.has(`${ck},${ent.x},${ent.y}`)) {
+            diagnostics.push({
+              severity: "error",
+              file: item.file,
+              message: `实体「${ent.name}」(${ent.id}) 位于区块 (${item.cx},${item.cy}) 的 [${ent.x},${ent.y}]，但该位置无法从起始神社 (0,0) 步行抵达（区块内部可能被整行深水 'W'、悬崖 '#' 或建筑截断）！请架设木桥 'H'、铺浅水 '~' 或打通通道，确保玩家能真正走到该实体身边。`,
+            });
+          }
+        }
+      }
+    }
+
+    // 5.6) 跨区块人物唯一性校验：防止同一具名角色（如 marisa / rumia）在多个区块同时无条件现身或共用同一 appearIfFlag 产生分身
+    for (const item of checkedChunkCoords) {
+      const ck = chunkKey(item.cx, item.cy);
+      const curChunk = chunks[ck];
+      if (!curChunk) continue;
+      for (const ent of curChunk.entities ?? []) {
+        if (ent.kind !== "npc" && ent.kind !== "boss") continue;
+        for (const [otherKey, otherChunk] of Object.entries(chunks)) {
+          if (otherKey === ck) continue;
+          for (const otherEnt of otherChunk.entities ?? []) {
+            if (otherEnt.kind !== "npc" && otherEnt.kind !== "boss") continue;
+            const sameActor =
+              (Boolean(ent.actorId && otherEnt.actorId) && ent.actorId === otherEnt.actorId) ||
+              (Boolean(ent.actorId || otherEnt.actorId) && ent.name === otherEnt.name);
+            if (!sameActor) continue;
+            const a1 = ent.appearIfFlag || "";
+            const a2 = otherEnt.appearIfFlag || "";
+            if (!a1 && !a2) {
+              diagnostics.push({
+                severity: "error",
+                file: item.file,
+                message: `角色「${ent.name}」(${ent.actorId ?? ent.id}) 与已有区块 (${otherChunk.cx},${otherChunk.cy}) 的 "${otherEnt.id}" 均未设置 appearIfFlag，会导致同一人物在两处同时出现分身！若是迁徙重逢，请设置专属 appearIfFlag（对应上一站的 disappearIfFlag）；否则请勿重复放置该角色。`,
+              });
+            } else if (a1 && a2 && a1 === a2) {
+              diagnostics.push({
+                severity: "error",
+                file: item.file,
+                message: `角色「${ent.name}」(${ent.actorId ?? ent.id}) 与已有区块 (${otherChunk.cx},${otherChunk.cy}) 的 "${otherEnt.id}" 共用了同一 appearIfFlag="${a1}"，会同时现身产生分身！请使用不同的阶段标记或改放本地新角色。`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 5.7) 对话目的地已生成硬闸门：严禁在对话选项里把 move_npc 或 activate_quest 的下一步坐标指向尚未生成（或不可步行抵达）的区块！
+    const availableChunkList = Object.values(chunks)
+      .filter((c) => !walkableChunks || walkableChunks.has(chunkKey(c.cx, c.cy)))
+      .sort((a, b) => (Math.abs(a.cx) + Math.abs(a.cy)) - (Math.abs(b.cx) + Math.abs(b.cy)))
+      .slice(0, 16)
+      .map((c) => `(${c.cx},${c.cy})${c.title ? `「${c.title}」` : ""}`)
+      .join("、") || "(0,0)";
+
+    for (const item of checkedChunkCoords) {
+      const ck = chunkKey(item.cx, item.cy);
+      const curChunk = chunks[ck];
+      if (!curChunk) continue;
+      for (let ei = 0; ei < (curChunk.entities?.length ?? 0); ei++) {
+        const ent = curChunk.entities[ei];
+        for (let ni = 0; ni < (ent.dialogue?.length ?? 0); ni++) {
+          const node = ent.dialogue[ni];
+          for (let ci = 0; ci < (node.choices?.length ?? 0); ci++) {
+            const ch = node.choices![ci];
+            for (const ef of ch.effects ?? []) {
+              if (!ef || typeof ef !== "object") continue;
+              if (ef.type === "move_npc") {
+                const dest = resolveDestinationChunk(regions, { regionId: ef.targetRegion, chunk: ef.targetChunk });
+                if (!dest) {
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) dialogue[${ni}].choices[${ci}] 的 move_npc 无法解析目标坐标（targetRegion=${JSON.stringify(ef.targetRegion)}）。`,
+                  });
+                  continue;
+                }
+                const [tcx, tcy] = dest.chunk;
+                const tk = chunkKey(tcx, tcy);
+                if (!existingCoords.has(tk)) {
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 move_npc 指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里把 NPC 下一步赴约坐标指向未生成区块。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一（显式指定 targetChunk）；(2) 改用 prioritize_destination（或 gsk_prioritize_map）交由后台并行建造师预热该方向，对话中只做自然方向指引/传闻留白，不要派发未生成区块的精确坐标，也无需亲自连环补写远方区块。`,
+                  });
+                } else if (walkableChunks && chunks[tk] && !walkableChunks.has(tk)) {
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 move_npc 指向的区块 (${tcx},${tcy}) 无法从起始神社 (0,0) 步行抵达！请先打通道路或改指向可达区块：${availableChunkList}。`,
+                  });
+                }
+              } else if (ef.type === "activate_quest") {
+                let questTitle = ef.quest?.title ?? ef.quest?.id ?? ef.questId ?? "未命名任务";
+                let dest: ReturnType<typeof resolveDestinationChunk> = null;
+                if (ef.quest) {
+                  dest = resolveDestinationChunk(regions, {
+                    regionId: ef.quest.targetRegion,
+                    chunk: ef.quest.targetChunk,
+                  });
+                } else if (ef.questId) {
+                  const foundQ = story?.questChain?.find((q) => q.id === ef.questId);
+                  if (foundQ) {
+                    questTitle = foundQ.title;
+                    dest = resolveDestinationChunk(regions, {
+                      regionId: foundQ.targetRegion,
+                      chunk: foundQ.targetChunk,
+                    });
+                  }
+                }
+                if (!dest) {
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) dialogue[${ni}].choices[${ci}] 的 activate_quest（「${questTitle}」）无法解析目标坐标。`,
+                  });
+                  continue;
+                }
+                const [tcx, tcy] = dest.chunk;
+                const tk = chunkKey(tcx, tcy);
+                if (!existingCoords.has(tk)) {
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 activate_quest（「${questTitle}」）指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里派发指向未生成区块的任务坐标。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一（显式指定 targetChunk）；(2) 改用 prioritize_destination（或 gsk_prioritize_map）交由后台并行建造师预热该方向，对话中只做自然方向指引/传闻留白，不要派发未生成区块的精确坐标，也无需亲自连环补写远方区块。`,
+                  });
+                } else if (walkableChunks && chunks[tk] && !walkableChunks.has(tk)) {
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 activate_quest（「${questTitle}」）指向的区块 (${tcx},${tcy}) 无法从起始神社 (0,0) 步行抵达！请先打通道路或改指向可达区块：${availableChunkList}。`,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
-  // 5) ui/*.ui.ts
+  // 6) ui/*.ui.ts
   const uiFiles = wt.list("ui").filter((f) => (f.endsWith(".ui.ts") || f.endsWith(".ts")) && shouldCheck(f));
   for (const file of uiFiles) {
+    markChecked(file);
     const ev = await evalWorldModule(file, wt.read(file)!);
     diagnostics.push(...ev.diagnostics);
     if (!ev.value) continue;
@@ -121,13 +515,40 @@ export async function checkWorkingTree(
     if (v.data) panels[v.data.id] = v.data;
   }
 
+  // 若显式指定了某个已存在（或非标准路径）的校验目标但未命中任何已知世界模块，明确警告而非静默返回 0 errors；
+  // 对于多文件任务中尚未落盘的标准世界模块路径（如尚未写入的 bible/story.ts），不产生干扰性的误报 warning。
+  const isRecognizedModulePath = (p: string) =>
+    p === "map/regions.ts" ||
+    p === "bible/story.ts" ||
+    /^assets\/[^/]+\.ts$/.test(p) ||
+    /^map\/chunks\/c_-?\d+_-?\d+\.chunk\.ts$/.test(p) ||
+    /^mechanics\/[^/]+\.ts$/.test(p) ||
+    /^ui\/[^/]+\.ts$/.test(p);
+
+  if (targetList && targetList.length > 0) {
+    for (const t of targetList) {
+      const cleanT = t.replace(/\/$/, "");
+      const matched = [...checkedFiles].some((f) => f === cleanT || f.startsWith(cleanT + "/"));
+      if (!matched) {
+        const existsInTree = wt.read(cleanT) !== undefined || wt.list(cleanT).length > 0;
+        if (!existsInTree && isRecognizedModulePath(cleanT)) continue;
+        diagnostics.push({
+          severity: "warning",
+          file: t,
+          message: "未匹配到可校验的世界模块（支持 map/regions.ts、bible/story.ts、assets/*.asset.ts、map/chunks/c_<cx>_<cy>.chunk.ts、mechanics/*.ts、ui/*.ui.ts）",
+        });
+      }
+    }
+  }
+
   const ok = !diagnostics.some((d) => d.severity === "error");
-  return { compiled: { regions, story, chunks, mechanics, panels }, diagnostics, ok };
+  return { compiled: { regions, story, chunks, mechanics, panels, assets }, diagnostics, ok };
 }
 
 export function formatDiagnosticsReport(diags: Diagnostic[]): string {
   if (!diags.length) return "✔ gsk check: 0 errors, 0 warnings";
-  const errs = diags.filter((d) => d.severity === "error").length;
-  const warns = diags.filter((d) => d.severity === "warning").length;
-  return diags.map(formatDiagnostic).join("\n") + `\n\n${errs ? "✘" : "✔"} gsk check: ${errs} error(s), ${warns} warning(s)`;
+  const warnings = diags.filter((d) => d.severity !== "error");
+  const errors = diags.filter((d) => d.severity === "error");
+  const ordered = [...warnings, ...errors];
+  return ordered.map(formatDiagnostic).join("\n") + `\n\n${errors.length ? "✘" : "✔"} gsk check: ${errors.length} error(s), ${warnings.length} warning(s)`;
 }

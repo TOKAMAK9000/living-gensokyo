@@ -19,7 +19,7 @@ import { BIOME_BY_ID } from "../../shared/catalog/biomes";
 import { PREFAB_BY_ID } from "../../shared/catalog/prefabs";
 import { TILE_BY_ID } from "../../shared/catalog/tiles";
 import { hash2 } from "../../shared/rng";
-import { CHUNK_SIZE, ChunkData, WorldEntity, chunkKey } from "../../shared/world/types";
+import { CHUNK_SIZE, ChunkData, CustomAssetDef, WorldEntity, chunkKey } from "../../shared/world/types";
 import { isTilePassableInChunk } from "../../shared/world/validator";
 
 export interface AssetManifest {
@@ -55,6 +55,7 @@ export class GameCanvasEngine {
   private reveals = new Map<string, RevealRecord>();
   public generatingChunks = new Set<string>();
   public failedChunks = new Set<string>();
+  private failedChunkRetryAt = new Map<string, number>();
 
   /** 玩家世界像素坐标（1 格 = 16px，脚底中心） */
   public wx = 7.5 * 16;
@@ -93,6 +94,39 @@ export class GameCanvasEngine {
 
   /** 已完成的交互状态标记（由 Agent 定义的实体使用） */
   public flags: Record<string, boolean> = {};
+  /** 已离场的实体 ID（触发 entity_leave / move_npc 后从地图隐藏） */
+  public departedEntityIds = new Set<string>();
+  /** 实体离场平滑过渡动画队列（真实迈步/飞掠离场 + 方向告别气泡） */
+  private departingAnims: {
+    ent: WorldEntity;
+    startWx: number;
+    startWy: number;
+    dir: "n" | "s" | "w" | "e";
+    dx: number;
+    dy: number;
+    partingLabel?: string;
+    startAt: number;
+    durationMs: number;
+  }[] = [];
+  /** 当前正在交谈中的实体 ID（对话未结束前绝不让其消失或提前播离场动画） */
+  public talkingEntityId: string | null = null;
+  /** 玩家主动撞上未生成区块边缘时的短暂边界反馈（仅在确实影响当前行走操作时显示） */
+  private blockedFrontier: { cx: number; cy: number; wx: number; wy: number; until: number } | null = null;
+  /** 当前小地图/任务卡追踪的真实在场实体 ID 与标签（主画布同步呈现醒目金色指引标牌） */
+  public trackedTargetEntityId: string | null = null;
+  public trackedTargetLabel: string | null = null;
+  /** 是否允许客户端主动预取相邻区块（需等总导演完成世界布局后再开启，避免盲猜错误方向抢占 Builder 槽位） */
+  public prefetchEnabled = false;
+  /** 由 Agent 通过 defineAsset 自绘的像素素材 */
+  public customAssets: Record<string, CustomAssetDef> = {};
+  private customAssetCanvases = new Map<string, HTMLCanvasElement>();
+  /** 当前活跃主线/任务的目标区块坐标，用于引导区块预取优先级 */
+  public priorityTargetChunk: [number, number] | null = null;
+  /** 有序的多个高优先级目的地（任务主线 + 约定前往某地的 NPC + 对话指向），优先于朝向盲猜 */
+  public priorityTargetChunks: [number, number][] = [];
+  /** 预分配的轻量环境粒子种子（零每帧分配） */
+  private readonly ambientSeeds: { u: number; v: number; speed: number; drift: number; size: number; phase: number; alt: boolean }[] = [];
+
   public nearbyEntity: { entity: WorldEntity; chunk: ChunkData; distTiles: number } | null = null;
   private pendingInteractEntity: { entity: WorldEntity; chunk: ChunkData } | null = null;
 
@@ -100,8 +134,65 @@ export class GameCanvasEngine {
   private lastTs = performance.now();
 
   constructor(private canvas: HTMLCanvasElement) {
+    for (let i = 0; i < 24; i++) {
+      const h1 = hash2(i * 13 + 7, i * 29 + 3, 911);
+      const h2 = hash2(i * 19 + 11, i * 37 + 5, 433);
+      const h3 = hash2(i * 23 + 17, i * 41 + 9, 719);
+      this.ambientSeeds.push({
+        u: (h1 % 1000) / 1000,
+        v: (h2 % 1000) / 1000,
+        speed: 0.45 + ((h3 % 100) / 100) * 0.85,
+        drift: -0.5 + (((h1 >> 4) % 100) / 100),
+        size: (h2 % 3 === 0) ? 2 : 1,
+        phase: ((h3 >> 3) % 628) / 100,
+        alt: (i % 2) === 1,
+      });
+    }
     void this.loadAssets();
     this.bindInput();
+  }
+
+  /** 更新 Agent 自绘像素素材并预光栅化到离屏画布缓存 */
+  public setCustomAssets(assets: Record<string, CustomAssetDef>): void {
+    this.customAssets = assets ?? {};
+    this.customAssetCanvases.clear();
+    for (const [id, def] of Object.entries(this.customAssets)) {
+      const cvs = this.rasterizeCustomAsset(def);
+      if (cvs) this.customAssetCanvases.set(id, cvs);
+    }
+  }
+
+  private rasterizeCustomAsset(def: CustomAssetDef): HTMLCanvasElement | null {
+    if (!def || !Array.isArray(def.pixels) || def.width <= 0 || def.height <= 0) return null;
+    const off = document.createElement("canvas");
+    off.width = def.width;
+    off.height = def.height;
+    const octx = off.getContext("2d");
+    if (!octx) return null;
+    octx.imageSmoothingEnabled = false;
+    for (let y = 0; y < def.height; y++) {
+      const row = def.pixels[y];
+      if (!row) continue;
+      for (let x = 0; x < def.width; x++) {
+        const ch = row[x];
+        if (!ch || ch === "." || ch === " ") continue;
+        const color = def.palette?.[ch];
+        if (!color) continue;
+        octx.fillStyle = color;
+        octx.fillRect(x, y, 1, 1);
+      }
+    }
+    return off;
+  }
+
+  private getCustomAssetCanvas(id: string): HTMLCanvasElement | null {
+    const cached = this.customAssetCanvases.get(id);
+    if (cached) return cached;
+    const def = this.customAssets[id];
+    if (!def) return null;
+    const cvs = this.rasterizeCustomAsset(def);
+    if (cvs) this.customAssetCanvases.set(id, cvs);
+    return cvs;
   }
 
   private async loadAssets(): Promise<void> {
@@ -139,6 +230,7 @@ export class GameCanvasEngine {
     this.chunks.set(key, chunk);
     this.generatingChunks.delete(key);
     this.failedChunks.delete(key);
+    this.failedChunkRetryAt.delete(key);
 
     const now = performance.now();
     const unlockAt = new Float64Array(CHUNK_SIZE * CHUNK_SIZE);
@@ -179,14 +271,22 @@ export class GameCanvasEngine {
     }
   }
 
+  public markChunkFailed(key: string, cooldownMs = 20_000): void {
+    this.generatingChunks.delete(key);
+    this.failedChunks.add(key);
+    this.failedChunkRetryAt.set(key, performance.now() + cooldownMs);
+  }
+
   public clearFailedChunks(): void {
     this.failedChunks.clear();
+    this.failedChunkRetryAt.clear();
   }
 
   public replaceAllChunks(chunksMap: Record<string, ChunkData>): void {
     const prevKeys = new Set(this.chunks.keys());
     this.chunks.clear();
     this.failedChunks.clear();
+    this.failedChunkRetryAt.clear();
     for (const [k, c] of Object.entries(chunksMap)) {
       this.chunks.set(k, c);
       if (!prevKeys.has(k)) {
@@ -204,6 +304,78 @@ export class GameCanvasEngine {
     }
   }
 
+  /** 判断实体当前是否可见且可交互（考虑 talkingEntityId / appearIfFlag / disappearIfFlag / departedEntityIds） */
+  public isEntityVisible(ent: WorldEntity): boolean {
+    if (this.talkingEntityId && ent.id === this.talkingEntityId) return true;
+    if (this.departedEntityIds.has(ent.id)) return false;
+    if (ent.disappearIfFlag && this.flags[ent.disappearIfFlag]) return false;
+    if (ent.appearIfFlag && !this.flags[ent.appearIfFlag]) return false;
+    return true;
+  }
+
+  /** 为未指定方向的离场实体挑选最自然的地面行走方向（优先沿可通行道路远离玩家，避免直愣愣朝墙飘上去） */
+  private pickNaturalDepartureDir(ent: WorldEntity, chunk: ChunkData): "n" | "s" | "w" | "e" {
+    const startWx = (chunk.cx * CHUNK_SIZE + ent.x + 0.5) * 16;
+    const startWy = (chunk.cy * CHUNK_SIZE + ent.y + 0.85) * 16;
+    const dirs: { d: "n" | "s" | "w" | "e"; dx: number; dy: number }[] = [
+      { d: "s", dx: 0, dy: 1 },
+      { d: "w", dx: -1, dy: 0 },
+      { d: "e", dx: 1, dy: 0 },
+      { d: "n", dx: 0, dy: -1 },
+    ];
+    let bestDir: "n" | "s" | "w" | "e" = "s";
+    let bestScore = -1e9;
+    for (const item of dirs) {
+      let clearSteps = 0;
+      for (let step = 1; step <= 3; step++) {
+        const tx = ent.x + item.dx * step;
+        const ty = ent.y + item.dy * step;
+        if (tx < 0 || tx >= CHUNK_SIZE || ty < 0 || ty >= CHUNK_SIZE) {
+          clearSteps += 0.6;
+          break;
+        }
+        if (isTilePassableInChunk(chunk, tx, ty, this.customAssets)) {
+          clearSteps += 1;
+        } else {
+          break;
+        }
+      }
+      // 尽量背离玩家方向走开，看起来像自然告别离去
+      const awayDot = (startWx - this.wx) * item.dx + (startWy - this.wy) * item.dy;
+      const score = clearSteps * 10 + (awayDot > 0 ? 3 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestDir = item.d;
+      }
+    }
+    return bestDir;
+  }
+
+  /** 触发实体离场动画（角色朝指定或自然地面方向迈步走远 + 足下尘埃 + 目的地气泡）并立即将其移出碰撞与交互 */
+  public triggerEntityDeparture(
+    ent: WorldEntity,
+    chunk: ChunkData,
+    dir?: "n" | "s" | "w" | "e",
+    partingLabel?: string,
+  ): void {
+    if (this.departedEntityIds.has(ent.id)) return;
+    this.departedEntityIds.add(ent.id);
+    const resolvedDir = dir ?? this.pickNaturalDepartureDir(ent, chunk);
+    const dx = resolvedDir === "w" ? -1 : resolvedDir === "e" ? 1 : 0;
+    const dy = resolvedDir === "n" ? -1 : resolvedDir === "s" ? 1 : 0;
+    this.departingAnims.push({
+      ent,
+      startWx: (chunk.cx * CHUNK_SIZE + ent.x + 0.5) * 16,
+      startWy: (chunk.cy * CHUNK_SIZE + ent.y + 0.85) * 16,
+      dir: resolvedDir,
+      dx,
+      dy,
+      partingLabel,
+      startAt: performance.now(),
+      durationMs: ent.kind === "npc" || ent.kind === "boss" ? 1150 : 520,
+    });
+  }
+
   public isWorldPassable(wx: number, wy: number): boolean {
     const gx = Math.floor(wx / 16);
     const gy = Math.floor(wy / 16);
@@ -217,7 +389,15 @@ export class GameCanvasEngine {
     if (rev && performance.now() < rev.unlockAt[ly * CHUNK_SIZE + lx]) {
       return false; // 尚未长出来的格子不能提前踩上去
     }
-    return isTilePassableInChunk(chunk, lx, ly);
+    if (!isTilePassableInChunk(chunk, lx, ly, this.customAssets)) return false;
+    // Agent 声明 blocksPassageUntilFlag 的实体：在其周围 3×3 形成结界，直到 completedIfFlag 达成或实体离场
+    for (const ent of chunk.entities ?? []) {
+      if (!this.isEntityVisible(ent)) continue;
+      if (!ent.blocksPassageUntilFlag) continue;
+      if (ent.completedIfFlag && this.flags[ent.completedIfFlag]) continue;
+      if (Math.abs(ent.x - lx) <= 1 && Math.abs(ent.y - ly) <= 1) return false;
+    }
+    return true;
   }
 
   private bindInput(): void {
@@ -274,6 +454,7 @@ export class GameCanvasEngine {
     let best: { entity: WorldEntity; chunk: ChunkData; distPx: number } | null = null;
     for (const chunk of this.chunks.values()) {
       for (const ent of chunk.entities ?? []) {
+        if (!this.isEntityVisible(ent)) continue;
         const ex = (chunk.cx * CHUNK_SIZE + ent.x + 0.5) * 16;
         const ey = (chunk.cy * CHUNK_SIZE + ent.y + 0.5) * 16;
         const d = Math.hypot(worldX - ex, worldY - ey);
@@ -298,8 +479,19 @@ export class GameCanvasEngine {
     let structureId: string | undefined;
     for (const s of chunk.structures) {
       const p = PREFAB_BY_ID[s.prefab];
-      if (p && lx >= s.x && lx < s.x + p.w && ly >= s.y && ly < s.y + p.h) {
-        structureId = s.prefab;
+      if (p) {
+        if (lx >= s.x && lx < s.x + p.w && ly >= s.y && ly < s.y + p.h) {
+          structureId = s.prefab;
+        }
+        continue;
+      }
+      const ca = this.customAssets[s.prefab];
+      if (ca && ca.kind === "prefab") {
+        const cw = ca.w ?? Math.max(1, Math.round(ca.width / 16));
+        const ch = ca.h ?? Math.max(1, Math.min(Math.round(ca.height / 16), 3));
+        if (lx >= s.x && lx < s.x + cw && ly >= s.y && ly < s.y + ch) {
+          structureId = s.prefab;
+        }
       }
     }
     return {
@@ -307,7 +499,7 @@ export class GameCanvasEngine {
       groundId: chunk.ground[idx],
       overlayId: chunk.overlay[idx],
       structureId,
-      passable: isTilePassableInChunk(chunk, lx, ly),
+      passable: isTilePassableInChunk(chunk, lx, ly, this.customAssets),
     };
   }
 
@@ -368,6 +560,22 @@ export class GameCanvasEngine {
       if (canStay(this.wx, ny)) { this.wy = ny; moved = true; }
       if (!moved && this.walkTarget) this.walkTarget = null;
 
+      // 若玩家正试图迈入尚未生成的相邻区块，记录短暂边界提示并立刻触发高优先拉取
+      if (!moved) {
+        const probeWx = this.wx + dx * 10;
+        const probeWy = this.wy + dy * 10;
+        const pcx = Math.floor(probeWx / (CHUNK_SIZE * 16));
+        const pcy = Math.floor(probeWy / (CHUNK_SIZE * 16));
+        const pk = chunkKey(pcx, pcy);
+        if (!this.chunks.has(pk)) {
+          this.blockedFrontier = { cx: pcx, cy: pcy, wx: probeWx, wy: probeWy, until: now + 1800 };
+          if (this.prefetchEnabled && !this.generatingChunks.has(pk)) {
+            this.generatingChunks.add(pk);
+            this.onNeedChunk?.(pcx, pcy);
+          }
+        }
+      }
+
       this.moving = moved;
       if (moved) {
         this.walkTime += dt * 8;
@@ -402,8 +610,11 @@ export class GameCanvasEngine {
     void now;
   }
 
-  /** 当玩家走进一个区块或靠近边界（距离 ≤ 6 格）时，自动请求前方与四周区块 */
+  /** 当玩家走进一个区块或靠近边界时，按剧情/NPC约定/任务目标与面朝方向优先级触发区块预取 */
   public checkFrontierPrefetch(): void {
+    // 尚未收到总导演的宏观布局前，不盲猜东西南方向抢占 Builder 槽位
+    if (!this.prefetchEnabled) return;
+
     const gx = this.wx / 16;
     const gy = this.wy / 16;
     const cx = Math.floor(gx / CHUNK_SIZE);
@@ -411,28 +622,104 @@ export class GameCanvasEngine {
     const lx = gx - cx * CHUNK_SIZE;
     const ly = gy - cy * CHUNK_SIZE;
 
-    const candidates: [number, number, number][] = [
-      [cx, cy, 0],
-      [cx, cy - 1, ly],
-      [cx, cy + 1, CHUNK_SIZE - ly],
-      [cx - 1, cy, lx],
-      [cx + 1, cy, CHUNK_SIZE - lx],
-    ];
-    // 对角线在靠近转角时也预取
-    if (lx < 6 && ly < 6) candidates.push([cx - 1, cy - 1, lx + ly]);
-    if (lx > 10 && ly < 6) candidates.push([cx + 1, cy - 1, 16 - lx + ly]);
-    if (lx < 6 && ly > 10) candidates.push([cx - 1, cy + 1, lx + 16 - ly]);
-    if (lx > 10 && ly > 10) candidates.push([cx + 1, cy + 1, 32 - lx - ly]);
+    const faceDx = this.dir === "left" ? -1 : this.dir === "right" ? 1 : 0;
+    const faceDy = this.dir === "up" ? -1 : this.dir === "down" ? 1 : 0;
 
-    candidates.sort((a, b) => a[2] - b[2]);
-    for (const [tx, ty, dist] of candidates) {
-      if (dist > 7.5) continue;
-      if (Math.abs(tx) > 5 || Math.abs(ty) > 5) continue;
-      const k = chunkKey(tx, ty);
-      if (!this.chunks.has(k) && !this.generatingChunks.has(k) && !this.failedChunks.has(k)) {
-        this.generatingChunks.add(k);
-        this.onNeedChunk?.(tx, ty);
+    // 挑选最高优先级的“跨区块”目标（即便当前一步在本地 (0,0)，也会立刻识别主线/NPC 约定指向的北方或目标区！）
+    const allTargets: [number, number][] = [
+      ...(this.priorityTargetChunk ? [this.priorityTargetChunk] : []),
+      ...this.priorityTargetChunks,
+    ];
+    const target = allTargets.find(([tx, ty]) => tx !== cx || ty !== cy) ?? null;
+    const curTargetDist = target ? Math.hypot(target[0] - cx, target[1] - cy) : 0;
+
+    // 仅请求与当前已加载区块四向（N/S/W/E）直接邻接的前沿区块，绝不跳过空隙请求远方孤岛或未连通对角线
+    const rawCandidates: { tx: number; ty: number; edgeDist: number; maxAllowedDist: number }[] = [
+      { tx: cx, ty: cy, edgeDist: 0, maxAllowedDist: 16 },
+      { tx: cx, ty: cy - 1, edgeDist: ly, maxAllowedDist: 4.2 },
+      { tx: cx, ty: cy + 1, edgeDist: CHUNK_SIZE - ly, maxAllowedDist: 4.2 },
+      { tx: cx - 1, ty: cy, edgeDist: lx, maxAllowedDist: 4.2 },
+      { tx: cx + 1, ty: cy, edgeDist: CHUNK_SIZE - lx, maxAllowedDist: 4.2 },
+    ];
+    const hasOrthogonalLoadedNeighbor = (tx: number, ty: number) =>
+      this.chunks.has(chunkKey(tx, ty - 1)) ||
+      this.chunks.has(chunkKey(tx, ty + 1)) ||
+      this.chunks.has(chunkKey(tx - 1, ty)) ||
+      this.chunks.has(chunkKey(tx + 1, ty));
+    // 对角线仅在靠近转角且已与某个已生成区块四向直接邻接（即拐角已有连通桥梁）时才纳入候选
+    if (lx < 5.5 && ly < 5.5 && hasOrthogonalLoadedNeighbor(cx - 1, cy - 1)) {
+      rawCandidates.push({ tx: cx - 1, ty: cy - 1, edgeDist: lx + ly, maxAllowedDist: 7.5 });
+    }
+    if (lx > 10.5 && ly < 5.5 && hasOrthogonalLoadedNeighbor(cx + 1, cy - 1)) {
+      rawCandidates.push({ tx: cx + 1, ty: cy - 1, edgeDist: 16 - lx + ly, maxAllowedDist: 7.5 });
+    }
+    if (lx < 5.5 && ly > 10.5 && hasOrthogonalLoadedNeighbor(cx - 1, cy + 1)) {
+      rawCandidates.push({ tx: cx - 1, ty: cy + 1, edgeDist: lx + 16 - ly, maxAllowedDist: 7.5 });
+    }
+    if (lx > 10.5 && ly > 10.5 && hasOrthogonalLoadedNeighbor(cx + 1, cy + 1)) {
+      rawCandidates.push({ tx: cx + 1, ty: cy + 1, edgeDist: 32 - lx - ly, maxAllowedDist: 7.5 });
+    }
+
+    const scored: { tx: number; ty: number; score: number; isCurrent: boolean }[] = [];
+    for (const c of rawCandidates) {
+      const isCurrent = c.tx === cx && c.ty === cy;
+      const dx = c.tx - cx;
+      const dy = c.ty - cy;
+      const facingDot = dx * faceDx + dy * faceDy;
+
+      let towardQuest = false;
+      let isExactQuest = false;
+      let awayFromQuest = false;
+      if (target && !isCurrent) {
+        const nextDist = Math.hypot(target[0] - c.tx, target[1] - c.ty);
+        isExactQuest = c.tx === target[0] && c.ty === target[1];
+        towardQuest = nextDist < curTargetDist - 0.15;
+        awayFromQuest = nextDist > curTargetDist + 0.15;
       }
+
+      // 朝向任务/NPC约定目标的方向永远高优先放行（即使当前还没转头面朝那边），避免默认朝南时把北方过滤掉！
+      const effectiveMaxDist = isCurrent
+        ? 16
+        : isExactQuest || towardQuest
+          ? 16
+          : facingDot > 0
+            ? 10.5
+            : facingDot < 0
+              ? 4.2
+              : c.maxAllowedDist;
+      if (c.edgeDist > effectiveMaxDist) continue;
+
+      let score = c.edgeDist;
+      if (isCurrent) {
+        score = -100;
+      } else {
+        if (towardQuest) score -= 12.0;
+        if (isExactQuest) score -= 6.0;
+        if (awayFromQuest) score += 2.5;
+        if (facingDot > 0) score -= 3.5;
+        else if (facingDot < 0 && !towardQuest) score += 4.8;
+      }
+      scored.push({ tx: c.tx, ty: c.ty, score, isCurrent });
+    }
+
+    scored.sort((a, b) => a.score - b.score);
+
+    const now = performance.now();
+    for (const [fk, retryAt] of [...this.failedChunkRetryAt.entries()]) {
+      if (now >= retryAt) {
+        this.failedChunkRetryAt.delete(fk);
+        this.failedChunks.delete(fk);
+      }
+    }
+
+    // 与服务端 Builder 会话池大小保持一致（server/agents.ts BUILDER_POOL_SIZE）
+    const MAX_CONCURRENT_PREFETCH = 4;
+    for (const item of scored) {
+      const k = chunkKey(item.tx, item.ty);
+      if (this.chunks.has(k) || this.generatingChunks.has(k) || this.failedChunks.has(k)) continue;
+      if (!item.isCurrent && this.generatingChunks.size >= MAX_CONCURRENT_PREFETCH) break;
+      this.generatingChunks.add(k);
+      this.onNeedChunk?.(item.tx, item.ty);
     }
   }
 
@@ -530,11 +817,15 @@ export class GameCanvasEngine {
           }
         }
 
-        // 建筑预制件加入 Y-sort
+        // 建筑预制件（内置 + Agent 自绘 customAssets prefab）加入 Y-sort
         for (const s of chunk.structures) {
           const p = PREFAB_BY_ID[s.prefab];
-          if (!p) continue;
-          const centerIdx = Math.min(255, (s.y + Math.floor(p.h / 2)) * CHUNK_SIZE + (s.x + Math.floor(p.w / 2)));
+          const ca = !p ? this.customAssets[s.prefab] : undefined;
+          if (!p && (!ca || ca.kind !== "prefab")) continue;
+          const pw = p ? p.w : (ca!.w ?? Math.max(1, Math.round(ca!.width / 16)));
+          const ph = p ? p.h : (ca!.h ?? Math.max(1, Math.min(Math.round(ca!.height / 16), 3)));
+          const overhang = p ? p.overhang : (ca!.overhang ?? Math.max(0, Math.ceil(ca!.height / 16) - ph));
+          const centerIdx = Math.min(255, (s.y + Math.floor(ph / 2)) * CHUNK_SIZE + (s.x + Math.floor(pw / 2)));
           const unlock = rev ? rev.unlockAt[centerIdx] : 0;
           if (now < unlock) continue;
           const age = now - unlock;
@@ -543,13 +834,20 @@ export class GameCanvasEngine {
           const wx = (cx * CHUNK_SIZE + s.x) * 16;
           const wy = (cy * CHUNK_SIZE + s.y) * 16 + yOffset;
           ySortedDrawables.push({
-            sortY: (cy * CHUNK_SIZE + s.y + p.h) * 16 - 1,
-            draw: () => this.drawPrefab(ctx, s.prefab, wx, wy, p.w, p.h, p.overhang),
+            sortY: (cy * CHUNK_SIZE + s.y + ph) * 16 - 1,
+            draw: () => {
+              if (p) {
+                this.drawPrefab(ctx, s.prefab, wx, wy, pw, ph, overhang);
+              } else if (ca) {
+                this.drawCustomPrefab(ctx, ca, wx, wy, pw, ph, overhang);
+              }
+            },
           });
         }
 
-        // 可交互实体（NPC / Boss / 异变线索 / 宝箱 / 奉纳点）加入 Y-sort
+        // 可交互实体（NPC / Boss / 异变线索 / 宝箱 / 奉纳点）加入 Y-sort（遵守 appearIfFlag / disappearIfFlag / departedEntityIds）
         for (const ent of chunk.entities ?? []) {
+          if (!this.isEntityVisible(ent)) continue;
           const idx = Math.min(255, ent.y * CHUNK_SIZE + ent.x);
           const unlock = rev ? rev.unlockAt[idx] : 0;
           if (now < unlock) continue;
@@ -563,6 +861,64 @@ export class GameCanvasEngine {
       }
     }
 
+    // 1.5) 正在离场的实体：角色沿地面实打实迈步走远（前 80% 保持完全不透明，末尾 20% 迅速收尾，绝不像鬼魂半透明飘浮）
+    if (this.departingAnims.length > 0) {
+      const stillActive: typeof this.departingAnims = [];
+      for (const anim of this.departingAnims) {
+        const progress = (now - anim.startAt) / anim.durationMs;
+        if (progress >= 1) continue;
+        stillActive.push(anim);
+        const isChar = anim.ent.kind === "npc" || anim.ent.kind === "boss";
+        const travelPx = isChar ? 72 : 10;
+        const strideBob = isChar ? Math.abs(Math.sin(progress * Math.PI * 8)) * 1.5 : 0;
+        const curX = anim.startWx + anim.dx * progress * travelPx;
+        const curY = anim.startWy + anim.dy * progress * travelPx - strideBob;
+        const alpha = isChar
+          ? (progress < 0.8 ? 1 : Math.max(0, 1 - (progress - 0.8) / 0.2))
+          : Math.max(0, 1 - progress);
+        const walkFrame = Math.floor(progress * 12) % 4;
+        ySortedDrawables.push({
+          sortY: curY,
+          draw: () => {
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            if (isChar) {
+              // 脚下轻扬的步伐尘点
+              ctx.fillStyle = `rgba(240, 232, 212, ${(alpha * 0.55).toFixed(2)})`;
+              for (let i = 0; i < 3; i++) {
+                const trail = (i + 1) * 5;
+                ctx.fillRect(
+                  Math.round(curX - anim.dx * trail + (i - 1) * 2),
+                  Math.round(curY - anim.dy * trail),
+                  2,
+                  2,
+                );
+              }
+            }
+            this.drawWorldEntity(ctx, anim.ent, curX, curY, now, isChar ? { dir: anim.dir, frameIdx: walkFrame } : undefined);
+            if (anim.partingLabel && alpha > 0.15) {
+              const txt = anim.partingLabel.slice(0, 18);
+              ctx.font = "6px sans-serif";
+              const tw = Math.max(36, ctx.measureText(txt).width + 8);
+              const bx = Math.round(curX - tw / 2);
+              const by = Math.round(curY - 34);
+              ctx.fillStyle = "rgba(18, 12, 26, 0.9)";
+              ctx.fillRect(bx, by, Math.round(tw), 10);
+              ctx.strokeStyle = "#7ee8fa";
+              ctx.lineWidth = 0.6;
+              ctx.strokeRect(bx, by, Math.round(tw), 10);
+              ctx.fillStyle = "#c4f6ff";
+              ctx.textAlign = "center";
+              ctx.fillText(txt, Math.round(curX), by + 7);
+              ctx.textAlign = "start";
+            }
+            ctx.restore();
+          },
+        });
+      }
+      this.departingAnims = stillActive;
+    }
+
     // 2) 玩家加入 Y-sort
     ySortedDrawables.push({
       sortY: this.wy,
@@ -574,7 +930,7 @@ export class GameCanvasEngine {
     ySortedDrawables.sort((a, b) => a.sortY - b.sortY);
     for (const item of ySortedDrawables) item.draw();
 
-    // 3) 当前所在群系的环境氛围色调
+    // 3) 当前所在群系的环境氛围色调与轻量氛围粒子
     const curChunk = this.chunks.get(chunkKey(Math.floor(this.wx / 256), Math.floor(this.wy / 256)));
     if (curChunk) {
       const biome = BIOME_BY_ID[curChunk.biome];
@@ -582,9 +938,98 @@ export class GameCanvasEngine {
         ctx.fillStyle = biome.tint;
         ctx.fillRect(Math.floor(viewLeft), Math.floor(viewTop), Math.ceil(W / z) + 2, Math.ceil(H / z) + 2);
       }
+      this.drawBiomeAmbientParticles(ctx, curChunk.biome, now, viewLeft, viewTop, W / z, H / z);
+    }
+
+    // 4) 仅在玩家主动撞上未生成区块边缘时，于该边界就地显示轻微提示（遵守 SEED_SCOPE §6）
+    if (this.blockedFrontier) {
+      const bf = this.blockedFrontier;
+      const bk = chunkKey(bf.cx, bf.cy);
+      if (now >= bf.until || this.chunks.has(bk)) {
+        this.blockedFrontier = null;
+      } else {
+        const alpha = Math.min(1, (bf.until - now) / 450);
+        const label = `前方境域 (${bf.cx},${bf.cy}) 展开中…`;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.font = "6px sans-serif";
+        const tw = Math.max(76, ctx.measureText(label).width + 10);
+        const lx = Math.round(this.wx - tw / 2);
+        const ly = Math.round(this.wy - 34);
+        ctx.fillStyle = "rgba(20, 12, 32, 0.92)";
+        ctx.fillRect(lx, ly, Math.round(tw), 11);
+        ctx.strokeStyle = "#d9a9ff";
+        ctx.lineWidth = 0.7;
+        ctx.strokeRect(lx, ly, Math.round(tw), 11);
+        ctx.fillStyle = "#f2ddff";
+        ctx.textAlign = "center";
+        ctx.fillText(label, Math.round(this.wx), ly + 8);
+        ctx.textAlign = "start";
+        ctx.restore();
+      }
     }
 
     ctx.restore();
+  }
+
+  /** 轻量群系环境氛围粒子（确定性循环，零每帧分配） */
+  private drawBiomeAmbientParticles(
+    ctx: CanvasRenderingContext2D,
+    biomeId: string,
+    now: number,
+    viewLeft: number,
+    viewTop: number,
+    viewW: number,
+    viewH: number,
+  ): void {
+    const isSakura = biomeId === "shrine_grounds" || biomeId === "netherworld";
+    const isMist = biomeId === "lake" || biomeId === "mansion_grounds";
+    const isSpores = biomeId === "magic_forest";
+    const isSnow = biomeId === "snowfield";
+    if (!isSakura && !isMist && !isSpores && !isSnow) return;
+
+    const spanW = Math.max(120, Math.ceil(viewW) + 32);
+    const spanH = Math.max(100, Math.ceil(viewH) + 32);
+    const baseX = Math.floor(viewLeft) - 16;
+    const baseY = Math.floor(viewTop) - 16;
+    const t = now * 0.001;
+    const count = isMist ? 18 : 24;
+
+    for (let i = 0; i < count; i++) {
+      const s = this.ambientSeeds[i];
+      if (isSakura) {
+        const px = baseX + ((((s.u * spanW - t * (10 + s.speed * 7) + Math.sin(t * 1.6 + s.phase) * 9) % spanW) + spanW) % spanW);
+        const py = baseY + ((((s.v * spanH + t * (9 + s.speed * 8)) % spanH) + spanH) % spanH);
+        ctx.fillStyle = s.alt ? "rgba(255, 206, 226, 0.78)" : "rgba(244, 168, 200, 0.72)";
+        ctx.fillRect(Math.round(px), Math.round(py), s.size + 1, 1);
+        if (s.size > 1) {
+          ctx.fillRect(Math.round(px + 1), Math.round(py + 1), 1, 1);
+        }
+      } else if (isMist) {
+        const px = baseX + ((((s.u * spanW + t * (4 + s.speed * 4) * (s.alt ? 1 : -0.7)) % spanW) + spanW) % spanW);
+        const py = baseY + ((((s.v * spanH + Math.sin(t * 0.7 + s.phase) * 6) % spanH) + spanH) % spanH);
+        const alpha = 0.11 + 0.08 * (0.5 + 0.5 * Math.sin(t * 1.1 + s.phase));
+        ctx.fillStyle = biomeId === "mansion_grounds"
+          ? `rgba(225, 102, 118, ${alpha.toFixed(3)})`
+          : `rgba(212, 232, 255, ${alpha.toFixed(3)})`;
+        const w = 6 + s.size * 4;
+        const h = 3 + s.size;
+        ctx.fillRect(Math.round(px), Math.round(py), w, h);
+      } else if (isSpores) {
+        const px = baseX + ((((s.u * spanW + Math.sin(t * 0.9 + s.phase) * 10 + t * s.drift * 4) % spanW) + spanW) % spanW);
+        const py = baseY + ((((s.v * spanH - t * (4 + s.speed * 5)) % spanH) + spanH) % spanH);
+        const glow = 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(t * 2.4 + s.phase));
+        ctx.fillStyle = s.alt
+          ? `rgba(116, 240, 212, ${glow.toFixed(3)})`
+          : `rgba(248, 218, 120, ${glow.toFixed(3)})`;
+        ctx.fillRect(Math.round(px), Math.round(py), s.size, s.size);
+      } else if (isSnow) {
+        const px = baseX + ((((s.u * spanW + Math.sin(t * 1.2 + s.phase) * 7 - t * 3) % spanW) + spanW) % spanW);
+        const py = baseY + ((((s.v * spanH + t * (14 + s.speed * 10)) % spanH) + spanH) % spanH);
+        ctx.fillStyle = s.alt ? "rgba(242, 249, 255, 0.85)" : "rgba(214, 234, 252, 0.68)";
+        ctx.fillRect(Math.round(px), Math.round(py), s.size, s.size);
+      }
+    }
   }
 
   /** 绘制尚未生成的结界边界（安静呈现，不默认展示等待或重试提示） */
@@ -675,6 +1120,26 @@ export class GameCanvasEngine {
     ctx.fillRect(wx, wy - overhang * 16, w * 16, (h + overhang) * 16);
   }
 
+  private drawCustomPrefab(
+    ctx: CanvasRenderingContext2D,
+    asset: CustomAssetDef,
+    wx: number,
+    wy: number,
+    w: number,
+    h: number,
+    overhang: number,
+  ): void {
+    const cvs = this.getCustomAssetCanvas(asset.id);
+    if (cvs) {
+      const dx = Math.round(wx + (w * 16 - cvs.width) / 2);
+      const dy = Math.round(wy + h * 16 - cvs.height);
+      ctx.drawImage(cvs, dx, dy);
+      return;
+    }
+    ctx.fillStyle = "#8c2d2d";
+    ctx.fillRect(wx, wy - overhang * 16, w * 16, (h + overhang) * 16);
+  }
+
   private drawPlayer(ctx: CanvasRenderingContext2D): void {
     const sp = this.manifest?.sprites[this.character];
     const img = this.spriteImgs.get(this.character);
@@ -705,41 +1170,69 @@ export class GameCanvasEngine {
     ewx: number,
     ewy: number,
     now: number,
+    walkOverride?: { dir: "n" | "s" | "w" | "e"; frameIdx: number },
   ): void {
     const completed = Boolean(ent.completedIfFlag && this.flags[ent.completedIfFlag]);
-    const isNear = this.nearbyEntity?.entity.id === ent.id;
+    const isNear = !walkOverride && this.nearbyEntity?.entity.id === ent.id;
+    const isTrackedTarget = !walkOverride && this.trackedTargetEntityId === ent.id;
+    const isCharacterEntity = ent.kind === "npc" || ent.kind === "boss";
+    const distTiles = Math.hypot(ewx - this.wx, ewy - this.wy) / 16;
     const bob = Math.round(Math.sin(now / 220 + ewx * 0.1) * 1.6);
     const x = Math.round(ewx - 8);
     const y = Math.round(ewy - 20);
 
-    // 1) 脚下光环（未完成时闪烁，靠近时高亮）
+    // 1) 脚下光环：当前追踪目标拥有醒目脉动金环；非目标普通风物物件保持低调微光，避免满屏喧宾夺主
     ctx.save();
-    ctx.fillStyle = completed
-      ? "rgba(90, 181, 122, 0.28)"
-      : ent.kind === "boss"
-        ? "rgba(227, 76, 80, 0.38)"
-        : isNear
-          ? "rgba(255, 220, 110, 0.48)"
-          : "rgba(228, 182, 92, 0.28)";
-    ctx.beginPath();
-    ctx.ellipse(Math.round(ewx), Math.round(ewy), isNear ? 10 : 8, isNear ? 5 : 4, 0, 0, Math.PI * 2);
-    ctx.fill();
+    if (isTrackedTarget) {
+      const pulse = 0.5 + 0.5 * Math.sin(now / 240);
+      ctx.fillStyle = `rgba(255, 220, 102, ${(0.34 + pulse * 0.24).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.ellipse(Math.round(ewx), Math.round(ewy), 10 + pulse * 2.5, 5 + pulse * 1.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = `rgba(255, 232, 130, ${(0.65 + pulse * 0.35).toFixed(2)})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.ellipse(Math.round(ewx), Math.round(ewy), 11 + pulse * 3, 5.5 + pulse * 1.6, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (isCharacterEntity || ent.blocksPassageUntilFlag || isNear) {
+      ctx.fillStyle = completed
+        ? "rgba(90, 181, 122, 0.24)"
+        : ent.kind === "boss"
+          ? "rgba(227, 76, 80, 0.38)"
+          : isNear
+            ? "rgba(255, 220, 110, 0.44)"
+            : "rgba(228, 182, 92, 0.22)";
+      ctx.beginPath();
+      ctx.ellipse(Math.round(ewx), Math.round(ewy), isNear ? 10 : 8, isNear ? 5 : 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = completed ? "rgba(90, 181, 122, 0.14)" : "rgba(210, 215, 240, 0.16)";
+      ctx.beginPath();
+      ctx.ellipse(Math.round(ewx), Math.round(ewy), 6, 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
 
-    // 2) 实体本体绘制
-    if (ent.appearance.sprite && this.manifest?.sprites[ent.appearance.sprite] && this.spriteImgs.get(ent.appearance.sprite)) {
+    // 2) 实体本体绘制（优先支持 Agent 自绘 customSprite，居中底边对齐脚底）
+    const customSpriteCanvas = ent.appearance.customSprite
+      ? this.getCustomAssetCanvas(ent.appearance.customSprite)
+      : null;
+    let entityTopY = y;
+    if (customSpriteCanvas) {
+      const floatY = isCharacterEntity ? 0 : bob;
+      const drawX = Math.round(ewx - customSpriteCanvas.width / 2);
+      const drawY = Math.round(ewy - customSpriteCanvas.height + 2 + floatY);
+      ctx.drawImage(customSpriteCanvas, drawX, drawY);
+      entityTopY = Math.min(y, drawY);
+    } else if (isCharacterEntity && ent.appearance.sprite && this.manifest?.sprites[ent.appearance.sprite] && this.spriteImgs.get(ent.appearance.sprite)) {
       const sp = this.manifest.sprites[ent.appearance.sprite];
       const img = this.spriteImgs.get(ent.appearance.sprite)!;
-      ctx.drawImage(img, 0, 0, sp.frameW, sp.frameH, Math.round(ewx - sp.frameW / 2), Math.round(ewy - sp.frameH + 2), sp.frameW, sp.frameH);
-    } else if (ent.kind === "clue" || ent.kind === "shrine_spot") {
-      // 悬浮闪烁的异变灵气结晶 / 灵水坛
-      const cy = y + 6 + bob;
-      ctx.fillStyle = "#1c1624";
-      ctx.fillRect(x + 4, cy, 8, 12);
-      ctx.fillStyle = ent.appearance.hair;
-      ctx.fillRect(x + 5, cy + 1, 6, 10);
-      ctx.fillStyle = ent.appearance.accent;
-      ctx.fillRect(x + 6, cy + 3, 2, 4);
+      const dirRow = walkOverride
+        ? ({ s: 0, w: 1, e: 2, n: 3 }[walkOverride.dir])
+        : 0;
+      const sx = (walkOverride ? walkOverride.frameIdx : 0) * sp.frameW;
+      const sy = dirRow * sp.frameH;
+      ctx.drawImage(img, sx, sy, sp.frameW, sp.frameH, Math.round(ewx - sp.frameW / 2), Math.round(ewy - sp.frameH + 2), sp.frameW, sp.frameH);
     } else if (ent.kind === "treasure") {
       // 奉纳百货木匣 / 灵力簇
       ctx.fillStyle = "#1c1624";
@@ -750,6 +1243,15 @@ export class GameCanvasEngine {
       ctx.fillRect(x + 3, y + 13, 10, 2);
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(x + 7, y + 12, 2, 4);
+    } else if (!isCharacterEntity) {
+      // 悬浮闪烁的异变灵气结晶 / 灵水坛 / 可交互物件（绝不把非人物物件画成小人）
+      const cy = y + 6 + bob;
+      ctx.fillStyle = "#1c1624";
+      ctx.fillRect(x + 4, cy, 8, 12);
+      ctx.fillStyle = ent.appearance.hair;
+      ctx.fillRect(x + 5, cy + 1, 6, 10);
+      ctx.fillStyle = ent.appearance.accent;
+      ctx.fillRect(x + 6, cy + 3, 2, 4);
     } else {
       // Q 版东方角色像素绘制（带发色、服饰、头饰/蝴蝶结/女仆发箍/恶魔翼）
       if (ent.appearance.hat === "wings") {
@@ -760,11 +1262,15 @@ export class GameCanvasEngine {
       // 描边底
       ctx.fillStyle = "#1c1624";
       ctx.fillRect(x + 3, y + 2, 10, 18);
-      // 衣服裙摆
+      // 衣服裙摆 + 迈步双足
       ctx.fillStyle = ent.appearance.outfit;
-      ctx.fillRect(x + 4, y + 10, 8, 9);
+      ctx.fillRect(x + 4, y + 10, 8, 8);
       ctx.fillStyle = ent.appearance.accent;
       ctx.fillRect(x + 6, y + 11, 4, 6);
+      const stepPhase = walkOverride ? (walkOverride.frameIdx % 2 === 0 ? 1 : -1) : 0;
+      ctx.fillStyle = "#2b1d2e";
+      ctx.fillRect(x + 5, y + 18 + (stepPhase > 0 ? 1 : 0), 2, 2);
+      ctx.fillRect(x + 9, y + 18 + (stepPhase < 0 ? 1 : 0), 2, 2);
       // 脸与头发
       ctx.fillStyle = "#f7dcc4";
       ctx.fillRect(x + 5, y + 5, 6, 5);
@@ -791,35 +1297,41 @@ export class GameCanvasEngine {
       }
     }
 
-    // 3) 头顶浮动标记牌（! / ? / ⚔ / ✦ / ✔）
-    const badgeY = y - 8 + bob;
-    const badgeBg = completed
-      ? "#2d6e46"
-      : ent.marker === "⚔"
-        ? "#b8252b"
-        : ent.marker === "?"
-          ? "#25689e"
-          : "#c98a1e";
-    ctx.fillStyle = "#140d1d";
-    ctx.fillRect(Math.round(ewx - 5), badgeY - 1, 10, 9);
-    ctx.fillStyle = badgeBg;
-    ctx.fillRect(Math.round(ewx - 4), badgeY, 8, 7);
-    ctx.fillStyle = "#fff8e7";
-    ctx.font = "bold 7px monospace";
-    ctx.textAlign = "center";
-    ctx.fillText(completed ? "✓" : ent.marker, Math.round(ewx), badgeY + 6);
+    // 3) 头顶浮动标记牌：追踪目标始终显示金色 ★ 目标标牌；NPC/Boss 常驻清晰标记；普通风物/拾取物靠近时才浮现，避免满屏杂乱
+    const badgeY = entityTopY - 8 + bob;
+    const showBadge = !walkOverride && (isTrackedTarget || isCharacterEntity || ent.blocksPassageUntilFlag || isNear || distTiles <= 3.6);
+    if (showBadge) {
+      const badgeBg = isTrackedTarget
+        ? "#d99b1c"
+        : completed
+          ? "#2d6e46"
+          : ent.marker === "⚔"
+            ? "#b8252b"
+            : ent.marker === "?"
+              ? "#25689e"
+              : "#9a6c1d";
+      ctx.fillStyle = isTrackedTarget ? "#fff2a6" : "#140d1d";
+      ctx.fillRect(Math.round(ewx - 5), badgeY - 1, 10, 9);
+      ctx.fillStyle = badgeBg;
+      ctx.fillRect(Math.round(ewx - 4), badgeY, 8, 7);
+      ctx.fillStyle = "#fff8e7";
+      ctx.font = "bold 7px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(isTrackedTarget ? "★" : completed ? "✓" : ent.marker, Math.round(ewx), badgeY + 6);
+    }
 
-    // 4) 当玩家靠近时，直接在头顶画出清晰的名字与【按 E / 空格 / 点击 交互】提示条
-    if (isNear) {
-      const label = `[E/点击] ${ent.name}`;
+    // 4) 仅在靠近且未处于对话中时，在角色头顶轻浮简洁的 [E] 名字气泡（不与追踪标牌叠加）
+    if (isNear && this.talkingEntityId !== ent.id) {
+      const label = `[E] ${ent.name}`;
       ctx.font = "6px sans-serif";
-      const tw = Math.max(44, ctx.measureText(label).width + 8);
+      const tw = Math.max(36, ctx.measureText(label).width + 8);
       ctx.fillStyle = "rgba(18, 12, 26, 0.92)";
       ctx.fillRect(Math.round(ewx - tw / 2), badgeY - 11, Math.round(tw), 9);
-      ctx.strokeStyle = "#e4b65c";
-      ctx.lineWidth = 0.6;
+      ctx.strokeStyle = isTrackedTarget ? "#ffdf70" : "#c49a52";
+      ctx.lineWidth = 0.7;
       ctx.strokeRect(Math.round(ewx - tw / 2), badgeY - 11, Math.round(tw), 9);
-      ctx.fillStyle = "#ffe394";
+      ctx.fillStyle = "#fff1c2";
+      ctx.textAlign = "center";
       ctx.fillText(label, Math.round(ewx), badgeY - 4.5);
     }
     ctx.textAlign = "start";

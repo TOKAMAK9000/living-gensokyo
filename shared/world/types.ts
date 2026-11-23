@@ -46,11 +46,98 @@ export interface ClueDef {
 export type DynamicPanelId = string;
 export type MechanicId = string;
 
+export type PlayerCharacterId = "reimu" | "marisa";
+
+export interface PlayerCharacterProfile {
+  id: PlayerCharacterId;
+  name: string;
+  shortName: string;
+  title: string;
+  roleSummary: string;
+  companionId: PlayerCharacterId;
+  companionName: string;
+  companionTitle: string;
+}
+
+export const PLAYER_CHARACTERS: Record<PlayerCharacterId, PlayerCharacterProfile> = {
+  reimu: {
+    id: "reimu",
+    name: "博丽灵梦",
+    shortName: "灵梦",
+    title: "博丽神社的巫女",
+    roleSummary: "博丽神社的现任巫女，负责维护幻想乡的平衡与解决各类异变，从自家神社出发展开调查。",
+    companionId: "marisa",
+    companionName: "雾雨魔理沙",
+    companionTitle: "普通的魔法使",
+  },
+  marisa: {
+    id: "marisa",
+    name: "雾雨魔理沙",
+    shortName: "魔理沙",
+    title: "普通的魔法使",
+    roleSummary: "住在魔法森林的黑白魔法使，因异变气息或对珍奇宝物/魔导书的好奇来到博丽神社，与灵梦碰头或独自抢先出发调查。",
+    companionId: "reimu",
+    companionName: "博丽灵梦",
+    companionTitle: "博丽神社的巫女",
+  },
+};
+
+export function normalizePlayerCharacter(raw: unknown): PlayerCharacterId {
+  return raw === "marisa" ? "marisa" : "reimu";
+}
+
+export type WorldEffect =
+  | { type: "set_flag"; flag: string; value?: boolean }
+  | { type: "entity_leave"; entityId?: string; message?: string; direction?: Dir }
+  | {
+      type: "move_npc";
+      /** 角色规范标识（如 "marisa"），用于在跨区块迁移时防止重影 */
+      actorId?: string;
+      /** 离开当前区块的实体 id，省略时默认为当前正在对话的实体 */
+      entityId?: string;
+      name: string;
+      /** 目标区域 id（参照 map/regions.ts，引擎会自动解析坐标并优先预热沿途区块） */
+      targetRegion?: string;
+      /** 可选明确目标区块坐标 [cx, cy] */
+      targetChunk?: [number, number];
+      /** 交代给目标区块 Builder/Director 的续接语境（NPC 约定好要去做什么） */
+      arrivalNote: string;
+      appearance?: WorldEntity["appearance"];
+    }
+  | {
+      type: "activate_quest";
+      /** 若引用 story.questChain 中已有步骤，可传其 id */
+      questId?: string;
+      /** 若要即时激活一条新线索/约定，可直接提供步骤定义 */
+      quest?: Omit<QuestStep, "chapterIndex"> & { chapterIndex?: number };
+    }
+  | { type: "complete_quest"; questId: string }
+  | {
+      type: "prioritize_destination";
+      regionId?: string;
+      chunk?: [number, number];
+      reason?: string;
+    }
+  | {
+      type: "emit_event";
+      eventType: string;
+      summary: string;
+      data?: Record<string, unknown>;
+      wakeDirector?: boolean;
+    }
+  | { type: "give_item"; item: ItemDef }
+  | { type: "add_clue"; clue: ClueDef }
+  | { type: "unlock_mechanic"; mechanicId: string; panelId?: string; hint?: string }
+  | { type: "banner"; text: string };
+
 export interface DialogueChoice {
   label: string;
   requireFlag?: string;
   requireItem?: string;
-  nextNode?: number;
+  /** 跳转到目标对话节点（支持数组下标或节点的语义化 id；填 null / "end" 或省略表示本段对话结束） */
+  nextNode?: number | string | null;
+  /** 选中该选项后即时展示的回应台词（即使同时设置了 nextNode，引擎也会先展示这段回应再进入下一节点） */
+  reply?: string;
   giveItem?: ItemDef;
   addClue?: ClueDef;
   setFlag?: string;
@@ -58,17 +145,25 @@ export interface DialogueChoice {
   unlockPanel?: DynamicPanelId;
   advanceQuest?: string;
   heal?: boolean;
+  /** 选中该选项后触发的世界连锁反应（角色离场/前往别处、激活任务、优先预热目标区域等） */
+  effects?: WorldEffect[];
 }
 
 export interface DialogueNode {
+  /** 可选语义化节点 id（如 "start" / "ask_petal" / "tease_kotatsu"），供 choice.nextNode 或 node.nextNode 直接跳转 */
+  id?: string;
   speaker: string;
   title?: string;
   text: string;
   choices?: DialogueChoice[];
+  /** 无选项节点说完后的显式去向：填目标节点下标或语义化 id 跳往合流节点；填 null 或 "end" 直接结束对话。省略时默认顺延下一句并自动跳过同级互斥分支 */
+  nextNode?: number | string | null;
 }
 
 export interface WorldEntity {
   id: string;
+  /** 可选：跨区块唯一角色标识（如 "marisa"、"rumia"），用于追踪人物去向并避免分身 */
+  actorId?: string;
   kind: "npc" | "boss" | "clue" | "treasure" | "shrine_spot";
   name: string;
   title?: string;
@@ -80,17 +175,23 @@ export interface WorldEntity {
   /** Q版像素小人或物件配色 */
   appearance: {
     sprite?: "reimu" | "marisa";
+    /** 引用 Agent 通过 defineAsset 自绘的角色/物件像素图 id */
+    customSprite?: string;
     hair: string;
     outfit: string;
     accent: string;
     hat?: "ribbon" | "witch" | "beret" | "crown" | "maid" | "wings" | "none";
   };
-  /** 若设置，当该 flag 已达成时显示已完成状态或隐藏阻挡 */
+  /** 可选：仅当该 flag 为 true 时才在地图上出现 */
+  appearIfFlag?: string;
+  /** 可选：当该 flag 达成后实体从本区块离场/消失（如 NPC 前往别处、拾取物被收走、异象消散） */
+  disappearIfFlag?: string;
+  /** 若设置，当该 flag 已达成时显示已完成状态或解除结界阻挡 */
   completedIfFlag?: string;
   /** 若为 true 且 completedIfFlag 未达成，则在周围形成结界阻挡，提示先交互 */
   blocksPassageUntilFlag?: boolean;
   dialogue: DialogueNode[];
-  /** 当已完成（completedIfFlag=true）后的简短后续台词 */
+  /** 当已完成（completedIfFlag=true 且未离场）后的简短后续台词 */
   afterDialogue?: string;
 }
 
@@ -114,6 +215,7 @@ export interface MechanicActionDef {
   gaugeDelta?: Record<string, number>;
   giveItem?: ItemDef;
   setFlag?: string;
+  effects?: WorldEffect[];
   logMessage: string;
 }
 
@@ -174,7 +276,35 @@ export interface UIPanelDef {
   title: string;
   subtitle?: string;
   mechanicId?: string;
+  /** 允许 Agent 通过 ui/*.ui.ts 覆写或增强底座内置小地图或任务追踪器 */
+  overrideSlot?: "minimap" | "quests";
+  /** 为内置小地图叠加自定义标题、说明或地标标记 */
+  minimapOverlay?: {
+    title?: string;
+    note?: string;
+    markers?: { cx: number; cy: number; label: string; color?: string }[];
+  };
   sections: UIPanelSection[];
+  origin?: "agent" | "seed";
+}
+
+/* ───────── 自绘像素素材（由 Agent 通过 defineAsset 定义并在沙箱编译） ───────── */
+
+export interface CustomAssetDef {
+  id: string;
+  kind: "prefab" | "sprite" | "tile";
+  name: string;
+  width: number;
+  height: number;
+  /** 单字符 -> #RGB/#RRGGBB/#RRGGBBAA 颜色，'.' 与 ' ' 固定透明 */
+  palette: Record<string, string>;
+  /** 长度为 height 的字符串数组，每行长度为 width */
+  pixels: string[];
+  /** kind === "prefab" 时的占地格数与碰撞掩码 */
+  w?: number;
+  h?: number;
+  overhang?: number;
+  collision?: string[];
   origin?: "agent" | "seed";
 }
 
@@ -242,14 +372,26 @@ export interface QuestStep {
   chapterIndex: number;
   title: string;
   description: string;
-  /** 目标所在的区块坐标 [cx, cy] */
+  /** 任务线类别：main 主线 / side 支线 / rumor 传闻（默认 main） */
+  track?: "main" | "side" | "rumor";
+  /** 可选：所属剧情线或篇章名（便于多线并行归类） */
+  group?: string;
+  /** 可选：渐进解锁条件——达到该 flag 后才对玩家显现 */
+  unlockIfFlag?: string;
+  /** 可选：满足任一 flag 即对玩家显现 */
+  unlockIfAnyFlag?: string[];
+  /** 可选：区域级目标 id（参照 map/regions.ts；用于远方尚未生成的区域指引，不伪造格坐标） */
+  targetRegion?: string;
+  /** 目标所在的区块坐标 [cx, cy]（若仅填 targetRegion，编译器会自动按区域中心补全） */
   targetChunk: [number, number];
-  /** 目标在区块内的格坐标 [x, y] */
-  targetTile: [number, number];
-  targetEntityId: string;
+  /** 可选：目标在区块内的格坐标 [x, y] */
+  targetTile?: [number, number];
+  targetEntityId?: string;
   targetName: string;
   /** 完成该步骤所需的 flag */
   completeFlag: string;
+  /** 可选：设为 true 时，玩家踏入目标区块或目标区域即自动完成该抵达步骤（无需在路中间硬塞一个空壳调查点） */
+  autoCompleteOnEnter?: boolean;
   hint: string;
 }
 
@@ -272,14 +414,107 @@ export interface StoryData {
   origin?: "agent" | "seed";
 }
 
-/* ───────── 玩家遥测日志（供分析与总导演动态响应） ───────── */
+/* ───────── 玩家实时快照、结构化世界事件队列与动态人物去向（前后端共用） ───────── */
 
 export interface PlayerTelemetryEvent {
   ts: number;
-  type: "enter_chunk" | "interact" | "quest_step" | "duel_result" | "unlock_growth" | "wander_alert" | "forge_item";
+  type: "enter_chunk" | "interact" | "choice" | "quest_step" | "duel_result" | "unlock_growth" | "wander_alert" | "forge_item";
   cx: number;
   cy: number;
   detail: string;
+}
+
+export interface PlayerSnapshot {
+  character: PlayerCharacterId;
+  position: {
+    cx: number;
+    cy: number;
+    tx: number;
+    ty: number;
+    lx: number;
+    ly: number;
+    dir: "up" | "down" | "left" | "right";
+  };
+  currentRegionId?: string;
+  currentRegionName?: string;
+  currentChunkTitle?: string;
+  nearbyEntities: { id: string; name: string; kind: string; x: number; y: number; done: boolean }[];
+  activeQuestId?: string | null;
+  activeQuestTitle?: string | null;
+  flags: string[];
+  inventory: { id: string; name: string; kind: string; desc?: string }[];
+  clues: { id: string; title: string; region: string; summary?: string }[];
+  gauges: Record<string, number>;
+  unlockedMechanics: string[];
+  unlockedPanels: string[];
+  inDialogueWith?: { entityId: string; name: string; nodeIndex: number } | null;
+  exploredChunks: string[];
+  updatedAt: number;
+}
+
+export type WorldEventType =
+  | "player_move_chunk"
+  | "player_interact"
+  | "dialogue_choice"
+  | "dialogue_free_input"
+  | "npc_departed"
+  | "npc_relocated"
+  | "quest_activated"
+  | "quest_tracked"
+  | "quest_completed"
+  | "mechanic_action"
+  | "destination_promised"
+  | "chunk_generated"
+  | "custom_event";
+
+export interface WorldEvent {
+  seq: number;
+  ts: number;
+  type: WorldEventType;
+  importance: "low" | "normal" | "high";
+  cx: number;
+  cy: number;
+  lx?: number;
+  ly?: number;
+  summary: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface CastRelocation {
+  id: string;
+  actorId: string;
+  name: string;
+  fromChunk: [number, number];
+  departedEntityId?: string;
+  /** 角色离开原区块时触发的 flag（提醒建造师在新区块绝不要复用这个已为 true 的 flag 作为 disappearIfFlag） */
+  leaveFlag?: string;
+  targetRegion?: string;
+  targetChunk: [number, number];
+  arrivalNote: string;
+  appearance?: WorldEntity["appearance"];
+  status: "pending" | "placed" | "met";
+  placedInChunk?: string;
+  placedChunk?: [number, number];
+  placedTile?: [number, number];
+  placedEntityId?: string;
+  ts: number;
+}
+
+export interface PriorityDestination {
+  id: string;
+  targetChunk: [number, number];
+  regionId?: string;
+  reason: string;
+  priority: number;
+  source: "quest" | "npc_move" | "dialogue" | "agent_tool" | "player_frontier";
+  ts: number;
+}
+
+export interface RuntimeWorldOverlay {
+  departedEntityIds: string[];
+  castRelocations: CastRelocation[];
+  dynamicQuests: QuestStep[];
+  priorityTargets: [number, number][];
 }
 
 export function chunkKey(cx: number, cy: number): string {

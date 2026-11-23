@@ -20,9 +20,53 @@ export function buildContactSheet(
   marisaSheet: PixelCanvas,
   iconsSheet: PixelCanvas,
 ): PixelCanvas {
-  // 先在 1x 画布上排版，最后整体 3x 无损放大
+  // 先在 1x 画布上排版，最后整体 3x 无损放大（动态计算高度以容纳全部预制件）
   const W = 360;
-  const H = 545;
+  const groundTiles = TILES.filter((t) => t.layer === "ground");
+  const overlayTiles = TILES.filter((t) => t.layer === "overlay");
+
+  // 预计算布局高度
+  let calcGx = 6;
+  let calcGy = 24;
+  for (let i = 0; i < groundTiles.length; i++) {
+    calcGx += 38;
+    if (calcGx + 34 > W) {
+      calcGx = 6;
+      calcGy += 43;
+    }
+  }
+  let calcOy = calcGy + 48 + 8;
+  let calcOx = 6;
+  let calcOverlayRowH = 16;
+  for (const def of overlayTiles) {
+    const h = def.tall ? 32 : 16;
+    if (calcOx + 34 > W) {
+      calcOx = 6;
+      calcOy += calcOverlayRowH + 10;
+      calcOverlayRowH = 16;
+    }
+    if (h > calcOverlayRowH) calcOverlayRowH = h;
+    calcOx += 36;
+  }
+  const calcCharY = calcOy + calcOverlayRowH + 22;
+  const charBottomY = calcCharY + reimuSheet.height + 12 + marisaSheet.height + 6;
+  let calcPy = calcOy + calcOverlayRowH + 14 + 8;
+  let calcPx = 6;
+  let calcPRowH = 0;
+  for (const def of PREFABS) {
+    const gen = prefabs.get(def.id)!;
+    const cw = gen.canvas.width;
+    const ch = gen.canvas.height;
+    const rowLimit = calcPy < charBottomY ? 272 : W - 6;
+    if (calcPx + cw + 5 > rowLimit) {
+      calcPx = 6;
+      calcPy += calcPRowH + 5;
+      calcPRowH = 0;
+    }
+    if (ch > calcPRowH) calcPRowH = ch;
+    calcPx += cw + 5;
+  }
+  const H = Math.max(calcPy + calcPRowH + 10, charBottomY) + 28;
   const base = new PixelCanvas(W, H);
   base.fill(PAL.slateDeep);
 
@@ -31,8 +75,7 @@ export function buildContactSheet(
   base.drawMiniText(6, 4, "GENSOKYO FORGE ASSET SHEET (16PX BASE)", PAL.goldLight, 1);
 
   // ─── 1. GROUND TILES (无缝 2x2 拼贴展示) ───
-  base.drawMiniText(6, 16, "GROUND TILES (25):", PAL.sakuraLight, 1);
-  const groundTiles = TILES.filter((t) => t.layer === "ground");
+  base.drawMiniText(6, 16, `GROUND TILES (${groundTiles.length}):`, PAL.sakuraLight, 1);
   let gx = 6;
   let gy = 24;
   for (const def of groundTiles) {
@@ -52,12 +95,11 @@ export function buildContactSheet(
     }
   }
 
-  // ─── 2. OVERLAY TILES (30) ───
+  // ─── 2. OVERLAY TILES ───
   let oy = gy + 48;
-  base.drawMiniText(6, oy, "OVERLAY TILES (30):", PAL.sakuraLight, 1);
+  base.drawMiniText(6, oy, `OVERLAY TILES (${overlayTiles.length}):`, PAL.sakuraLight, 1);
   oy += 8;
   let ox = 6;
-  const overlayTiles = TILES.filter((t) => t.layer === "overlay");
   let rowMaxH = 16;
   for (const def of overlayTiles) {
     const gen = tiles.get(def.id)!;
@@ -80,9 +122,9 @@ export function buildContactSheet(
     ox += 36;
   }
 
-  // ─── 3. PREFABS (12) + CHARACTERS (2) + UI ICONS (11) ───
+  // ─── 3. PREFABS + CHARACTERS (2) + UI ICONS (11) ───
   let py = oy + rowMaxH + 14;
-  base.drawMiniText(6, py, "PREFABS (12) / CHARS (REIMU & MARISA) / UI ICONS:", PAL.sakuraLight, 1);
+  base.drawMiniText(6, py, `PREFABS (${PREFABS.length}) / CHARS (REIMU & MARISA) / UI ICONS:`, PAL.sakuraLight, 1);
   py += 8;
   let px = 6;
   let pRowH = 0;
@@ -90,7 +132,8 @@ export function buildContactSheet(
     const gen = prefabs.get(def.id)!;
     const cw = gen.canvas.width;
     const ch = gen.canvas.height;
-    if (px + cw + 5 > 272) {
+    const rowLimit = py < charBottomY ? 272 : W - 6;
+    if (px + cw + 5 > rowLimit) {
       px = 6;
       py += pRowH + 5;
       pRowH = 0;
@@ -244,11 +287,11 @@ export function buildPreviewScene(
   };
 
   // 放置预制件（建筑与地标）
-  placePrefab("shrine_hall", 10, 1);     // 神社拜殿 (w=5,h=3, x=10..14, y=1..3, 入口在 x=12,y=3)
-  placePrefab("offering_box", 11, 4);    // 赛钱箱在拜殿正前方
+  placePrefab("shrine_hall", 9, 1);      // 神社拜殿 (w=6,h=3, x=9..14, y=1..3, 入口在 x=11..12,y=3)
+  placePrefab("offering_box", 11, 4);    // 赛钱箱在拜殿正前方 (x=11..12)
   placePrefab("big_tree", 16, 2);        // 神社右侧神木
   placePrefab("stone_stairs", 11, 6);    // 穿越 y=6 岩壁的石阶 (w=3,h=2)
-  placePrefab("torii", 11, 9);           // 参道鸟居 (w=3,h=1, 中间 x=12 可通行)
+  placePrefab("torii", 10, 9);           // 参道鸟居 (w=4,h=1, 中间 x=11..12 可通行)
   placePrefab("house_small", 4, 7);      // 林间小屋 (w=3,h=2, 门在 x=5,y=8)
   placePrefab("well", 8, 8);             // 水井
   placePrefab("market_stall", 7, 11);    // 参道旁茶屋摊位

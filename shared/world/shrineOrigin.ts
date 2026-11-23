@@ -53,7 +53,7 @@ export function createFixedShrineOriginChunk(): ChunkData {
 
   const structures: Placement[] = [
     { prefab: "shrine_hall", x: 5, y: 2 },
-    { prefab: "offering_box", x: 6, y: 5 },
+    { prefab: "offering_box", x: 7, y: 5 },
     { prefab: "torii", x: 6, y: 12 },
     { prefab: "well", x: 3, y: 5 },
     { prefab: "big_tree", x: 11, y: 2 },

@@ -1,25 +1,33 @@
 /**
  * 東方幻想郷生長譚 ～ Living Gensokyo 主界面（Preact）。
  *
- * 严格遵守 seed/SEED_SCOPE.md：
- * - 固定系统外壳仅提供：新建/继续游戏、Agent 配置、存档管理、日志与回滚。
- * - 零离线/程序化兜底：新建游戏必须配置可用 API Key；不预置任务链、引导 NPC、
- *   固定战斗系统、固定罗盘、固定地图或固定玩法面板。
- * - 游戏内具体玩法界面完全由 Agent 编写 `ui/*.ui.ts` 经 QuickJS 沙箱编译后热插拔挂载。
+ * 严格遵守 seed/SEED_SCOPE.md（2026-11-19 修订版）：
+ * - 固定开场仅保留起始博丽神社与主角基础移动；系统外壳提供新建/继续、Agent 配置、存档与回滚。
+ * - 提供默认可用且允许 Agent 通过 `ui/*.ui.ts` 覆写/增强的小地图与任务手账底座（零预设剧情/任务/NPC）。
+ * - 零离线/程序化兜底：神社之外的世界布局、剧情、角色、自绘素材、规则机制与扩展/覆写界面均由 Agent 实时生成。
  */
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { GameCanvasEngine, TileInspectInfo } from "./engine/canvas";
+import { Minimap } from "./components/Minimap";
+import { DialogueBox, DialogueTurn, detectSpeakerRole } from "./components/DialogueBox";
+import {
+  GensokyoJournalDrawer, JournalTab, QuestTrackerCard,
+  mergeQuestSteps, partitionVisibleQuests, pickTrackedQuestStep,
+} from "./components/QuestTracker";
 import {
   PlayerCheckpoint, appendJournal, checkAndArmBootSentinel, clearSavedProgress,
   loadCheckpointSync, loadRepoSnapshotFromIDB, markBootHealthy,
   saveCheckpointSync, saveRepoSnapshotToIDB,
 } from "./persistence";
 import {
-  ChunkData, ClueDef, DialogueChoice, DynamicPanelId,
-  ItemDef, MechanicActionDef, MechanicDef, MechanicId,
-  RegionsData, StoryData, UIPanelDef, WorldEntity, chunkKey,
+  CHUNK_SIZE, CastRelocation, ChunkData, ClueDef, CustomAssetDef, DialogueChoice, DynamicPanelId,
+  ItemDef, MechanicActionDef, MechanicDef, MechanicId, PLAYER_CHARACTERS, PlayerSnapshot, QuestStep,
+  RegionsData, RuntimeWorldOverlay, StoryData, UIPanelDef, WorldEffect, WorldEntity, WorldEventType, chunkKey,
 } from "../shared/world/types";
+import {
+  relocationToQuestStep, resolveDialogueNodeIndex, resolveNextDialogueNodeIndex, resolveQuestTarget,
+} from "../shared/world/questLink";
 import { TILE_BY_ID } from "../shared/catalog/tiles";
 import { PREFAB_BY_ID } from "../shared/catalog/prefabs";
 
@@ -56,10 +64,29 @@ interface TraceItem {
 
 type DrawerTab = string | null;
 
+interface PendingDeparture {
+  entity: WorldEntity;
+  chunk: ChunkData;
+  dir?: "n" | "s" | "w" | "e";
+  partingLabel?: string;
+  bannerMessage?: string;
+}
+
+/** 清洗首尾引号与空白，用于识别 choice.reply 与 nextNode.text 重复开头 */
+function normalizeSpeechSnippet(s: string): string {
+  return s
+    .trim()
+    .replace(/^[「『"“'（(]+/, "")
+    .replace(/[」』"”'）)。！!？?…\s]+$/, "")
+    .trim();
+}
+
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<GameCanvasEngine | null>(null);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  /** 玩家已触发、但仍在后台生长中的机制 id（world 事件里出现后自动解锁） */
+  const pendingMechanicUnlocksRef = useRef<Set<string>>(new Set());
 
   const [inTitle, setInTitle] = useState(true);
   const [games, setGames] = useState<GameEntry[]>([]);
@@ -87,15 +114,43 @@ export function App() {
   const [newlyMountedPanel, setNewlyMountedPanel] = useState<DynamicPanelId | null>(null);
   const [compiledMechanics, setCompiledMechanics] = useState<Record<string, MechanicDef>>({});
   const [compiledPanels, setCompiledPanels] = useState<Record<string, UIPanelDef>>({});
+  const [customAssets, setCustomAssets] = useState<Record<string, CustomAssetDef>>({});
   const [gaugeValues, setGaugeValues] = useState<Record<string, number>>({});
+  const [departedEntityIds, setDepartedEntityIds] = useState<string[]>([]);
+  const [castRelocations, setCastRelocations] = useState<CastRelocation[]>([]);
+  const [dynamicQuests, setDynamicQuests] = useState<QuestStep[]>([]);
+  const [serverPriorityTargets, setServerPriorityTargets] = useState<[number, number][]>([]);
   const [customGrowthPrompt, setCustomGrowthPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
+  const [generatingChunkKeys, setGeneratingChunkKeys] = useState<string[]>([]);
 
   // 实体交互宿主状态（仅在 Agent 生成实体后触发）
-  const [nearbyPrompt, setNearbyPrompt] = useState<{ entity: WorldEntity; chunk: ChunkData } | null>(null);
-  const [activeDialogue, setActiveDialogue] = useState<{ entity: WorldEntity; chunk: ChunkData; nodeIndex: number } | null>(null);
+  const [activeDialogue, setActiveDialogue] = useState<{
+    entity: WorldEntity;
+    chunk: ChunkData;
+    nodeIndex: number;
+    phase: "speech" | "choices";
+    pendingDivider?: string;
+    replyText?: string;
+    replySpeaker?: string;
+    replySpeakerTitle?: string;
+    replyRole?: "player" | "npc" | "narration";
+    pendingNextNode?: number;
+    pendingReturnToChoices?: boolean;
+    freeHistory?: { role: "player" | "npc"; text: string }[];
+    pendingDepartures?: PendingDeparture[];
+  } | null>(null);
+  const [dialogueLog, setDialogueLog] = useState<DialogueTurn[]>([]);
+  const [showDialogueHistory, setShowDialogueHistory] = useState(false);
+  const [freeInputText, setFreeInputText] = useState("");
+  const [freeInputBusy, setFreeInputBusy] = useState(false);
 
   const [drawer, setDrawer] = useState<DrawerTab>(null);
+  const [journalTab, setJournalTab] = useState<JournalTab>("story");
+  const [pinnedQuestId, setPinnedQuestId] = useState<string | null>(null);
+  const [mapExpanded, setMapExpanded] = useState(false);
+  const [showDebugHud, setShowDebugHud] = useState(false);
+  const [showTitleConfig, setShowTitleConfig] = useState(false);
   const [repoFiles, setRepoFiles] = useState<string[]>([]);
   const [viewingFile, setViewingFile] = useState<{ path: string; content: string } | null>(null);
 
@@ -105,17 +160,270 @@ export function App() {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [titleError, setTitleError] = useState<string | null>(null);
 
-  function postTelemetry(type: string, cx: number, cy: number, detail: string) {
-    void fetch("/api/telemetry", {
+  const rendezvousQuests: QuestStep[] = castRelocations
+    .filter((r) => r.status !== "met")
+    .map((r) => relocationToQuestStep(r, regions));
+  const combinedDynamicQuests = mergeQuestSteps(dynamicQuests, rendezvousQuests);
+  const allQuestSteps = mergeQuestSteps(story?.questChain, combinedDynamicQuests);
+  const activeVisibleQuests = partitionVisibleQuests(allQuestSteps, flags).active;
+  const activeQuestStep = pickTrackedQuestStep(allQuestSteps, flags, pinnedQuestId);
+  const resolvedActiveTarget = activeQuestStep
+    ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, new Set(departedEntityIds))
+    : null;
+
+  function handlePinQuest(questId: string) {
+    setPinnedQuestId(questId);
+    const step = allQuestSteps.find((q) => q.id === questId);
+    if (!step) return;
+    const resolved = resolveQuestTarget(step, chunks, regions, flags, new Set(departedEntityIds));
+    postPlayerEvent({
+      type: "quest_tracked",
+      importance: "low",
+      summary: `切换追踪任务「${step.title}」→ (${resolved.chunk[0]},${resolved.chunk[1]}) ${resolved.displayTargetName}`,
+      payload: {
+        questId: step.id,
+        title: step.title,
+        targetRegion: step.targetRegion,
+        targetChunk: resolved.chunk,
+      },
+    });
+  }
+
+  function syncCustomAssets(nextAssets: Record<string, CustomAssetDef> | undefined, engine: GameCanvasEngine | null = engineRef.current) {
+    if (!nextAssets) return;
+    setCustomAssets(nextAssets);
+    engine?.setCustomAssets(nextAssets);
+  }
+
+  function applyRuntimeOverlay(overlay: RuntimeWorldOverlay | undefined, engine: GameCanvasEngine | null = engineRef.current) {
+    if (!overlay) return;
+    const dep = Array.isArray(overlay.departedEntityIds) ? overlay.departedEntityIds : [];
+    setDepartedEntityIds((prev) => Array.from(new Set([...prev, ...dep])));
+    if (engine) {
+      for (const id of dep) engine.departedEntityIds.add(id);
+    }
+    if (Array.isArray(overlay.castRelocations)) setCastRelocations(overlay.castRelocations);
+    if (Array.isArray(overlay.dynamicQuests)) {
+      setDynamicQuests((prev) => mergeQuestSteps(prev, overlay.dynamicQuests));
+    }
+    if (Array.isArray(overlay.priorityTargets)) setServerPriorityTargets(overlay.priorityTargets);
+  }
+
+  // 最新玩家完整快照引用（供事件上报、遥测与 SSE 回调读取最新值）
+  const snapshotSourceRef = useRef({
+    character,
+    playerCoord,
+    chunks,
+    regions,
+    flags,
+    inventory,
+    clues,
+    gaugeValues,
+    unlockedMechanics,
+    unlockedPanels,
+    activeQuestStep,
+    activeDialogue,
+    departedEntityIds,
+  });
+  snapshotSourceRef.current = {
+    character,
+    playerCoord,
+    chunks,
+    regions,
+    flags,
+    inventory,
+    clues,
+    gaugeValues,
+    unlockedMechanics,
+    unlockedPanels,
+    activeQuestStep,
+    activeDialogue,
+    departedEntityIds,
+  };
+
+  function buildPlayerSnapshot(overrides?: { cx?: number; cy?: number; tx?: number; ty?: number; extraFlags?: string[] }): PlayerSnapshot {
+    const s = snapshotSourceRef.current;
+    const eng = engineRef.current;
+    const cx = overrides?.cx ?? s.playerCoord.cx;
+    const cy = overrides?.cy ?? s.playerCoord.cy;
+    const tx = overrides?.tx ?? s.playerCoord.tx;
+    const ty = overrides?.ty ?? s.playerCoord.ty;
+    const lx = ((tx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const ly = ((ty % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const ch = s.chunks[chunkKey(cx, cy)];
+    const reg = s.regions?.regions.find((r) => r.id === ch?.region);
+    const mergedFlags = Array.from(new Set([
+      ...Object.keys(s.flags).filter((k) => s.flags[k]),
+      ...(overrides?.extraFlags ?? []),
+    ]));
+    const flagSet = new Set(mergedFlags);
+    const depSet = new Set(s.departedEntityIds);
+    const nearbyEntities = (ch?.entities ?? [])
+      .filter((e) => !depSet.has(e.id) && !(e.disappearIfFlag && flagSet.has(e.disappearIfFlag)) && !(e.appearIfFlag && !flagSet.has(e.appearIfFlag)))
+      .map((e) => ({
+        id: e.id,
+        name: e.name,
+        kind: e.kind,
+        x: e.x,
+        y: e.y,
+        done: Boolean(e.completedIfFlag && flagSet.has(e.completedIfFlag)),
+      }));
+    return {
+      character: s.character,
+      position: { cx, cy, tx, ty, lx, ly, dir: eng?.dir ?? "down" },
+      currentRegionId: ch?.region ?? reg?.id,
+      currentRegionName: reg?.name,
+      currentChunkTitle: ch?.title,
+      nearbyEntities,
+      activeQuestId: s.activeQuestStep?.id ?? null,
+      activeQuestTitle: s.activeQuestStep?.title ?? null,
+      flags: mergedFlags,
+      inventory: s.inventory.map((it) => ({ id: it.id, name: it.name, kind: it.kind, desc: it.desc })),
+      clues: s.clues.map((c) => ({ id: c.id, title: c.title, region: c.region, summary: c.summary })),
+      gauges: { ...s.gaugeValues },
+      unlockedMechanics: s.unlockedMechanics.slice(),
+      unlockedPanels: s.unlockedPanels.slice(),
+      inDialogueWith: s.activeDialogue
+        ? { entityId: s.activeDialogue.entity.id, name: s.activeDialogue.entity.name, nodeIndex: s.activeDialogue.nodeIndex }
+        : null,
+      exploredChunks: Object.keys(s.chunks),
+      updatedAt: Date.now(),
+    };
+  }
+
+  function postPlayerEvent(opts: {
+    type?: WorldEventType;
+    summary?: string;
+    importance?: "low" | "normal" | "high";
+    cx?: number;
+    cy?: number;
+    tx?: number;
+    ty?: number;
+    entityId?: string;
+    entityName?: string;
+    effects?: WorldEffect[];
+    payload?: Record<string, unknown>;
+    extraFlags?: string[];
+  }) {
+    const snap = buildPlayerSnapshot({
+      cx: opts.cx,
+      cy: opts.cy,
+      tx: opts.tx,
+      ty: opts.ty,
+      extraFlags: opts.extraFlags,
+    });
+    void fetch("/api/player/event", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type, cx, cy, detail }),
-    }).catch(() => {});
+      body: JSON.stringify({
+        type: opts.type,
+        summary: opts.summary,
+        importance: opts.importance ?? "normal",
+        cx: snap.position.cx,
+        cy: snap.position.cy,
+        entityId: opts.entityId,
+        entityName: opts.entityName,
+        effects: opts.effects,
+        payload: opts.payload,
+        snapshot: snap,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.runtimeOverlay) applyRuntimeOverlay(res.runtimeOverlay);
+      })
+      .catch(() => {});
   }
+
+  useEffect(() => {
+    if (!inTitle) {
+      postPlayerEvent({});
+    }
+  }, [flags, inventory, clues, gaugeValues, unlockedMechanics, unlockedPanels, inTitle]);
 
   useEffect(() => {
     if (engineRef.current) engineRef.current.flags = flags;
   }, [flags]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.prefetchEnabled = Boolean(regions);
+    eng.priorityTargetChunk = resolvedActiveTarget?.chunk ?? activeQuestStep?.targetChunk ?? null;
+    eng.trackedTargetEntityId = resolvedActiveTarget?.entity?.id ?? null;
+    eng.trackedTargetLabel = resolvedActiveTarget?.displayTargetName ?? null;
+
+    // 汇总高优先级目标：当前追踪目标 → 首个跨区块主线目标 → 约定等待中的 NPC 目的地 → 服务端调度目标
+    const targets: [number, number][] = [];
+    const seen = new Set<string>();
+    const pushTarget = (tc?: [number, number]) => {
+      if (!tc || tc.length !== 2) return;
+      const k = `${tc[0]},${tc[1]}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      targets.push(tc);
+    };
+    if (resolvedActiveTarget) pushTarget(resolvedActiveTarget.chunk);
+    else if (activeQuestStep) pushTarget(activeQuestStep.targetChunk);
+    for (const q of allQuestSteps) {
+      if (flags[q.completeFlag]) continue;
+      if ((q.track ?? "main") === "main") pushTarget(q.targetChunk);
+    }
+    for (const rel of castRelocations) {
+      if (rel.status === "pending") pushTarget(rel.targetChunk);
+    }
+    for (const st of serverPriorityTargets) pushTarget(st);
+
+    eng.priorityTargetChunks = targets;
+    if (!inTitle && regions) {
+      eng.checkFrontierPrefetch();
+    }
+  }, [
+    regions,
+    activeQuestStep?.id,
+    resolvedActiveTarget?.entity?.id,
+    resolvedActiveTarget?.chunk?.[0],
+    resolvedActiveTarget?.chunk?.[1],
+    allQuestSteps.length,
+    castRelocations.length,
+    serverPriorityTargets.length,
+    flags,
+    inTitle,
+  ]);
+
+  // 抵达型任务（autoCompleteOnEnter: true）：玩家踏入目标区块或目标区域自动达成
+  useEffect(() => {
+    if (inTitle) return;
+    const curChunkObj = chunks[chunkKey(playerCoord.cx, playerCoord.cy)];
+    if (!curChunkObj) return;
+    const { active } = partitionVisibleQuests(allQuestSteps, flags);
+    const newlyDone: QuestStep[] = [];
+    for (const q of active) {
+      if (!q.autoCompleteOnEnter || flags[q.completeFlag]) continue;
+      const hitChunk = q.targetChunk[0] === playerCoord.cx && q.targetChunk[1] === playerCoord.cy;
+      const hitRegion = Boolean(q.targetRegion && curChunkObj.region === q.targetRegion);
+      if (hitChunk || hitRegion) newlyDone.push(q);
+    }
+    if (newlyDone.length === 0) return;
+    const addedFlags = newlyDone.map((q) => q.completeFlag);
+    setFlags((prev) => {
+      const next = { ...prev };
+      for (const f of addedFlags) next[f] = true;
+      return next;
+    });
+    for (const q of newlyDone) {
+      showBanner(`✦ 已抵达：${q.title}`);
+      postPlayerEvent({
+        type: "quest_completed",
+        importance: "normal",
+        cx: playerCoord.cx,
+        cy: playerCoord.cy,
+        extraFlags: addedFlags,
+        summary: `抵达目标区域，自动完成步骤「${q.title}」`,
+        payload: { questId: q.id, completeFlag: q.completeFlag },
+      });
+    }
+  }, [playerCoord.cx, playerCoord.cy, chunks, allQuestSteps, flags, inTitle]);
 
   // 初始化画布引擎 + 恢复连接 + SSE
   useEffect(() => {
@@ -132,16 +440,43 @@ export function App() {
       const ty = Math.floor(wy / 16);
       setPlayerCoord((prev) => {
         if (prev.cx !== cx || prev.cy !== cy) {
-          postTelemetry("enter_chunk", cx, cy, `进入区块 (${cx},${cy})`);
+          postPlayerEvent({
+            type: "player_move_chunk",
+            summary: `从 (${prev.cx},${prev.cy}) 走进区块 (${cx},${cy})`,
+            cx,
+            cy,
+            tx,
+            ty,
+            payload: { fromChunk: [prev.cx, prev.cy], toChunk: [cx, cy] },
+          });
         }
         return prev.cx === cx && prev.cy === cy && prev.tx === tx && prev.ty === ty ? prev : { cx, cy, tx, ty };
       });
     };
     engine.onInspectTile = (info) => setInspectInfo(info);
-    engine.onNearbyEntityChange = (near) => setNearbyPrompt(near);
     engine.onInteractEntity = (entity, chunk) => {
-      postTelemetry("interact", chunk.cx, chunk.cy, `交互实体 ${entity.name} (${entity.id})`);
-      setActiveDialogue({ entity, chunk, nodeIndex: 0 });
+      if (snapshotSourceRef.current.activeDialogue) return;
+      postPlayerEvent({
+        type: "player_interact",
+        summary: `与「${entity.name}」(${entity.id}) 开始交互`,
+        cx: chunk.cx,
+        cy: chunk.cy,
+        entityId: entity.id,
+        entityName: entity.name,
+        payload: { entityKind: entity.kind },
+      });
+      const snap = snapshotSourceRef.current;
+      const startPhase = initialPhaseForNode(entity, 0, snap.flags, snap.inventory);
+      const dividerLabel = `${chunk.title || "幻想乡"} · ${entity.name}`;
+      setFreeInputText("");
+      setShowDialogueHistory(false);
+      setActiveDialogue({
+        entity,
+        chunk,
+        nodeIndex: 0,
+        phase: startPhase,
+        pendingDivider: dividerLabel,
+      });
     };
     engine.onWatchdogAnomaly = (reason) => {
       showBanner(`⚠ 守护进程：${reason}`);
@@ -170,89 +505,263 @@ export function App() {
     const es = new EventSource("/api/events");
     es.addEventListener("trace", (e) => {
       const ev = JSON.parse((e as MessageEvent).data) as TraceItem;
-      setTraces((prev) => [...prev.slice(-80), ev]);
+      setTraces((prev) => [...prev.slice(-199), ev]);
     });
-    es.addEventListener("chunk", (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as { chunk: ChunkData; commitId: string; commits: CommitMeta[] };
-      engine.mountChunk(data.chunk, "ripple");
-      setChunks((prev) => ({ ...prev, [chunkKey(data.chunk.cx, data.chunk.cy)]: data.chunk }));
-      setCommits(data.commits);
-      setHead(data.commitId);
-      void appendJournal("chunk_mount", { cx: data.chunk.cx, cy: data.chunk.cy, commit: data.commitId });
-    });
-    es.addEventListener("story", (e) => {
+    // 服务端每次提交后从 HEAD 增量重编译，并推送一份完整的世界：客户端只需与之对齐
+    es.addEventListener("world", (e) => {
       const data = JSON.parse((e as MessageEvent).data) as {
-        story?: StoryData;
-        regions?: RegionsData;
+        compiled: {
+          regions: RegionsData | null;
+          story: StoryData | null;
+          chunks: Record<string, ChunkData>;
+          mechanics?: Record<string, MechanicDef>;
+          panels?: Record<string, UIPanelDef>;
+          assets?: Record<string, CustomAssetDef>;
+        };
+        runtimeOverlay?: RuntimeWorldOverlay;
+        changed?: string[];
         commits?: CommitMeta[];
         head?: string;
+        stable?: string;
         files?: string[];
+        snapshot?: unknown;
       };
-      if (data.story) setStory(data.story);
-      if (data.regions) setRegions(data.regions);
-      if (data.commits) setCommits(data.commits);
-      if (data.head) setHead(data.head);
-      if (data.files) setRepoFiles(data.files);
-    });
-    es.addEventListener("growth", (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as {
-        compiled?: { mechanics?: Record<string, MechanicDef>; panels?: Record<string, UIPanelDef> };
-        commits?: CommitMeta[];
-        head?: string;
-        files?: string[];
-      };
-      if (data.compiled?.mechanics) setCompiledMechanics(data.compiled.mechanics);
-      if (data.compiled?.panels) {
-        setCompiledPanels(data.compiled.panels);
-        setUnlockedPanels((prev) => Array.from(new Set([...prev, ...Object.keys(data.compiled!.panels!)])));
+      const comp = data.compiled;
+      const changed = new Set(data.changed ?? []);
+      if (comp.assets) syncCustomAssets(comp.assets, engine);
+      for (const [k, ch] of Object.entries(comp.chunks ?? {})) {
+        const changedHere = changed.has(`map/chunks/c_${ch.cx}_${ch.cy}.chunk.ts`);
+        if (!engine.chunks.has(k) || changedHere) {
+          engine.mountChunk(ch, engine.chunks.has(k) ? "instant" : "ripple");
+          void appendJournal("chunk_mount", { cx: ch.cx, cy: ch.cy, commit: data.head });
+        }
+      }
+      setChunks(comp.chunks ?? {});
+      setStory(comp.story);
+      if (changed.has("map/regions.ts")) engine.clearFailedChunks();
+      engine.prefetchEnabled = Boolean(comp.regions);
+      setRegions(comp.regions);
+      if (data.runtimeOverlay) applyRuntimeOverlay(data.runtimeOverlay, engine);
+      setCompiledMechanics(comp.mechanics ?? {});
+      setCompiledPanels(comp.panels ?? {});
+      setUnlockedPanels((prev) => Array.from(new Set([...prev, ...Object.keys(comp.panels ?? {})])));
+      // 玩家此前触发、正在后台生长的机制：一旦出现就解锁
+      const pend = pendingMechanicUnlocksRef.current;
+      const ready = [...pend].filter((id) => comp.mechanics?.[id]);
+      if (ready.length) {
+        ready.forEach((id) => pend.delete(id));
+        setUnlockedMechanics((prev) => Array.from(new Set([...prev, ...ready])));
       }
       if (data.commits) setCommits(data.commits);
       if (data.head) setHead(data.head);
+      if (data.stable) setStable(data.stable);
       if (data.files) setRepoFiles(data.files);
+      if (data.snapshot) void saveRepoSnapshotToIDB(data.snapshot);
+      setGeneratingChunkKeys(Array.from(engine.generatingChunks));
+      if (comp.regions) engine.checkFrontierPrefetch();
+    });
+    es.addEventListener("runtime-state", (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as { overlay?: RuntimeWorldOverlay };
+      if (data.overlay) applyRuntimeOverlay(data.overlay, engine);
     });
     es.addEventListener("world-reset", (e) => {
       const data = JSON.parse((e as MessageEvent).data);
       applyServerState(data, engine, "instant");
     });
 
+    return () => {
+      es.close();
+      engine.stop();
+    };
+  }, []);
+
+  // 对话打开期间锁住当前对话实体的可见性，绝不在台词尚未说完时让对方提前消失或飘走
+  useEffect(() => {
+    if (engineRef.current) {
+      engineRef.current.talkingEntityId = activeDialogue?.entity.id ?? null;
+    }
+  }, [activeDialogue?.entity.id]);
+
+  function choiceMatchesState(
+    choice: DialogueChoice,
+    flagMap: Record<string, boolean>,
+    inv: ItemDef[],
+  ): boolean {
+    if (choice.requireFlag && !flagMap[choice.requireFlag]) return false;
+    if (choice.requireItem && !inv.some((it) => it.id === choice.requireItem)) return false;
+    return true;
+  }
+
+  function initialPhaseForNode(
+    entity: WorldEntity,
+    nodeIndex: number,
+    flagMap: Record<string, boolean>,
+    inv: ItemDef[],
+  ): "speech" | "choices" {
+    const isDone = Boolean(entity.completedIfFlag && flagMap[entity.completedIfFlag]);
+    if (isDone && entity.afterDialogue && nodeIndex === 0) return "speech";
+    const node = entity.dialogue[nodeIndex] ?? entity.dialogue[0];
+    const hasText = Boolean(node?.text?.trim());
+    const hasChoices = (node?.choices ?? []).some((c) => choiceMatchesState(c, flagMap, inv));
+    return !hasText && hasChoices ? "choices" : "speech";
+  }
+
+  function pushDialogueLog(turns: DialogueTurn[], pendingDivider?: string): void {
+    const toAdd: DialogueTurn[] = [];
+    if (pendingDivider && turns.length > 0) {
+      toAdd.push({ role: "divider", speaker: "", text: pendingDivider });
+    }
+    toAdd.push(...turns);
+    if (toAdd.length === 0) return;
+    setDialogueLog((prev) => {
+      const merged = [...prev, ...toAdd];
+      return merged.length > 240 ? merged.slice(merged.length - 240) : merged;
+    });
+  }
+
+  /** 统一关闭对话：直到对话彻底结束那一刻，才播放被延迟的离场迈步动画与横幅提示 */
+  function closeDialogue(overrideDlg?: typeof activeDialogue, opts?: { skipLogCurrent?: boolean }) {
+    const dlg = overrideDlg ?? snapshotSourceRef.current.activeDialogue;
+    if (engineRef.current) {
+      engineRef.current.talkingEntityId = null;
+    }
+    setShowDialogueHistory(false);
+    setActiveDialogue(null);
+    if (!dlg) return;
+    if (!opts?.skipLogCurrent) {
+      const snap = snapshotSourceRef.current;
+      if (dlg.replyText) {
+        const sp = dlg.replySpeaker ?? dlg.entity.name;
+        pushDialogueLog(
+          [{
+            role: dlg.replyRole ?? detectSpeakerRole(sp, dlg.entity, snap.character),
+            speaker: sp,
+            title: dlg.replySpeakerTitle,
+            text: dlg.replyText,
+          }],
+          dlg.pendingDivider,
+        );
+      } else if (dlg.phase === "speech") {
+        const isDone = Boolean(dlg.entity.completedIfFlag && snap.flags[dlg.entity.completedIfFlag]);
+        const node = dlg.entity.dialogue[dlg.nodeIndex] ?? dlg.entity.dialogue[0];
+        const text = isDone && dlg.entity.afterDialogue && dlg.nodeIndex === 0
+          ? dlg.entity.afterDialogue
+          : (node?.text ?? "");
+        if (text.trim()) {
+          const sp = node?.speaker ?? dlg.entity.name;
+          pushDialogueLog(
+            [{
+              role: detectSpeakerRole(sp, dlg.entity, snap.character),
+              speaker: sp,
+              title: node?.title ?? dlg.entity.title,
+              text,
+            }],
+            dlg.pendingDivider,
+          );
+        }
+      }
+    }
+    const eng = engineRef.current;
+    const queued = dlg.pendingDepartures ?? [];
+    const triggeredIds = new Set<string>();
+    for (const dep of queued) {
+      triggeredIds.add(dep.entity.id);
+      setDepartedEntityIds((prev) => (prev.includes(dep.entity.id) ? prev : [...prev, dep.entity.id]));
+      eng?.triggerEntityDeparture(dep.entity, dep.chunk, dep.dir, dep.partingLabel);
+      if (dep.bannerMessage) showBanner(dep.bannerMessage);
+    }
+    // 若对话期间达成了该实体的 disappearIfFlag 且尚未触发离场动画，此时自然迈步离开
+    const curFlags = snapshotSourceRef.current.flags;
+    if (
+      dlg.entity.disappearIfFlag &&
+      curFlags[dlg.entity.disappearIfFlag] &&
+      !triggeredIds.has(dlg.entity.id)
+    ) {
+      setDepartedEntityIds((prev) => (prev.includes(dlg.entity.id) ? prev : [...prev, dlg.entity.id]));
+      eng?.triggerEntityDeparture(dlg.entity, dlg.chunk);
+    }
+  }
+
+  // 全局界面快捷键：M 大地图、J 幻想乡手账、H 对话历史、T 日志与回滚、Esc 关闭、以及不冲突的 Agent 面板快捷键
+  useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement || ev.target instanceof HTMLSelectElement) {
         return;
       }
       const k = ev.key.toLowerCase();
-      if (k === "t") setDrawer((d) => (d === "trace" ? null : "trace"));
-      else if (k === "escape") {
-        setActiveDialogue(null);
-        setDrawer(null);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-
-    return () => {
-      es.close();
-      engine.stop();
-      window.removeEventListener("keydown", onKey);
-    };
-  }, []);
-
-  // 支持 Agent 生成的动态面板快捷键
-  useEffect(() => {
-    const onPanelShortcut = (ev: KeyboardEvent) => {
-      if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement || ev.target instanceof HTMLSelectElement) {
+      if (k === "escape") {
+        if (snapshotSourceRef.current.activeDialogue) {
+          if (showDialogueHistory) {
+            setShowDialogueHistory(false);
+            return;
+          }
+          closeDialogue();
+          return;
+        }
+        if (mapExpanded) {
+          setMapExpanded(false);
+          return;
+        }
+        if (drawer) {
+          setDrawer(null);
+          return;
+        }
+        if (!inTitle) {
+          setDrawer("menu");
+        }
         return;
       }
-      const k = ev.key.toLowerCase();
+      if (inTitle) return;
+      if (k === "h") {
+        if (snapshotSourceRef.current.activeDialogue) {
+          setShowDialogueHistory((v) => !v);
+          return;
+        }
+        setMapExpanded(false);
+        if (drawer === "journal" && journalTab === "dialogue") {
+          setDrawer(null);
+        } else {
+          setJournalTab("dialogue");
+          setDrawer("journal");
+        }
+        return;
+      }
+      if (k === "m") {
+        setMapExpanded((v) => !v);
+        return;
+      }
+      if (k === "j") {
+        setMapExpanded(false);
+        setDrawer((d) => (d === "journal" ? null : "journal"));
+        return;
+      }
+      if (k === "t") {
+        setMapExpanded(false);
+        setDrawer((d) => (d === "trace" ? null : "trace"));
+        return;
+      }
       for (const pid of unlockedPanels) {
         const p = compiledPanels[pid];
-        if (p?.shortcutKey && p.shortcutKey.toLowerCase() === k) {
-          setDrawer((d) => (d === pid ? null : pid));
+        if (!p?.shortcutKey) continue;
+        const sk = p.shortcutKey.toLowerCase();
+        if (sk === "m" || sk === "j" || sk === "h" || sk === "t" || sk === "escape") continue;
+        if (sk === k) {
+          if (p.overrideSlot === "minimap") {
+            setMapExpanded((v) => !v);
+          } else if (p.overrideSlot === "quests") {
+            setMapExpanded(false);
+            setDrawer((d) => (d === "journal" ? null : "journal"));
+          } else {
+            setMapExpanded(false);
+            setDrawer((d) => (d === pid ? null : pid));
+          }
           return;
         }
       }
     };
-    window.addEventListener("keydown", onPanelShortcut);
-    return () => window.removeEventListener("keydown", onPanelShortcut);
-  }, [unlockedPanels, compiledPanels]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inTitle, unlockedPanels, compiledPanels, mapExpanded, drawer, journalTab, showDialogueHistory]);
 
   // 持久化玩家状态
   useEffect(() => {
@@ -273,10 +782,11 @@ export function App() {
       clues,
       unlockedMechanics,
       unlockedPanels,
+      dialogueLog,
     };
     saveCheckpointSync(cp);
     setSavedCheckpoint(cp);
-  }, [flags, inventory, clues, unlockedMechanics, unlockedPanels, playerCoord, head, inTitle, character, selectedGameId]);
+  }, [flags, inventory, clues, unlockedMechanics, unlockedPanels, dialogueLog, playerCoord, head, inTitle, character, selectedGameId]);
 
   // 观察期自动转正
   useEffect(() => {
@@ -304,18 +814,25 @@ export function App() {
       chunks: Record<string, ChunkData>;
       mechanics?: Record<string, MechanicDef>;
       panels?: Record<string, UIPanelDef>;
+      assets?: Record<string, CustomAssetDef>;
     } | undefined;
     if (comp) {
+      engine.prefetchEnabled = Boolean(comp.regions);
       setRegions(comp.regions);
       setStory(comp.story);
       setChunks(comp.chunks ?? {});
       setCompiledMechanics(comp.mechanics ?? {});
       setCompiledPanels(comp.panels ?? {});
       setUnlockedPanels(Object.keys(comp.panels ?? {}));
+      syncCustomAssets(comp.assets ?? {}, engine);
       engine.replaceAllChunks(comp.chunks ?? {});
+      setGeneratingChunkKeys(Array.from(engine.generatingChunks));
       if (revealMode === "origin" && comp.chunks["0,0"]) {
         engine.mountChunk(comp.chunks["0,0"], "origin");
       }
+    }
+    if (s.runtimeOverlay && typeof s.runtimeOverlay === "object") {
+      applyRuntimeOverlay(s.runtimeOverlay as RuntimeWorldOverlay, engine);
     }
     if (Array.isArray(s.commits)) setCommits(s.commits as CommitMeta[]);
     if (typeof s.head === "string") setHead(s.head);
@@ -327,6 +844,9 @@ export function App() {
 
   async function requestChunkFromServer(cx: number, cy: number) {
     const k = chunkKey(cx, cy);
+    if (engineRef.current) {
+      setGeneratingChunkKeys(Array.from(engineRef.current.generatingChunks));
+    }
     try {
       const res = await fetch("/api/chunk/ensure", {
         method: "POST",
@@ -334,19 +854,26 @@ export function App() {
         body: JSON.stringify({ cx, cy }),
       }).then((r) => r.json());
       if (res.ok && res.chunk && engineRef.current) {
+        if (res.assets) syncCustomAssets(res.assets, engineRef.current);
         engineRef.current.mountChunk(res.chunk, "ripple");
         setChunks((prev) => ({ ...prev, [k]: res.chunk }));
         if (res.commits) setCommits(res.commits);
         if (res.head) setHead(res.head);
         if (res.files) setRepoFiles(res.files);
         if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
-      } else {
-        engineRef.current?.generatingChunks.delete(k);
-        engineRef.current?.failedChunks.add(k);
+        setGeneratingChunkKeys(Array.from(engineRef.current.generatingChunks));
+        engineRef.current.checkFrontierPrefetch();
+      } else if (engineRef.current) {
+        engineRef.current.markChunkFailed(k);
+        setGeneratingChunkKeys(Array.from(engineRef.current.generatingChunks));
+        engineRef.current.checkFrontierPrefetch();
       }
     } catch {
-      engineRef.current?.generatingChunks.delete(k);
-      engineRef.current?.failedChunks.add(k);
+      if (engineRef.current) {
+        engineRef.current.markChunkFailed(k);
+        setGeneratingChunkKeys(Array.from(engineRef.current.generatingChunks));
+        engineRef.current.checkFrontierPrefetch();
+      }
     }
   }
 
@@ -393,7 +920,7 @@ export function App() {
     const res = await fetch("/api/campaign/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ gameId: selectedGameId }),
+      body: JSON.stringify({ gameId: selectedGameId, character }),
     }).then((r) => r.json()).catch(() => null);
 
     if (!res?.ok) {
@@ -406,23 +933,38 @@ export function App() {
     setFlags({});
     setInventory([]);
     setClues([]);
+    setGaugeValues({});
+    setDepartedEntityIds([]);
+    setCastRelocations([]);
+    setDynamicQuests([]);
+    setServerPriorityTargets([]);
     setUnlockedMechanics([]);
     setUnlockedPanels([]);
+    setDialogueLog([]);
+    setShowDialogueHistory(false);
     setActiveDialogue(null);
     setDrawer(null);
+    setPinnedQuestId(null);
+    setMapExpanded(false);
 
     engine.character = character;
     engine.wx = 7.5 * 16;
     engine.wy = 9.5 * 16;
     engine.safeWx = engine.wx;
     engine.safeWy = engine.wy;
+    engine.departedEntityIds.clear();
+    engine.prefetchEnabled = false;
+    engine.priorityTargetChunk = null;
+    engine.priorityTargetChunks = [];
     engine.clearFailedChunks();
+    setPlayerCoord({ cx: 0, cy: 0, tx: 7, ty: 9 });
 
     applyServerState(res, engine, "origin");
     if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
     void appendJournal("campaign_start", { gameId: selectedGameId });
     setInTitle(false);
-    setTimeout(() => engine.checkFrontierPrefetch(), 1200);
+    // 不再在总导演规划完成前盲目预取东西南方向：等总导演提交 regions + story + c_0_0 后，
+    // 服务端与客户端会自动按主线/对话方向第一时间优先生成正确方向（如北方）！
   }
 
   async function handleContinueSaved() {
@@ -437,7 +979,7 @@ export function App() {
       const res = await fetch("/api/repo/restore", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ snapshot: snap }),
+        body: JSON.stringify({ snapshot: snap, character: cp.character }),
       }).then((r) => r.json()).catch(() => null);
       if (res) applyServerState(res, engine, "instant");
     }
@@ -448,12 +990,19 @@ export function App() {
     engine.safeWx = cp.safeWx;
     engine.safeWy = cp.safeWy;
     engine.dir = cp.dir;
+    setPlayerCoord({
+      cx: Math.floor(cp.wx / 256),
+      cy: Math.floor(cp.wy / 256),
+      tx: Math.floor(cp.wx / 16),
+      ty: Math.floor(cp.wy / 16),
+    });
     setSelectedGameId(cp.gameId);
     if (cp.flags) setFlags(cp.flags);
     if (cp.inventory) setInventory(cp.inventory);
     if (cp.clues) setClues(cp.clues);
     if (cp.unlockedMechanics) setUnlockedMechanics(cp.unlockedMechanics);
     if (cp.unlockedPanels) setUnlockedPanels(cp.unlockedPanels);
+    setDialogueLog(Array.isArray(cp.dialogueLog) ? cp.dialogueLog : []);
     setInTitle(false);
     showBanner(`✔ 已恢复存档至区块 (${Math.floor(cp.wx / 256)}, ${Math.floor(cp.wy / 256)})`);
   }
@@ -464,7 +1013,133 @@ export function App() {
     showBanner("已清除本地浏览器存档");
   }
 
+  function choiceAvailable(choice: DialogueChoice): boolean {
+    if (choice.requireFlag && !flags[choice.requireFlag]) return false;
+    if (choice.requireItem && !inventory.some((it) => it.id === choice.requireItem)) return false;
+    return true;
+  }
+
+  /** 统一执行对话选项或机制动作附带的 WorldEffect[]（实体离场/迁移、动态线索、背景预热、成长解锁等） */
+  function executeWorldEffects(
+    effects: WorldEffect[] | undefined,
+    ctx: { entity?: WorldEntity; chunk?: ChunkData; sourceLabel: string },
+    collectedFlags: string[],
+    deferDepartures?: PendingDeparture[],
+  ) {
+    if (!effects || effects.length === 0) return;
+    const eng = engineRef.current;
+
+    for (const ef of effects) {
+      if (!ef || typeof ef !== "object") continue;
+      if (ef.type === "set_flag" && ef.flag) {
+        if (ef.value === false) {
+          setFlags((prev) => {
+            const next = { ...prev };
+            delete next[ef.flag];
+            return next;
+          });
+        } else {
+          collectedFlags.push(ef.flag);
+        }
+      } else if (ef.type === "give_item" && ef.item) {
+        const it = ef.item;
+        setInventory((prev) => (prev.some((x) => x.id === it.id) ? prev : [...prev, it]));
+      } else if (ef.type === "add_clue" && ef.clue) {
+        const cl = ef.clue;
+        setClues((prev) => (prev.some((x) => x.id === cl.id) ? prev : [...prev, cl]));
+      } else if (ef.type === "entity_leave" || ef.type === "move_npc") {
+        const targetId = ef.entityId ?? ctx.entity?.id;
+        let dir: "n" | "s" | "w" | "e" | undefined;
+        let partingLabel: string | undefined;
+        let bannerMessage: string | undefined;
+        if (ef.type === "entity_leave") {
+          dir = ef.direction;
+          bannerMessage = ef.message;
+        } else {
+          const targetReg = ef.targetRegion ? regions?.regions.find((r) => r.id === ef.targetRegion) : undefined;
+          const dest = ef.targetChunk ?? (targetReg ? [Math.round(targetReg.center[0]), Math.round(targetReg.center[1])] : undefined);
+          if (dest && ctx.chunk) {
+            const dx = dest[0] - ctx.chunk.cx;
+            const dy = dest[1] - ctx.chunk.cy;
+            dir = Math.abs(dy) >= Math.abs(dx) ? (dy < 0 ? "n" : "s") : (dx < 0 ? "w" : "e");
+            partingLabel = `→ ${targetReg?.name ?? `(${dest[0]},${dest[1]})`}`;
+          }
+          const placeName = targetReg?.name ?? (ef.targetChunk ? `(${ef.targetChunk[0]},${ef.targetChunk[1]})` : "远方");
+          bannerMessage = `✦ ${ef.name} 动身前往「${placeName}」（已在手账与舆图标记去向）`;
+        }
+
+        // 若对话尚未结束且离场的就是当前交谈对象，把离场动画与消失延迟到对话关闭那一刻，绝不在对话中途飘走！
+        if (deferDepartures && targetId && ctx.entity && ctx.chunk && ctx.entity.id === targetId) {
+          deferDepartures.push({
+            entity: ctx.entity,
+            chunk: ctx.chunk,
+            dir,
+            partingLabel,
+            bannerMessage,
+          });
+        } else {
+          if (targetId) {
+            setDepartedEntityIds((prev) => (prev.includes(targetId) ? prev : [...prev, targetId]));
+            if (eng && ctx.entity && ctx.chunk && ctx.entity.id === targetId) {
+              eng.triggerEntityDeparture(ctx.entity, ctx.chunk, dir, partingLabel);
+            } else if (eng) {
+              eng.departedEntityIds.add(targetId);
+            }
+          }
+          if (bannerMessage) showBanner(bannerMessage);
+        }
+      } else if (ef.type === "activate_quest" && ef.quest) {
+        const q = ef.quest;
+        const reg = q.targetRegion ? regions?.regions.find((r) => r.id === q.targetRegion) : undefined;
+        const resolvedChunk: [number, number] =
+          Array.isArray(q.targetChunk) && q.targetChunk.length === 2
+            ? q.targetChunk
+            : reg
+              ? [Math.round(reg.center[0]), Math.round(reg.center[1])]
+              : [playerCoord.cx, playerCoord.cy];
+        const step: QuestStep = { ...q, chapterIndex: q.chapterIndex ?? 0, targetChunk: resolvedChunk };
+        setDynamicQuests((prev) => mergeQuestSteps(prev, [step]));
+      } else if (ef.type === "complete_quest" && ef.questId) {
+        const step = allQuestSteps.find((q) => q.id === ef.questId);
+        if (step) collectedFlags.push(step.completeFlag);
+      } else if (ef.type === "unlock_mechanic" && ef.mechanicId) {
+        const mid = ef.mechanicId;
+        if (compiledMechanics[mid]) {
+          setUnlockedMechanics((prev) => (prev.includes(mid) ? prev : [...prev, mid]));
+        } else {
+          pendingMechanicUnlocksRef.current.add(mid);
+          void fetch("/api/growth/unlock", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mechanic: mid, panel: ef.panelId, contextHint: ef.hint ?? ctx.sourceLabel }),
+          }).catch(() => {});
+        }
+      } else if (ef.type === "banner" && ef.text) {
+        showBanner(ef.text);
+      }
+    }
+  }
+
   async function handleSelectChoice(choice: DialogueChoice) {
+    const dlg = activeDialogue;
+    const node = dlg ? (dlg.entity.dialogue[dlg.nodeIndex] ?? dlg.entity.dialogue[0]) : undefined;
+    const hero = PLAYER_CHARACTERS[character];
+
+    const rawReply = choice.reply ?? (choice as { text?: string }).text;
+    const resolvedNext = dlg ? resolveDialogueNodeIndex(dlg.entity.dialogue, choice.nextNode) : -1;
+    const nextNodeObj = dlg && resolvedNext >= 0 ? dlg.entity.dialogue[resolvedNext] : undefined;
+
+    // 若 choice.reply 与下一节点开头完全重复，跳过多余的一次停顿，避免 NPC 同一句话说两遍
+    let effectiveReply = rawReply;
+    if (rawReply && nextNodeObj?.text) {
+      const normReply = normalizeSpeechSnippet(rawReply);
+      const normNext = normalizeSpeechSnippet(nextNodeObj.text);
+      if (normReply.length >= 4 && normNext.startsWith(normReply)) {
+        effectiveReply = undefined;
+      }
+    }
+    const willContinue = Boolean(dlg && (effectiveReply || resolvedNext >= 0));
+
     if (choice.giveItem) {
       const it = choice.giveItem;
       setInventory((prev) => (prev.some((x) => x.id === it.id) ? prev : [...prev, it]));
@@ -473,53 +1148,293 @@ export function App() {
       const cl = choice.addClue;
       setClues((prev) => (prev.some((x) => x.id === cl.id) ? prev : [...prev, cl]));
     }
-    if (choice.setFlag) {
-      setFlags((prev) => ({ ...prev, [choice.setFlag!]: true }));
-      postTelemetry("quest_step", playerCoord.cx, playerCoord.cy, `达成标记 ${choice.setFlag}`);
+    const newFlags: string[] = [];
+    if (choice.setFlag) newFlags.push(choice.setFlag);
+    if (choice.advanceQuest) {
+      const step = allQuestSteps.find((q) => q.id === choice.advanceQuest);
+      if (step) newFlags.push(step.completeFlag);
     }
-    if (choice.unlockMechanic || choice.unlockPanel) {
-      const res = await fetch("/api/growth/unlock", {
+
+    // 对话还将继续时，暂缓当前交谈对象的视觉离场，直到对话彻底结束那一刻再自然迈步离去
+    const deferredDepartures: PendingDeparture[] = [...(dlg?.pendingDepartures ?? [])];
+    executeWorldEffects(
+      choice.effects,
+      { entity: dlg?.entity, chunk: dlg?.chunk, sourceLabel: `与「${dlg?.entity.name ?? "?"}」对话选择「${choice.label}」` },
+      newFlags,
+      willContinue ? deferredDepartures : undefined,
+    );
+
+    if (newFlags.length) {
+      setFlags((prev) => {
+        const next = { ...prev };
+        for (const f of newFlags) next[f] = true;
+        return next;
+      });
+      // 若本选项直接结束对话且命中 disappearIfFlag，此刻离场；否则留给 closeDialogue() 在对话收尾时播放
+      if (!willContinue && dlg?.entity.disappearIfFlag && newFlags.includes(dlg.entity.disappearIfFlag)) {
+        setDepartedEntityIds((prev) => (prev.includes(dlg.entity.id) ? prev : [...prev, dlg.entity.id]));
+        engineRef.current?.triggerEntityDeparture(dlg.entity, dlg.chunk);
+      }
+    }
+
+    // 上报结构化玩家事件与完整快照，供后端事件队列、人物去向表与优先预热调度器立即消费
+    const hasHighEffect = Boolean(
+      choice.effects?.some((e) => e.type === "move_npc" || (e.type === "emit_event" && e.wakeDirector)),
+    );
+    postPlayerEvent({
+      type: "dialogue_choice",
+      importance: hasHighEffect ? "high" : "normal",
+      cx: dlg?.chunk.cx ?? playerCoord.cx,
+      cy: dlg?.chunk.cy ?? playerCoord.cy,
+      entityId: dlg?.entity.id,
+      entityName: dlg?.entity.name,
+      effects: choice.effects,
+      extraFlags: newFlags,
+      summary: `对「${dlg?.entity.name ?? "?"}」选择「${choice.label}」${rawReply ? ` → 回应「${rawReply.slice(0, 48)}」` : ""}${newFlags.length ? ` [flags:${newFlags.join(",")}]` : ""}`,
+      payload: {
+        speaker: node?.speaker ?? dlg?.entity.name,
+        nodeText: node?.text?.slice(0, 140),
+        choiceLabel: choice.label,
+        reply: rawReply?.slice(0, 140),
+        flagsSet: newFlags,
+        itemGained: choice.giveItem?.name,
+        clueGained: choice.addClue?.title,
+      },
+    });
+
+    if (choice.unlockMechanic) {
+      const mid = choice.unlockMechanic;
+      if (compiledMechanics[mid]) {
+        setUnlockedMechanics((prev) => (prev.includes(mid) ? prev : [...prev, mid]));
+      } else {
+        pendingMechanicUnlocksRef.current.add(mid);
+      }
+    }
+    if (choice.unlockPanel) {
+      const pid = choice.unlockPanel;
+      setUnlockedPanels((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
+      if (compiledPanels[pid]) {
+        setNewlyMountedPanel(pid);
+        setTimeout(() => setNewlyMountedPanel(null), 5000);
+      }
+    }
+    const needsGrowth =
+      (choice.unlockMechanic && !compiledMechanics[choice.unlockMechanic]) ||
+      (choice.unlockPanel && !compiledPanels[choice.unlockPanel]);
+    if (needsGrowth) {
+      void fetch("/api/growth/unlock", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mechanic: choice.unlockMechanic,
           panel: choice.unlockPanel,
-          contextHint: `玩家通过交互选项「${choice.label}」触发生长`,
+          contextHint: `玩家在与「${dlg?.entity.name ?? "?"}」的对话中选择「${choice.label}」触发生长`,
         }),
-      }).then((r) => r.json()).catch(() => null);
-
-      if (res?.ok) {
-        if (res.compiled?.mechanics) setCompiledMechanics(res.compiled.mechanics);
-        if (res.compiled?.panels) setCompiledPanels(res.compiled.panels);
-        if (choice.unlockMechanic && res.mechanic) {
-          setUnlockedMechanics((prev) => (prev.includes(choice.unlockMechanic!) ? prev : [...prev, choice.unlockMechanic!]));
-        }
-        if (choice.unlockPanel && res.panel) {
-          setUnlockedPanels((prev) => (prev.includes(choice.unlockPanel!) ? prev : [...prev, choice.unlockPanel!]));
-          setNewlyMountedPanel(choice.unlockPanel);
-          setTimeout(() => setNewlyMountedPanel(null), 5000);
-        }
-        if (res.commits) setCommits(res.commits);
-        if (res.head) setHead(res.head);
-        if (res.files) setRepoFiles(res.files);
-        if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
-      } else if (res?.error) {
-        showBanner(`⚠ Agent 未能生成新模块：${res.error}`);
-      }
+      })
+        .then((r) => r.json())
+        .then((res) => {
+          if (res && !res.ok && res.error) showBanner(`⚠ ${res.error}`);
+        })
+        .catch(() => {});
     }
-    if (choice.nextNode !== undefined && activeDialogue) {
-      setActiveDialogue({ ...activeDialogue, nodeIndex: choice.nextNode });
+
+    // 若在 choices 阶段，当前节点的对方台词已在进入选项时记入历史，这里只记玩家的选择
+    const turnsToLog: DialogueTurn[] = [];
+    if (dlg && dlg.phase === "speech" && node?.text?.trim()) {
+      const nodeSpeaker = node.speaker ?? dlg.entity.name;
+      turnsToLog.push({
+        role: detectSpeakerRole(nodeSpeaker, dlg.entity, character),
+        speaker: nodeSpeaker,
+        title: node.title ?? dlg.entity.title,
+        text: node.text,
+      });
+    }
+    turnsToLog.push({
+      role: "player",
+      speaker: hero.name,
+      text: choice.label,
+    });
+    pushDialogueLog(turnsToLog, dlg?.pendingDivider);
+
+    const nextFlagsMap: Record<string, boolean> = { ...flags };
+    for (const f of newFlags) nextFlagsMap[f] = true;
+    const nextInv: ItemDef[] = choice.giveItem && !inventory.some((x) => x.id === choice.giveItem!.id)
+      ? [...inventory, choice.giveItem]
+      : inventory;
+
+    if (effectiveReply && dlg) {
+      const isCharEnt = dlg.entity.kind === "npc" || dlg.entity.kind === "boss";
+      const replyRole: "player" | "npc" | "narration" = isCharEnt ? "npc" : "narration";
+      setActiveDialogue({
+        ...dlg,
+        phase: "speech",
+        pendingDivider: undefined,
+        replyText: effectiveReply,
+        replySpeaker: isCharEnt ? dlg.entity.name : "旁白",
+        replySpeakerTitle: isCharEnt ? dlg.entity.title : undefined,
+        replyRole,
+        pendingNextNode: resolvedNext >= 0 ? resolvedNext : undefined,
+        pendingReturnToChoices: false,
+        pendingDepartures: deferredDepartures,
+      });
       return;
     }
-    setActiveDialogue(null);
+    if (resolvedNext >= 0 && dlg) {
+      const nextPhase = initialPhaseForNode(dlg.entity, resolvedNext, nextFlagsMap, nextInv);
+      setActiveDialogue({
+        ...dlg,
+        nodeIndex: resolvedNext,
+        phase: nextPhase,
+        pendingDivider: undefined,
+        replyText: undefined,
+        replySpeaker: undefined,
+        replySpeakerTitle: undefined,
+        replyRole: undefined,
+        pendingNextNode: undefined,
+        pendingReturnToChoices: false,
+        pendingDepartures: deferredDepartures,
+      });
+      return;
+    }
+    closeDialogue({ ...dlg!, pendingDivider: undefined, pendingDepartures: deferredDepartures }, { skipLogCurrent: true });
+  }
+
+  async function handleSendFreeDialogue() {
+    const dlg = activeDialogue;
+    const msg = freeInputText.trim();
+    if (!dlg || !msg || freeInputBusy) return;
+    if (!llmCfg.hasKey) {
+      showBanner("请先配置 API Key 以使用自由对话");
+      return;
+    }
+    setFreeInputBusy(true);
+    try {
+      const res = await fetch("/api/dialogue/respond", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cx: dlg.chunk.cx,
+          cy: dlg.chunk.cy,
+          entityId: dlg.entity.id,
+          message: msg,
+          history: dlg.freeHistory ?? [],
+        }),
+      }).then((r) => r.json()).catch(() => null);
+      if (!res?.ok || !res.reply) {
+        showBanner(`⚠ ${res?.error ?? "角色暂时没有回应"}`);
+        return;
+      }
+      setFreeInputText("");
+      const newFlags: string[] = [];
+      const deferredDepartures: PendingDeparture[] = [...(dlg.pendingDepartures ?? [])];
+      if (Array.isArray(res.effects) && res.effects.length > 0) {
+        executeWorldEffects(
+          res.effects as WorldEffect[],
+          { entity: dlg.entity, chunk: dlg.chunk, sourceLabel: `与「${dlg.entity.name}」自由对话` },
+          newFlags,
+          deferredDepartures,
+        );
+        if (newFlags.length > 0) {
+          setFlags((prev) => {
+            const next = { ...prev };
+            for (const f of newFlags) next[f] = true;
+            return next;
+          });
+        }
+      }
+      if (res.runtimeOverlay) applyRuntimeOverlay(res.runtimeOverlay);
+      const hero = PLAYER_CHARACTERS[character];
+      const nextHistory = [
+        ...(dlg.freeHistory ?? []),
+        { role: "player" as const, text: msg },
+        { role: "npc" as const, text: String(res.reply) },
+      ];
+      const cur = snapshotSourceRef.current.activeDialogue;
+      if (!cur || cur.entity.id !== dlg.entity.id) return;
+
+      const nextFlagsMap: Record<string, boolean> = { ...snapshotSourceRef.current.flags };
+      for (const f of newFlags) nextFlagsMap[f] = true;
+      const curInv = snapshotSourceRef.current.inventory;
+      const isDone = Boolean(cur.entity.completedIfFlag && nextFlagsMap[cur.entity.completedIfFlag]);
+      const curNode = cur.entity.dialogue[cur.nodeIndex] ?? cur.entity.dialogue[0];
+      const curHasChoices =
+        !(isDone && cur.nodeIndex === 0) &&
+        (curNode?.choices ?? []).some((c) => choiceMatchesState(c, nextFlagsMap, curInv));
+
+      const turnsToLog: DialogueTurn[] = [];
+      if (cur.replyText) {
+        const sp = cur.replySpeaker ?? cur.entity.name;
+        turnsToLog.push({
+          role: cur.replyRole ?? detectSpeakerRole(sp, cur.entity, character),
+          speaker: sp,
+          title: cur.replySpeakerTitle,
+          text: cur.replyText,
+        });
+      } else if (cur.phase === "speech") {
+        const curText = isDone && cur.entity.afterDialogue && cur.nodeIndex === 0
+          ? cur.entity.afterDialogue
+          : (curNode?.text ?? "");
+        if (curText.trim()) {
+          const sp = curNode?.speaker ?? cur.entity.name;
+          turnsToLog.push({
+            role: detectSpeakerRole(sp, cur.entity, character),
+            speaker: sp,
+            title: curNode?.title ?? cur.entity.title,
+            text: curText,
+          });
+        }
+      }
+      turnsToLog.push({ role: "player", speaker: hero.name, text: msg });
+      pushDialogueLog(turnsToLog, cur.pendingDivider);
+
+      const returnToChoices = Boolean(
+        cur.pendingReturnToChoices ||
+        cur.phase === "choices" ||
+        (!cur.replyText && curHasChoices),
+      );
+      let nextNodeAfterReply: number | undefined;
+      if (cur.pendingNextNode !== undefined) {
+        nextNodeAfterReply = cur.pendingNextNode;
+      } else if (returnToChoices) {
+        nextNodeAfterReply = cur.nodeIndex;
+      } else {
+        const autoNext = !(isDone && cur.nodeIndex === 0)
+          ? resolveNextDialogueNodeIndex(cur.entity.dialogue, cur.nodeIndex)
+          : -1;
+        nextNodeAfterReply = autoNext >= 0 ? autoNext : undefined;
+      }
+
+      setActiveDialogue({
+        ...cur,
+        phase: "speech",
+        pendingDivider: undefined,
+        replyText: String(res.reply),
+        replySpeaker: cur.entity.name,
+        replySpeakerTitle: cur.entity.title,
+        replyRole: "npc",
+        pendingNextNode: nextNodeAfterReply,
+        pendingReturnToChoices: returnToChoices,
+        freeHistory: nextHistory,
+        pendingDepartures: deferredDepartures,
+      });
+    } finally {
+      setFreeInputBusy(false);
+    }
   }
 
   function handleExecuteMechanicAction(act: MechanicActionDef) {
     if (act.gaugeDelta) {
+      // 尊重 Agent 声明的 min / max / initial，而不是写死 0..100
+      const gaugeDefs = new Map<string, { min?: number; max?: number; initial?: number }>();
+      for (const m of Object.values(compiledMechanics)) for (const g of m.gauges ?? []) gaugeDefs.set(g.id, g);
       setGaugeValues((prev) => {
         const next = { ...prev };
         for (const [gid, delta] of Object.entries(act.gaugeDelta!)) {
-          next[gid] = Math.max(0, Math.min(100, (next[gid] ?? 50) + delta));
+          const def = gaugeDefs.get(gid);
+          const lo = def?.min ?? Number.NEGATIVE_INFINITY;
+          const hi = def?.max ?? Number.POSITIVE_INFINITY;
+          const cur = next[gid] ?? def?.initial ?? 0;
+          next[gid] = Math.max(lo, Math.min(hi, cur + delta));
         }
         return next;
       });
@@ -528,10 +1443,25 @@ export function App() {
       const it = act.giveItem;
       setInventory((prev) => (prev.some((x) => x.id === it.id) ? prev : [...prev, it]));
     }
-    if (act.setFlag) {
-      setFlags((prev) => ({ ...prev, [act.setFlag!]: true }));
+    const newFlags: string[] = [];
+    if (act.setFlag) newFlags.push(act.setFlag);
+    executeWorldEffects(act.effects, { sourceLabel: `执行机制动作「${act.name}」` }, newFlags);
+    if (newFlags.length) {
+      setFlags((prev) => {
+        const next = { ...prev };
+        for (const f of newFlags) next[f] = true;
+        return next;
+      });
     }
-    postTelemetry("forge_item", playerCoord.cx, playerCoord.cy, `执行动作 ${act.name}`);
+    postPlayerEvent({
+      type: "mechanic_action",
+      cx: playerCoord.cx,
+      cy: playerCoord.cy,
+      effects: act.effects,
+      extraFlags: newFlags,
+      summary: `执行机制动作「${act.name}」${newFlags.length ? ` [flags:${newFlags.join(",")}]` : ""}`,
+      payload: { actionId: act.id, gaugeDelta: act.gaugeDelta, flagsSet: newFlags },
+    });
     showBanner(act.logMessage);
   }
 
@@ -567,6 +1497,8 @@ export function App() {
           setUnlockedPanels((prev) => Array.from(new Set([...prev, ...Object.keys(res.compiled.panels)])));
         }
       }
+      const nextAssets = res.assets ?? res.compiled?.assets;
+      if (nextAssets) syncCustomAssets(nextAssets);
       if (res.chunk && engineRef.current) {
         engineRef.current.mountChunk(res.chunk, "ripple");
         setChunks((prev) => ({ ...prev, [chunkKey(res.chunk.cx, res.chunk.cy)]: res.chunk }));
@@ -577,7 +1509,13 @@ export function App() {
       if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
       if (mode === "create_growth" && res.panel) {
         setCustomGrowthPrompt("");
-        setDrawer(res.panel.id);
+        if (res.panel.overrideSlot === "minimap") {
+          setMapExpanded(true);
+        } else if (res.panel.overrideSlot === "quests") {
+          setDrawer("journal");
+        } else {
+          setDrawer(res.panel.id);
+        }
         showBanner(`✔ Agent 已生成并热挂载「${res.panel.title}」`);
       } else if (mode === "replan_story") {
         showBanner("✔ 总导演 Agent 已更新世界区域布局与剧本");
@@ -631,31 +1569,35 @@ export function App() {
         </div>
       )}
 
-      {/* ───────── 标题选作与 Agent 配置画面（新建游戏必须配置 API Key） ───────── */}
+      {/* ───────── 标题选作画面（简洁东方氛围，模型配置按需折叠） ───────── */}
       {inTitle && (
         <div className="title-backdrop">
-          <div className="pixel-panel title-card">
+          <div className="pixel-panel title-card" style={{ width: "min(620px, 92vw)" }}>
             <div className="title-header">
               <div>
-                <div className="title-main">東方幻想郷生長譚 ～ Living Gensokyo</div>
-                <div className="title-sub">固定起始神社 · 其余世界、规则与界面全部由 Agent 实时生成 · 零离线兜底（非商业同人）</div>
+                <div className="title-main">東方幻想郷生長譚</div>
+                <div className="title-sub">Living Gensokyo</div>
               </div>
-              <span className="tag-pill">
-                {llmCfg.hasKey ? `● Agent 已就绪 (${llmCfg.model})` : "✕ 必须配置 API Key"}
-              </span>
+              <button
+                type="button"
+                className="pixel-btn"
+                style={{ fontSize: 11.5, padding: "4px 9px" }}
+                onClick={() => setShowTitleConfig((v) => !v)}
+              >
+                {llmCfg.hasKey ? `⚙ ${llmCfg.model}` : "⚙ 配置 API Key"}
+              </button>
             </div>
 
-            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
-              <label style={{ fontSize: 14, color: "var(--gold)", fontWeight: 700 }}>参考东方原作资料：</label>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               <select
                 className="pixel-select"
-                style={{ flex: 1, minWidth: 260 }}
+                style={{ flex: 1, minWidth: 240 }}
                 value={selectedGameId}
                 onChange={(e) => setSelectedGameId((e.target as HTMLSelectElement).value)}
               >
                 {games.map((g) => (
                   <option key={g.id} value={g.id}>
-                    {`[TH${String(g.number).padStart(2, "0")} · ${g.year}] ${g.titleZh} —— ${g.incident}`}
+                    {`TH${String(g.number).padStart(2, "0")} · ${g.titleZh}（${g.incident}）`}
                   </option>
                 ))}
               </select>
@@ -665,219 +1607,351 @@ export function App() {
                   className={`pixel-btn ${character === "reimu" ? "primary" : ""}`}
                   onClick={() => setCharacter("reimu")}
                 >
-                  巫女·博丽灵梦
+                  博丽灵梦
                 </button>
                 <button
                   className={`pixel-btn ${character === "marisa" ? "primary" : ""}`}
                   onClick={() => setCharacter("marisa")}
                 >
-                  魔法使·雾雨魔理沙
+                  雾雨魔理沙
                 </button>
               </div>
             </div>
 
             {selectedGame && (
-              <div className="game-synopsis-box">
-                <div>
-                  <div style={{ fontSize: 15, fontWeight: 700, color: "var(--gold)", marginBottom: 4 }}>
-                    《{selectedGame.titleZh}》 · {selectedGame.incident}（{selectedGame.season}）
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--parchment-dim)", marginBottom: 6 }}>
+              <div style={{ padding: "10px 12px", background: "rgba(12, 8, 18, 0.65)", border: "1px solid rgba(228, 182, 92, 0.28)" }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--gold)" }}>
+                  《{selectedGame.titleZh}》 · {selectedGame.incident}
+                  <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--parchment-dim)", marginLeft: 8 }}>
                     {selectedGame.titleJa}
-                  </div>
-                  <div style={{ fontSize: 12.5, lineHeight: 1.55 }}>
-                    {selectedGame.tagline}。原作资料仅作为 Agent 创作参考，不会预先生成地图、NPC、任务或玩法面板。
-                  </div>
+                  </span>
                 </div>
-                <div style={{ borderLeft: "1px solid var(--gold-dim)", paddingLeft: 12, fontSize: 12.5, lineHeight: 1.55 }}>
-                  <div style={{ color: "var(--gold)", fontWeight: 700, marginBottom: 4 }}>
-                    ☯ 运行边界说明
-                  </div>
-                  <div>1. 种子仅固定保留起始博丽神社地形建筑与主角基础移动。</div>
-                  <div>2. 神社之外的世界布局、NPC、任务、规则与玩法 UI 全部由 Agent 实时编写与挂载。</div>
-                  <div>3. <b>无任何程序化或离线兜底</b>：新建游戏必须提供可用的 LLM API Key。</div>
+                <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--parchment)", marginTop: 4 }}>
+                  {selectedGame.tagline}
                 </div>
               </div>
             )}
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "10px 12px", border: "1px solid var(--gold-dim)", background: "rgba(18,10,28,0.65)" }}>
-              <div style={{ fontSize: 12.5, color: "var(--gold)", fontWeight: 700 }}>
-                Agent 模型配置（必填 · DeepSeek / OpenAI 兼容）
-              </div>
-              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                <input
-                  ref={apiKeyInputRef}
-                  type="password"
-                  className="pixel-input"
-                  style={{ flex: 2, minWidth: 220, fontSize: 12, padding: "6px 8px" }}
-                  placeholder={llmCfg.hasKey ? "已配置 API Key（输入新值可更新）" : "必填：sk-...（保存至本地服务端 .env）"}
-                  value={apiKeyInput}
-                  onInput={(e) => {
-                    setApiKeyInput((e.target as HTMLInputElement).value);
-                    setTitleError(null);
-                  }}
-                />
-                <input
-                  className="pixel-input"
-                  style={{ flex: 1, minWidth: 150, fontSize: 12, padding: "6px 8px" }}
-                  value={llmCfg.model}
-                  placeholder="模型名，如 deepseek-chat"
-                  onInput={(e) => setLlmCfg({ ...llmCfg, model: (e.target as HTMLInputElement).value })}
-                />
-                <button className="pixel-btn" onClick={() => void handleSaveLLMSettings(false)}>保存配置</button>
-              </div>
-              {titleError && (
-                <div style={{ fontSize: 12, color: "#ff758f", fontWeight: 700 }}>
-                  ⚠ {titleError}
+            {(!llmCfg.hasKey || showTitleConfig) && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "10px 12px", border: "1px solid var(--gold-dim)", background: "rgba(18,10,28,0.7)" }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    ref={apiKeyInputRef}
+                    type="password"
+                    className="pixel-input"
+                    style={{ flex: 2, minWidth: 200, fontSize: 12, padding: "6px 8px" }}
+                    placeholder={llmCfg.hasKey ? "已配置 API Key（留空保持不变）" : "填入 API Key（sk-...）"}
+                    value={apiKeyInput}
+                    onInput={(e) => {
+                      setApiKeyInput((e.target as HTMLInputElement).value);
+                      setTitleError(null);
+                    }}
+                  />
+                  <input
+                    className="pixel-input"
+                    style={{ flex: 1, minWidth: 130, fontSize: 12, padding: "6px 8px" }}
+                    value={llmCfg.model}
+                    placeholder="deepseek-chat"
+                    onInput={(e) => setLlmCfg({ ...llmCfg, model: (e.target as HTMLInputElement).value })}
+                  />
+                  <button className="pixel-btn" onClick={() => void handleSaveLLMSettings(false)}>保存</button>
                 </div>
-              )}
-            </div>
+                {titleError && (
+                  <div style={{ fontSize: 12, color: "#ff758f", fontWeight: 700 }}>
+                    ⚠ {titleError}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 4 }}>
               {savedCheckpoint && (
                 <button className="pixel-btn" onClick={() => void handleContinueSaved()}>
-                  继续上次存档（{savedCheckpoint.gameId.toUpperCase()} · 区块 {Math.floor(savedCheckpoint.wx / 256)},{Math.floor(savedCheckpoint.wy / 256)}）
+                  继续存档
                 </button>
               )}
               <button
                 className="pixel-btn primary"
-                style={{ fontSize: 15, padding: "9px 22px", opacity: canStartNew ? 1 : 0.6 }}
+                style={{ fontSize: 14.5, padding: "8px 22px", opacity: canStartNew ? 1 : 0.6 }}
                 onClick={() => void handleStartNewCampaign()}
               >
-                {canStartNew ? "✦ 踏入博丽神社 · 启动 Agent 创世" : "✦ 请先填入 API Key 后开始"}
+                {canStartNew ? "开始游戏" : "请先配置 API Key"}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* ───────── 游玩中系统外壳与 Agent 动态 UI 宿主 ───────── */}
+      {/* ───────── 游玩中极简像素 RPG HUD（90%+ 画面还给像素世界） ───────── */}
       {!inTitle && (
         <>
-          {/* 左上：极简位置信息（无预设罗盘、无预设任务链） */}
-          <div className="hud-top-left" style={{ maxWidth: 320 }}>
-            <div className="pixel-panel" style={{ padding: "8px 12px" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10 }}>
-                <span style={{ fontSize: 14.5, fontWeight: 700, color: "var(--gold)" }}>
-                  {curChunk?.title ?? `未生成区域 (${playerCoord.cx},${playerCoord.cy})`}
-                </span>
-                <span className="tag-pill" style={{ margin: 0, fontSize: 10.5 }}>
-                  {curChunk?.origin === "agent" ? "🤖 Agent" : "⛩ 起始种子"}
-                </span>
+          {/* 左上：无框极简地名 + 1 行当前目标（对话打开时自动退让） */}
+          {!activeDialogue && (
+            <div className="hud-top-left hud-minimal-left">
+              <div className="hud-location-name">
+                {curChunk?.title ?? curRegion?.name ?? ""}
               </div>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--parchment-dim)", marginTop: 2 }}>
-                <span>{curRegion ? curRegion.name : (curChunk?.notes ?? "")}</span>
-                <span style={{ fontFamily: "var(--font-mono)" }}>
-                  ({playerCoord.cx},{playerCoord.cy})·({playerCoord.tx},{playerCoord.ty})
-                </span>
-              </div>
+
+              <QuestTrackerCard
+                story={story}
+                dynamicQuests={combinedDynamicQuests}
+                chunks={chunks}
+                regions={regions}
+                departedEntityIds={departedEntityIds}
+                flags={flags}
+                playerCoord={playerCoord}
+                pinnedQuestId={pinnedQuestId}
+                onPinQuest={handlePinQuest}
+                compiledMechanics={compiledMechanics}
+                compiledPanels={compiledPanels}
+                onOpenJournal={(tab) => {
+                  if (tab) setJournalTab(tab);
+                  setMapExpanded(false);
+                  setDrawer("journal");
+                }}
+              />
             </div>
-          </div>
-
-          {/* 右上：Agent 动态生成的玩法面板按钮（初始 0 个） + 固定系统外壳（Agent配置 / 存档 / 日志与回滚 / 返回标题） */}
-          <div className="hud-top-right">
-            {unlockedPanels
-              .filter((pid) => Boolean(compiledPanels[pid]))
-              .map((pid) => {
-                const pDef = compiledPanels[pid];
-                return (
-                  <button
-                    key={pid}
-                    className={`pixel-btn ${drawer === pid ? "primary" : ""} ${newlyMountedPanel === pid ? "newly-mounted" : ""}`}
-                    title={`由 Agent 动态生成 (ui/${pid}.ui.ts)`}
-                    onClick={() => setDrawer(drawer === pid ? null : pid)}
-                  >
-                    {pDef.buttonLabel}
-                  </button>
-                );
-              })}
-            <button
-              className={`pixel-btn ${drawer === "settings" ? "primary" : ""}`}
-              onClick={() => setDrawer(drawer === "settings" ? null : "settings")}
-            >
-              ⚙ Agent配置
-            </button>
-            <button
-              className={`pixel-btn ${drawer === "saves" ? "primary" : ""}`}
-              onClick={() => setDrawer(drawer === "saves" ? null : "saves")}
-            >
-              💾 存档
-            </button>
-            <button
-              className={`pixel-btn ${drawer === "trace" ? "primary" : ""}`}
-              onClick={() => setDrawer(drawer === "trace" ? null : "trace")}
-            >
-              [T] 日志与回滚
-            </button>
-            <button className="pixel-btn danger" title="撤回最近一次 Agent 提交并恢复到上一个状态" onClick={() => void handleRollback()}>
-              ↺ 回滚
-            </button>
-            <button className="pixel-btn" onClick={() => setInTitle(true)}>
-              标题
-            </button>
-          </div>
-
-          {/* 靠近 Agent 生成的可交互实体时显示通用交互触发器 */}
-          {nearbyPrompt && !activeDialogue && (
-            <button
-              className="pixel-btn primary interact-prompt-pill"
-              style={{ fontSize: 14, padding: "8px 18px" }}
-              onClick={() => setActiveDialogue({ entity: nearbyPrompt.entity, chunk: nearbyPrompt.chunk, nodeIndex: 0 })}
-            >
-              ✦ 按 [E / 空格] 或点击：与「{nearbyPrompt.entity.name}」交互
-            </button>
           )}
 
-          {/* 通用实体交互宿主（仅渲染 Agent 编写的实体对话节点） */}
-          {activeDialogue && (
-            <div className="pixel-panel dialogue-modal">
-              {(() => {
-                const { entity } = activeDialogue;
-                const isDone = Boolean(entity.completedIfFlag && flags[entity.completedIfFlag]);
-                const node = entity.dialogue[activeDialogue.nodeIndex] ?? entity.dialogue[0];
-                return (
-                  <>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", borderBottom: "1px solid var(--gold-dim)", paddingBottom: 6, marginBottom: 8 }}>
-                      <div>
-                        <span style={{ fontSize: 16, fontWeight: 700, color: "var(--gold)" }}>{node?.speaker ?? entity.name}</span>
-                        {(node?.title ?? entity.title) && (
-                          <span style={{ fontSize: 12, color: "var(--parchment-dim)", marginLeft: 8 }}>
-                            —— {node?.title ?? entity.title}
-                          </span>
-                        )}
-                      </div>
-                      <button className="pixel-btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => setActiveDialogue(null)}>
-                        关闭 [Esc]
-                      </button>
-                    </div>
-                    <div style={{ fontSize: 13.5, lineHeight: 1.65, whiteSpace: "pre-line", marginBottom: 12 }}>
-                      {isDone && entity.afterDialogue ? entity.afterDialogue : node?.text}
-                    </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      {!isDone && node?.choices?.map((ch, idx) => (
-                        <button
-                          key={idx}
-                          className="pixel-btn primary"
-                          style={{ textAlign: "left", padding: "8px 12px", fontSize: 13 }}
-                          onClick={() => void handleSelectChoice(ch)}
-                        >
-                          {idx + 1}. {ch.label}
-                        </button>
-                      ))}
-                      {(isDone || !node?.choices?.length) && (
-                        <button className="pixel-btn" onClick={() => setActiveDialogue(null)}>
-                          关闭
-                        </button>
-                      )}
-                    </div>
-                  </>
+          {/* 右上：极简工具条（手账 + Agent 扩展面板 + ☰ 系统菜单）紧贴小地图左侧 */}
+          {!activeDialogue && (
+            <div className="hud-top-right hud-minimal-right">
+              <button
+                className={`hud-chip-btn ${drawer === "journal" ? "active" : ""}`}
+                title="手账 [J]"
+                onClick={() => {
+                  setMapExpanded(false);
+                  setDrawer(drawer === "journal" ? null : "journal");
+                }}
+              >
+                手账
+                {Object.keys(compiledMechanics).length > 0 && (
+                  <span className="hud-chip-dot" />
+                )}
+              </button>
+              {unlockedPanels
+                .filter((pid) => {
+                  const pDef = compiledPanels[pid];
+                  return Boolean(pDef) && !pDef.overrideSlot;
+                })
+                .map((pid) => {
+                  const pDef = compiledPanels[pid];
+                  return (
+                    <button
+                      key={pid}
+                      className={`hud-chip-btn ${drawer === pid ? "active" : ""} ${newlyMountedPanel === pid ? "newly-mounted" : ""}`}
+                      onClick={() => {
+                        setMapExpanded(false);
+                        setDrawer(drawer === pid ? null : pid);
+                      }}
+                    >
+                      {pDef.buttonLabel}
+                    </button>
+                  );
+                })}
+              <button
+                className={`hud-chip-btn ${drawer === "menu" ? "active" : ""}`}
+                title="系统菜单 [Esc]"
+                onClick={() => {
+                  setMapExpanded(false);
+                  setDrawer(drawer === "menu" ? null : "menu");
+                }}
+              >
+                ☰
+              </button>
+            </div>
+          )}
+
+          {/* 经典 RPG 双人立绘对话窗（对方说话与己方选项分离，说话侧亮起、另一侧略暗，极简输入框常驻底部） */}
+          {activeDialogue && (() => {
+            const {
+              entity,
+              phase,
+              pendingDivider,
+              replyText,
+              replySpeaker,
+              replySpeakerTitle,
+              replyRole,
+              pendingNextNode,
+              pendingReturnToChoices,
+            } = activeDialogue;
+            const isDone = Boolean(entity.completedIfFlag && flags[entity.completedIfFlag]);
+            const node = entity.dialogue[activeDialogue.nodeIndex] ?? entity.dialogue[0];
+            const displayText = replyText
+              ? replyText
+              : isDone && entity.afterDialogue && activeDialogue.nodeIndex === 0
+                ? entity.afterDialogue
+                : (node?.text ?? "");
+            const activeSpeaker = replyText ? (replySpeaker ?? entity.name) : (node?.speaker ?? entity.name);
+            const activeTitle = replyText ? replySpeakerTitle : (node?.title ?? entity.title);
+            const visibleChoices = (node?.choices ?? []).filter(choiceAvailable);
+            const hasNodeChoices =
+              !replyText && !(isDone && activeDialogue.nodeIndex === 0) && visibleChoices.length > 0;
+            const showChoices = !replyText && phase === "choices" && hasNodeChoices;
+            const autoNextNodeIndex =
+              !hasNodeChoices && !replyText && !(isDone && activeDialogue.nodeIndex === 0)
+                ? resolveNextDialogueNodeIndex(entity.dialogue, activeDialogue.nodeIndex)
+                : -1;
+            const canFreeTalk = entity.kind === "npc" || entity.kind === "boss";
+            const canAdvance = Boolean(
+              (replyText && pendingNextNode !== undefined) ||
+              (!replyText && !showChoices && (hasNodeChoices || autoNextNodeIndex >= 0)),
+            );
+            const handleAdvance = () => {
+              if (replyText && pendingNextNode !== undefined) {
+                pushDialogueLog(
+                  [{
+                    role: replyRole ?? detectSpeakerRole(activeSpeaker, entity, character),
+                    speaker: activeSpeaker,
+                    title: activeTitle,
+                    text: replyText,
+                  }],
+                  pendingDivider,
                 );
-              })()}
+                const nextPhase = pendingReturnToChoices
+                  ? "choices"
+                  : initialPhaseForNode(entity, pendingNextNode, flags, inventory);
+                setActiveDialogue({
+                  ...activeDialogue,
+                  nodeIndex: pendingNextNode,
+                  phase: nextPhase,
+                  pendingDivider: undefined,
+                  replyText: undefined,
+                  replySpeaker: undefined,
+                  replySpeakerTitle: undefined,
+                  replyRole: undefined,
+                  pendingNextNode: undefined,
+                  pendingReturnToChoices: false,
+                });
+              } else if (!replyText && !showChoices && hasNodeChoices) {
+                if (displayText.trim()) {
+                  pushDialogueLog(
+                    [{
+                      role: detectSpeakerRole(activeSpeaker, entity, character),
+                      speaker: activeSpeaker,
+                      title: activeTitle,
+                      text: displayText,
+                    }],
+                    pendingDivider,
+                  );
+                }
+                setActiveDialogue({
+                  ...activeDialogue,
+                  phase: "choices",
+                  pendingDivider: undefined,
+                });
+              } else if (!replyText && !showChoices && autoNextNodeIndex >= 0) {
+                if (displayText.trim()) {
+                  pushDialogueLog(
+                    [{
+                      role: detectSpeakerRole(activeSpeaker, entity, character),
+                      speaker: activeSpeaker,
+                      title: activeTitle,
+                      text: displayText,
+                    }],
+                    pendingDivider,
+                  );
+                }
+                const nextPhase = initialPhaseForNode(entity, autoNextNodeIndex, flags, inventory);
+                setActiveDialogue({
+                  ...activeDialogue,
+                  nodeIndex: autoNextNodeIndex,
+                  phase: nextPhase,
+                  pendingDivider: undefined,
+                  replyText: undefined,
+                  pendingNextNode: undefined,
+                  pendingReturnToChoices: false,
+                });
+              } else {
+                closeDialogue();
+              }
+            };
+            return (
+              <DialogueBox
+                character={character}
+                entity={entity}
+                speaker={activeSpeaker}
+                speakerTitle={activeTitle}
+                text={displayText}
+                speakerRoleOverride={replyText ? replyRole : undefined}
+                history={dialogueLog}
+                showHistory={showDialogueHistory}
+                choices={visibleChoices}
+                showChoices={showChoices}
+                canAdvance={canAdvance}
+                advanceLabel={replyText && pendingReturnToChoices ? "回到选项 ▸" : "继续 ▸"}
+                canFreeTalk={canFreeTalk}
+                freeInputText={freeInputText}
+                freeInputBusy={freeInputBusy}
+                customAssets={customAssets}
+                onSelectChoice={(ch) => void handleSelectChoice(ch)}
+                onAdvance={handleAdvance}
+                onClose={() => closeDialogue()}
+                onToggleHistory={() => setShowDialogueHistory((v) => !v)}
+                onFreeInputChange={setFreeInputText}
+                onSendFreeInput={() => void handleSendFreeDialogue()}
+              />
+            );
+          })()}
+
+          {/* 预置且可覆写的幻想乡手账抽屉（按 J 或点击任务卡打开） */}
+          {drawer === "journal" && (
+            <GensokyoJournalDrawer
+              story={story}
+              dynamicQuests={combinedDynamicQuests}
+              flags={flags}
+              playerCoord={playerCoord}
+              pinnedQuestId={pinnedQuestId}
+              onPinQuest={handlePinQuest}
+              inventory={inventory}
+              clues={clues}
+              dialogueLog={dialogueLog}
+              compiledMechanics={compiledMechanics}
+              compiledPanels={compiledPanels}
+              gaugeValues={gaugeValues}
+              activeTab={journalTab}
+              onChangeTab={setJournalTab}
+              onClose={() => setDrawer(null)}
+              onExecuteMechanicAction={handleExecuteMechanicAction}
+              onOpenSource={(filePath) => {
+                setDrawer("trace");
+                void handleOpenRepoFile(filePath);
+              }}
+            />
+          )}
+
+          {/* 经典 RPG 系统菜单（Esc 或点击 ☰ 打开，收纳全部系统/开发选项） */}
+          {drawer === "menu" && (
+            <div className="pixel-panel sys-menu-drawer">
+              <div className="sys-menu-title">系统菜单</div>
+              <button className="sys-menu-item" onClick={() => setDrawer(null)}>继续游戏</button>
+              <button className="sys-menu-item" onClick={() => { setMapExpanded(false); setDrawer("journal"); }}>
+                幻想乡手账 <span className="sys-menu-key">J</span>
+              </button>
+              <button className="sys-menu-item" onClick={() => { setDrawer(null); setMapExpanded(true); }}>
+                世界大地图 <span className="sys-menu-key">M</span>
+              </button>
+              <div className="sys-menu-sep" />
+              <button className="sys-menu-item" onClick={() => setDrawer("saves")}>存档管理</button>
+              <button className="sys-menu-item" onClick={() => setDrawer("settings")}>Agent 配置与画面</button>
+              <button className="sys-menu-item" onClick={() => setDrawer("trace")}>
+                造物日志与回滚 <span className="sys-menu-key">T</span>
+              </button>
+              <button className="sys-menu-item danger" onClick={() => { setDrawer(null); void handleRollback(); }}>
+                ↺ 撤回最近一次 Agent 变更
+              </button>
+              <button className="sys-menu-item" onClick={() => setShowDebugHud((v) => !v)}>
+                调试信息栏（瓦片 / 日志）<span className="sys-menu-key">{showDebugHud ? "开" : "关"}</span>
+              </button>
+              <div className="sys-menu-sep" />
+              <button className="sys-menu-item" onClick={() => { setDrawer(null); setInTitle(true); }}>
+                返回标题画面
+              </button>
             </div>
           )}
 
           {/* 右侧通用动态面板宿主（仅渲染由 Agent 编写并通过 QuickJS 沙箱编译的 ui/*.ui.ts） */}
-          {drawer && !["trace", "settings", "saves"].includes(drawer) && compiledPanels[drawer] && (() => {
+          {drawer && !["trace", "settings", "saves", "journal", "menu"].includes(drawer) && compiledPanels[drawer] && (() => {
             const pDef = compiledPanels[drawer];
             const mechId = pDef.mechanicId ?? drawer;
             const mDef = compiledMechanics[mechId];
@@ -992,11 +2066,13 @@ export function App() {
                       </div>
                     );
                   }
-                  if (sec.kind === "quest_radar" && story?.questChain?.length) {
+                  if (sec.kind === "quest_radar" && allQuestSteps.length) {
+                    const { active, completed } = partitionVisibleQuests(allQuestSteps, flags);
+                    const visible = [...active, ...completed];
                     return (
                       <div key={sIdx} style={{ marginBottom: 10 }}>
                         <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>{sec.title ?? "探索目标"}：</div>
-                        {story.questChain.map((q) => (
+                        {visible.map((q) => (
                           <div key={q.id} className={`trace-item ${flags[q.completeFlag] ? "ok" : "run"}`}>
                             <div style={{ display: "flex", justifyContent: "space-between" }}>
                               <b>{q.targetName} ({q.targetChunk[0]},{q.targetChunk[1]})</b>
@@ -1052,7 +2128,7 @@ export function App() {
               <div style={{ fontSize: 12, color: "var(--gold)", marginBottom: 4 }}>世界仓库源码文件：</div>
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 8 }}>
                 {repoFiles
-                  .filter((f) => f === "AGENTS.md" || f === "SEED_SCOPE.md" || f.startsWith("bible/") || f.startsWith("map/") || f.startsWith("mechanics/") || f.startsWith("ui/"))
+                  .filter((f) => f === "AGENTS.md" || f === "SEED_SCOPE.md" || f.startsWith("bible/") || f.startsWith("map/") || f.startsWith("mechanics/") || f.startsWith("ui/") || f.startsWith("assets/"))
                   .map((f) => (
                     <button key={f} className="pixel-btn" style={{ fontSize: 11, padding: "3px 7px" }} onClick={() => void handleOpenRepoFile(f)}>
                       {f}
@@ -1196,28 +2272,56 @@ export function App() {
             </div>
           )}
 
-          {/* 底部极简基础状态栏 */}
-          <div className="hud-bottom-bar">
-            <div className="pixel-panel" style={{ padding: "5px 10px", fontSize: 12 }}>
-              移动：<b>WASD / 方向键</b>（<b>Shift</b> 疾跑 / 鼠标点击行走）
+          {/* 右上角常驻极简小地图（对话时柔和半透、绝不消失）与展开式大地图 */}
+          <Minimap
+            chunks={chunks}
+            generatingChunkKeys={generatingChunkKeys}
+            regions={regions}
+            playerCoord={playerCoord}
+            activeQuestStep={activeQuestStep}
+            activeQuests={activeVisibleQuests}
+            onPinQuest={handlePinQuest}
+            compiledPanels={compiledPanels}
+            compiledMechanics={compiledMechanics}
+            customAssets={customAssets}
+            flags={flags}
+            departedEntityIds={departedEntityIds}
+            castRelocations={castRelocations}
+            inventory={inventory}
+            clues={clues}
+            gaugeValues={gaugeValues}
+            story={story}
+            expanded={mapExpanded}
+            dimCorner={Boolean(activeDialogue)}
+            onToggleExpanded={() => setMapExpanded((v) => !v)}
+            onCloseExpanded={() => setMapExpanded(false)}
+            onOpenSource={(filePath) => {
+              setDrawer("trace");
+              void handleOpenRepoFile(filePath);
+            }}
+            onExecuteMechanicAction={handleExecuteMechanicAction}
+          />
+
+          {/* 底部默认完全留空；仅在系统菜单中主动开启调试栏时才显示瓦片与日志 */}
+          {showDebugHud && !activeDialogue && (
+            <div className="hud-bottom-bar">
+              {inspectInfo && inspectInfo.chunk && (
+                <div className="pixel-panel" style={{ padding: "4px 8px", fontSize: 11 }}>
+                  ({playerCoord.cx},{playerCoord.cy})·({inspectInfo.wx},{inspectInfo.wy})：
+                  {TILE_BY_ID[inspectInfo.groundId ?? ""]?.name ?? inspectInfo.groundId}
+                  {inspectInfo.overlayId ? ` · ${TILE_BY_ID[inspectInfo.overlayId]?.name ?? inspectInfo.overlayId}` : ""}
+                  {inspectInfo.structureId ? ` · ${PREFAB_BY_ID[inspectInfo.structureId]?.name ?? customAssets[inspectInfo.structureId]?.name ?? inspectInfo.structureId}` : ""}
+                  {" · "}{inspectInfo.passable ? "可通行" : "阻挡"}
+                </div>
+              )}
+
+              {lastTrace && (
+                <div className="pixel-panel" style={{ padding: "4px 8px", fontSize: 11, fontFamily: "var(--font-mono)", maxWidth: 420 }}>
+                  [{lastTrace.agent}] {lastTrace.action}: {lastTrace.detail.slice(0, 56)}
+                </div>
+              )}
             </div>
-
-            {inspectInfo && inspectInfo.chunk && (
-              <div className="pixel-panel" style={{ padding: "5px 10px", fontSize: 12 }}>
-                ({inspectInfo.wx},{inspectInfo.wy})：
-                {TILE_BY_ID[inspectInfo.groundId ?? ""]?.name ?? inspectInfo.groundId}
-                {inspectInfo.overlayId ? ` · ${TILE_BY_ID[inspectInfo.overlayId]?.name ?? inspectInfo.overlayId}` : ""}
-                {inspectInfo.structureId ? ` · ${PREFAB_BY_ID[inspectInfo.structureId]?.name ?? inspectInfo.structureId}` : ""}
-                {" · "}{inspectInfo.passable ? "可通行" : "阻挡"}
-              </div>
-            )}
-
-            {lastTrace && (
-              <div className="pixel-panel" style={{ padding: "5px 10px", fontSize: 11.5, fontFamily: "var(--font-mono)", maxWidth: 420 }}>
-                [{lastTrace.agent}] {lastTrace.action}: {lastTrace.detail.slice(0, 56)}
-              </div>
-            )}
-          </div>
+          )}
         </>
       )}
     </div>

@@ -16,6 +16,13 @@ const LS_BOOT_KEY = "gsk.boot.v1";
 
 import { ClueDef, DynamicPanelId, ItemDef, MechanicId } from "../shared/world/types";
 
+export interface SavedDialogueTurn {
+  role: "player" | "npc" | "narration" | "divider";
+  speaker: string;
+  title?: string;
+  text: string;
+}
+
 export interface PlayerCheckpoint {
   gameId: string;
   /** 世界像素坐标（1 格 = 16px） */
@@ -33,6 +40,7 @@ export interface PlayerCheckpoint {
   clues?: ClueDef[];
   unlockedMechanics?: MechanicId[];
   unlockedPanels?: DynamicPanelId[];
+  dialogueLog?: SavedDialogueTurn[];
 }
 
 export interface JournalEntry {

@@ -21,14 +21,14 @@ export interface PrefabDef {
 
 export const PREFABS: PrefabDef[] = [
   {
-    id: "torii", name: "鸟居", w: 3, h: 1, overhang: 2,
-    collision: ["X.X"], tags: ["shrine"],
-    hint: "参道入口。中间一格可通行，两侧是柱子。前后最好是石板路或碎石。",
+    id: "torii", name: "鸟居", w: 4, h: 1, overhang: 2,
+    collision: ["X..X"], tags: ["shrine"],
+    hint: "参道入口。中间两格可通行，两侧是柱子。前后最好是双格石板路或碎石。",
   },
   {
-    id: "shrine_hall", name: "神社拜殿", w: 5, h: 3, overhang: 2,
-    collision: ["XXXXX", "XXXXX", "XX.XX"], tags: ["shrine"],
-    hint: "神社主殿。底边中间是台阶入口（可走到门前），前方 2~3 格请留出碎石/石板空地，赛钱箱放在门前。",
+    id: "shrine_hall", name: "神社拜殿", w: 6, h: 3, overhang: 2,
+    collision: ["XXXXXX", "XXXXXX", "XX..XX"], tags: ["shrine"],
+    hint: "神社主殿。底边中间两格是台阶入口（可走到门前），前方 2~3 格请留出碎石/石板空地，赛钱箱放在门前。",
   },
   {
     id: "offering_box", name: "赛钱箱", w: 2, h: 1, overhang: 0,
@@ -79,6 +79,51 @@ export const PREFABS: PrefabDef[] = [
     id: "pagoda_lantern", name: "灯笼架", w: 1, h: 1, overhang: 1,
     collision: ["X"], tags: ["village", "festival"],
     hint: "挂着红灯笼的木架，烘托祭典/夜市气氛。",
+  },
+  {
+    id: "scarlet_tower", name: "红魔馆钟楼", w: 5, h: 3, overhang: 3,
+    collision: ["XXXXX", "XXXXX", "XX.XX"], tags: ["mansion", "landmark"],
+    hint: "红魔馆哥特式红砖钟楼立面，底边中央有敞开的拱门入口，适合作为红魔馆/洋馆核心地标。",
+  },
+  {
+    id: "garden_fountain", name: "庭园喷泉", w: 3, h: 2, overhang: 1,
+    collision: ["XXX", "XXX"], tags: ["mansion", "village", "landmark"],
+    hint: "西洋庭园或广场中央的石雕喷泉，清澈水柱与花瓣点缀。",
+  },
+  {
+    id: "lake_pavilion", name: "湖畔栈桥亭", w: 4, h: 2, overhang: 2,
+    collision: ["X..X", "...."], tags: ["lake", "landmark"],
+    hint: "临水木制栈桥凉亭，可建在岸边或浅水上，中央敞开可穿行观湖。",
+  },
+  {
+    id: "witch_cottage", name: "魔法使尖顶屋", w: 4, h: 3, overhang: 2,
+    collision: ["XXXX", "XXXX", "X.XX"], tags: ["magic_forest", "forest", "landmark"],
+    hint: "魔法森林里的歪尖顶魔法使木屋，底边左二格为门，适合作为雾雨魔法店或林间隐居处。",
+  },
+  {
+    id: "suzunaan_shop", name: "铃奈庵贷本屋", w: 5, h: 3, overhang: 2,
+    collision: ["XXXXX", "XXXXX", "XX.XX"], tags: ["village", "landmark"],
+    hint: "人间之里风格的大型木造书店/铺面，挂有靛蓝暖帘与招牌，底边中央为入口。",
+  },
+  {
+    id: "dragon_statue", name: "龙神石像台", w: 3, h: 2, overhang: 2,
+    collision: ["XXX", "XXX"], tags: ["village", "shrine", "landmark"],
+    hint: "矗立在石阶台座上的幻想乡龙神雕像，适合作为人间之里广场或古老遗迹中心地标。",
+  },
+  {
+    id: "torii_corridor", name: "千本鸟居廊", w: 3, h: 3, overhang: 2,
+    collision: ["X.X", "X.X", "X.X"], tags: ["shrine", "mountain", "landmark"],
+    hint: "连续三座朱红鸟居组成的参道连廊，中间整列可通行，极富东方神社与妖怪山入口仪式感。",
+  },
+  {
+    id: "bamboo_arch", name: "竹林灯火牌坊", w: 4, h: 2, overhang: 2,
+    collision: ["X..X", "X..X"], tags: ["bamboo_forest", "landmark"],
+    hint: "永远亭/迷途竹林风格的月纹木牌坊，挂着暖色纸灯笼，中间两格可通行。",
+  },
+  {
+    id: "ice_shrine_crystal", name: "妖精冰晶阵", w: 3, h: 2, overhang: 1,
+    collision: ["...", ".X."], tags: ["lake", "snowfield", "landmark"],
+    hint: "雾之湖或雪原上的巨大棱面冰晶簇与冰纹阵，只有正中底座阻挡，四周可绕行。",
   },
 ];
 
