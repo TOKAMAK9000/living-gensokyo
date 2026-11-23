@@ -52,6 +52,7 @@ export interface ActiveOverworldEnemy {
   dashVx: number;
   dashVy: number;
   aggroed: boolean;
+  leashing: boolean;
   defeated: boolean;
 }
 
@@ -139,6 +140,13 @@ export interface OverworldCombatCallbacks {
   onEnemyDefeated?: (entity: WorldEntity, chunk: ChunkData) => void;
   onPlayerDamaged?: (damage: number, hpLeft: number) => void;
   onPlayerDowned?: () => void;
+}
+
+export const SHRINE_CHUNK_PX = CHUNK_SIZE * 16;
+
+/** 博丽神社起始区块 (0,0) 安全区判定（0 <= wx < 256 && 0 <= wy < 256） */
+export function isInShrineSafeZone(wx: number, wy: number): boolean {
+  return wx >= 0 && wx < SHRINE_CHUNK_PX && wy >= 0 && wy < SHRINE_CHUNK_PX;
 }
 
 /** 判断一个世界实体是否属于大地图即时战斗敌机（仅认 Agent 显式声明，零兜底生成） */
@@ -229,6 +237,8 @@ export class OverworldCombatEngine {
   ): void {
     const activeIds = new Set<string>();
     for (const [ck, chunk] of chunks.entries()) {
+      // 博丽神社起始区块 (0,0) 为和平安全区，不刷出敌对战斗单位
+      if (chunk.cx === 0 && chunk.cy === 0) continue;
       for (const ent of chunk.entities ?? []) {
         if (!isOverworldCombatEnemy(ent)) continue;
         const combatCfg = (ent as WorldEntity & { combat?: OverworldEnemyConfig }).combat;
@@ -281,6 +291,7 @@ export class OverworldCombatEngine {
           dashVx: 0,
           dashVy: 0,
           aggroed: false,
+          leashing: false,
           defeated: false,
         });
       }
@@ -641,8 +652,13 @@ export class OverworldCombatEngine {
     }
     this.meleeSwings = liveSwings;
 
-    // 3) 敌机巡逻、索敌、移动与开火
+    // 3) 敌机巡逻、索敌、移动、安全区隔离与脱战回巢（R2-2）
+    const playerInShrine = playerState.inShrine || isInShrineSafeZone(playerState.wx, playerState.wy);
     const canEnemyStand = (x: number, y: number) =>
+      !isInShrineSafeZone(x - 4, y - 2) &&
+      !isInShrineSafeZone(x + 4, y - 2) &&
+      !isInShrineSafeZone(x - 4, y + 2) &&
+      !isInShrineSafeZone(x + 4, y + 2) &&
       callbacks.isWorldPassable(x - 4, y - 2) &&
       callbacks.isWorldPassable(x + 4, y - 2) &&
       callbacks.isWorldPassable(x - 4, y + 2) &&
@@ -654,9 +670,30 @@ export class OverworldCombatEngine {
       const dxToPlayer = playerState.wx - enemy.wx;
       const dyToPlayer = playerState.wy - enemy.wy;
       const distToPlayer = Math.hypot(dxToPlayer, dyToPlayer);
+      const dxHome = enemy.homeWx - enemy.wx;
+      const dyHome = enemy.homeWy - enemy.wy;
+      const distFromHome = Math.hypot(dxHome, dyHome);
+      const leashRadiusPx = Math.max(enemy.aggroRadiusPx * 1.5, 192);
 
-      if (distToPlayer <= enemy.aggroRadiusPx) enemy.aggroed = true;
-      else if (distToPlayer > enemy.aggroRadiusPx * 1.45) enemy.aggroed = false;
+      // 玩家在神社安全区内，或敌机被拉离巢穴过远时强制脱战并平滑回巢
+      if (playerInShrine) {
+        enemy.aggroed = false;
+        if (distFromHome > enemy.patrolRadiusPx) {
+          enemy.leashing = true;
+        }
+      } else if (distFromHome > leashRadiusPx) {
+        enemy.aggroed = false;
+        enemy.leashing = true;
+      }
+
+      if (enemy.leashing) {
+        if (distFromHome <= Math.max(12, enemy.patrolRadiusPx * 0.65)) {
+          enemy.leashing = false;
+        }
+      } else if (!playerInShrine) {
+        if (distToPlayer <= enemy.aggroRadiusPx) enemy.aggroed = true;
+        else if (distToPlayer > enemy.aggroRadiusPx * 1.45) enemy.aggroed = false;
+      }
       if (enemy.aggroed) anyAggro = true;
 
       let mvx = 0;
@@ -664,10 +701,16 @@ export class OverworldCombatEngine {
       if (now < enemy.knockbackUntil) {
         mvx = enemy.knockbackVx;
         mvy = enemy.knockbackVy;
-      } else if (now < enemy.dashUntil) {
+      } else if (enemy.leashing) {
+        const returnSpeed = enemy.speed * 1.15;
+        if (distFromHome > 1) {
+          mvx = (dxHome / distFromHome) * returnSpeed;
+          mvy = (dyHome / distFromHome) * returnSpeed;
+        }
+      } else if (now < enemy.dashUntil && !playerInShrine) {
         mvx = enemy.dashVx;
         mvy = enemy.dashVy;
-      } else if (enemy.aggroed) {
+      } else if (enemy.aggroed && !playerInShrine) {
         const preferredDist = enemy.pattern === "dash" ? 26 : 58;
         if (distToPlayer > preferredDist + 10) {
           mvx = (dxToPlayer / Math.max(1, distToPlayer)) * enemy.speed;
@@ -702,15 +745,15 @@ export class OverworldCombatEngine {
       enemy.vx = mvx;
       enemy.vy = mvy;
 
-      // 敌机发射弹幕
-      if (enemy.aggroed && now >= enemy.nextFireAt) {
+      // 敌机发射弹幕（玩家位于 (0,0) 安全区或敌机回巢期间绝不开火）
+      if (enemy.aggroed && !enemy.leashing && !playerInShrine && now >= enemy.nextFireAt) {
         const interval = enemy.pattern === "spiral" ? Math.max(340, enemy.fireIntervalMs * 0.42) : enemy.fireIntervalMs;
         enemy.nextFireAt = now + interval;
         this.fireEnemyPattern(enemy, playerState.wx, playerState.wy, now);
       }
 
       // 贴身接触判定
-      if (distToPlayer <= 11 && now >= this.invulnUntil) {
+      if (!playerInShrine && distToPlayer <= 11 && now >= this.invulnUntil) {
         this.damagePlayer(Math.max(6, Math.round(enemy.damage * 0.8)), playerState.wx, playerState.wy, now, callbacks);
       }
     }
@@ -736,6 +779,12 @@ export class OverworldCombatEngine {
 
       proj.wx += proj.vx * dt;
       proj.wy += proj.vy * dt;
+
+      // 敌方弹幕撞上博丽神社 (0,0) 大结界边界时自动消散，绝不越界伤人
+      if (proj.owner === "enemy" && isInShrineSafeZone(proj.wx, proj.wy)) {
+        this.spawnParticles(proj.wx, proj.wy, "#ffe6a3", 3, 40, now, 180);
+        continue;
+      }
 
       if (!projPassable(proj.wx, proj.wy)) {
         this.spawnParticles(proj.wx, proj.wy, proj.color, 3, 45, now, 180);

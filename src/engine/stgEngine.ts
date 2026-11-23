@@ -187,6 +187,13 @@ function resolvePatternKind(p: StgPatternInput): StgPatternKind {
   return allowed.includes(raw) ? raw : "ring";
 }
 
+/** 严格尊重显式布尔值 `phase.isSpellCard`，仅在未定义时才按 `phase.name` 推断（R2-4） */
+export function isPhaseSpellCard(phase: StgPhaseInput | undefined): boolean {
+  if (!phase) return false;
+  if (typeof phase.isSpellCard === "boolean") return phase.isSpellCard;
+  return Boolean(phase.name);
+}
+
 function pointToSegmentDist(
   px: number,
   py: number,
@@ -334,7 +341,7 @@ export class StgEngine {
     this.bossTargetY = 104;
     this.bossMoveTimer = 0.6;
 
-    const isSpell = Boolean(phase.isSpellCard || phase.name);
+    const isSpell = isPhaseSpellCard(phase);
     if (isSpell && phase.name) {
       this.spellCutInTitle = phase.name;
       this.spellCutInTimer = 2.1;
@@ -375,8 +382,8 @@ export class StgEngine {
     const cleared = this.convertEnemyBulletsToStars(150);
     this.spawnParticles(this.playerX, this.playerY, this.character === "reimu" ? "#ff7799" : "#ffe46b", 26, 170, 0.75);
 
-    // 立即爆发一段重击，剩余伤害在符卡持续期间平滑结算
-    this.applyBossDamage(Math.min(Math.max(45, this.bossMaxHp * 0.14), 120));
+    // 立即爆发一段重击，剩余伤害在符卡持续期间平滑结算（平衡在单阶段 ~15%-22% 血量，避免一颗炸弹直接秒杀阶段）
+    this.applyBossDamage(Math.min(Math.max(18, this.bossMaxHp * 0.08), 55));
     this.score += cleared * 100;
     return true;
   }
@@ -455,9 +462,9 @@ export class StgEngine {
         this.convertEnemyBulletsToStars(100);
       }
       this.bombDamageTick += dt;
-      if (this.bombDamageTick >= 0.14) {
-        this.bombDamageTick -= 0.14;
-        this.applyBossDamage(12);
+      if (this.bombDamageTick >= 0.18) {
+        this.bombDamageTick -= 0.18;
+        this.applyBossDamage(5);
       }
     }
 
@@ -478,7 +485,7 @@ export class StgEngine {
     // 6) 阶段切换判定（击破或计时归零）
     if (this.bossHp <= 0 || this.phaseTimeLeft <= 0) {
       const phase = this.encounter.phases[this.phaseIndex];
-      const captured = Boolean(phase?.isSpellCard && this.bossHp <= 0 && this.phaseClean);
+      const captured = Boolean(isPhaseSpellCard(phase) && this.bossHp <= 0 && this.phaseClean);
       if (captured) {
         this.spellCardsCaptured += 1;
         this.score += 25000;
@@ -507,7 +514,7 @@ export class StgEngine {
     const pwrBonus = 1 + Math.floor(this.power) * 0.12;
 
     if (this.character === "reimu") {
-      this.shotCooldown = 0.085;
+      this.shotCooldown = 0.11;
       // 前方封魔针
       const needleOffsets = focused ? [-5, 5] : [-8, 8];
       for (const ox of needleOffsets) {
@@ -522,7 +529,7 @@ export class StgEngine {
           ax: 0,
           ay: 0,
           radius: 4.5,
-          damage: (focused ? 6.2 : 4.8) * pwrBonus,
+          damage: (focused ? 1.35 : 1.05) * pwrBonus,
           color: "#ff5c72",
           coreColor: "#fff4f6",
           angle: -Math.PI / 2,
@@ -533,12 +540,12 @@ export class StgEngine {
       // 追踪灵符（低速聚焦时收束为高伤直线连射，高速散射时宽幅追踪）
       const amuletSpecs = focused
         ? [
-            { ox: -11, vx: -18, vy: -480, dmg: 4.5, homing: false },
-            { ox: 11, vx: 18, vy: -480, dmg: 4.5, homing: false },
+            { ox: -11, vx: -18, vy: -480, dmg: 0.95, homing: false },
+            { ox: 11, vx: 18, vy: -480, dmg: 0.95, homing: false },
           ]
         : [
-            { ox: -16, vx: -95, vy: -390, dmg: 3.4, homing: true },
-            { ox: 16, vx: 95, vy: -390, dmg: 3.4, homing: true },
+            { ox: -16, vx: -95, vy: -390, dmg: 0.75, homing: true },
+            { ox: 16, vx: 95, vy: -390, dmg: 0.75, homing: true },
           ];
       for (const s of amuletSpecs) {
         this.bullets.push({
@@ -562,7 +569,7 @@ export class StgEngine {
         });
       }
     } else {
-      this.shotCooldown = 0.075;
+      this.shotCooldown = 0.1;
       if (focused) {
         // 魔理沙聚焦：集中双束魔导导弹 + 中央星弹
         const offsets = [-9, 0, 9];
@@ -578,7 +585,7 @@ export class StgEngine {
             ax: 0,
             ay: -240,
             radius: 5.2,
-            damage: (ox === 0 ? 5.8 : 6.4) * pwrBonus,
+            damage: 1.5 * pwrBonus,
             color: ox === 0 ? "#ffe36e" : "#7ee8fa",
             coreColor: "#ffffff",
             angle: -Math.PI / 2,
@@ -602,7 +609,7 @@ export class StgEngine {
             ax: 0,
             ay: 0,
             radius: 4.8,
-            damage: 3.3 * pwrBonus,
+            damage: 0.72 * pwrBonus,
             color: "#ffe36e",
             coreColor: "#fffde8",
             angle: ang,
@@ -1058,7 +1065,7 @@ export class StgEngine {
       phaseIndex: this.phaseIndex,
       phaseCount: this.encounter.phases.length,
       phaseName: phase?.name ?? "",
-      isSpellCard: Boolean(phase?.isSpellCard || phase?.name),
+      isSpellCard: isPhaseSpellCard(phase),
       spellCutInActive: this.spellCutInTimer > 0,
       bossHp: Math.round(this.bossHp * 10) / 10,
       bossMaxHp: this.bossMaxHp,
@@ -1086,7 +1093,7 @@ export class StgEngine {
   }
 
   public getResult(): StgBattleResult {
-    const totalSpellCards = this.encounter.phases.filter((p) => p.isSpellCard || p.name).length;
+    const totalSpellCards = this.encounter.phases.filter((p) => isPhaseSpellCard(p)).length;
     return {
       encounterId: this.encounter.id,
       bossName: this.encounter.bossName,
@@ -1147,7 +1154,7 @@ export class StgEngine {
     }
 
     // 2) Boss 背后魔法阵（符卡期间明亮旋转）
-    const isSpell = Boolean(this.encounter.phases[this.phaseIndex]?.isSpellCard);
+    const isSpell = isPhaseSpellCard(this.encounter.phases[this.phaseIndex]);
     ctx.save();
     ctx.translate(this.bossX, this.bossY);
     ctx.rotate(this.elapsedSec * (isSpell ? 0.9 : 0.35));
