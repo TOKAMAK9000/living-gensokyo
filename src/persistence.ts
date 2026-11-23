@@ -30,6 +30,12 @@ export interface SavedDialogueTurn {
   text: string;
 }
 
+export interface QuestProvenanceRecord {
+  sourceNpcId?: string;
+  sourceNpcName?: string;
+  discoveredVia?: "npc_dialogue" | "rendezvous";
+}
+
 export interface PlayerCheckpoint {
   gameId: string;
   /** 世界像素坐标（1 格 = 16px） */
@@ -50,6 +56,8 @@ export interface PlayerCheckpoint {
   dialogueLog?: SavedDialogueTurn[];
   /** BotW 式 NPC 触发任务发现列表（A-5 / B-2） */
   discoveredQuestIds?: string[];
+  /** 任务委托人/来源 NPC 记录（R4-3 / A-5） */
+  questProvenance?: Record<string, QuestProvenanceRecord>;
   /** 已离场实体 ID，读档后不再复活（A-5） */
   departedEntityIds?: string[];
   /** 跨区块 NPC 约定去向（A-5） */
