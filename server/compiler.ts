@@ -14,11 +14,11 @@ import { evalWorldModule } from "./sandbox";
 import { WorkingTree } from "./repo";
 import { resolveDestinationChunk } from "./worldRuntime";
 import {
-  CHUNK_SIZE, ChunkData, CustomAssetDef, Diagnostic, Dir, DIR_DELTA, DIR_NAME, MechanicDef,
+  CHUNK_SIZE, ChunkData, CustomAssetDef, Diagnostic, Dir, DIR_DELTA, DIR_NAME, EncounterDef, MechanicDef,
   RegionsData, StoryData, UIPanelDef, chunkKey, formatDiagnostic,
 } from "../shared/world/types";
 import {
-  compileAndValidateChunk, isTilePassableInChunk, validateCustomAsset, validateMechanic,
+  compileAndValidateChunk, isTilePassableInChunk, validateCustomAsset, validateEncounter, validateMechanic,
   validateRegions, validateStory, validateUIPanel,
 } from "../shared/world/validator";
 
@@ -29,6 +29,7 @@ export interface CompiledWorld {
   mechanics?: Record<string, MechanicDef>;
   panels?: Record<string, UIPanelDef>;
   assets?: Record<string, CustomAssetDef>;
+  encounters?: Record<string, EncounterDef>;
 }
 
 /**
@@ -63,6 +64,10 @@ export function mergeCompiledWorld(
     assets: {
       ...(current.assets ?? {}),
       ...(incoming.assets ?? {}),
+    },
+    encounters: {
+      ...(current.encounters ?? {}),
+      ...(incoming.encounters ?? {}),
     },
   };
 }

@@ -23,6 +23,64 @@ export interface ClueDef {
 export type DynamicPanelId = string;
 export type MechanicId = string;
 
+export type OverworldEnemyPattern = "aimed" | "ring" | "spread" | "spiral" | "dash";
+
+export interface OverworldEnemyCombatDef {
+  hp: number;
+  speed: number;
+  aggroRadius: number;
+  patrolRadius: number;
+  pattern: OverworldEnemyPattern;
+  fireIntervalMs: number;
+  bulletSpeed: number;
+  bulletColor: string;
+  damage: number;
+  defeatFlag?: string;
+  dropItem?: ItemDef;
+}
+
+export type DanmakuPatternType = "ring" | "spiral" | "aimed" | "fan" | "laser" | "rain" | "burst" | "freeze";
+
+export interface DanmakuPatternDef {
+  type: DanmakuPatternType;
+  count?: number;
+  intervalMs?: number;
+  speed?: number;
+  color?: string;
+  bulletShape?: "orb" | "rice" | "needle" | "star" | "amulet" | "laser";
+  bulletRadius?: number;
+  spreadAngle?: number;
+  spinSpeed?: number;
+  layers?: number;
+  delayMs?: number;
+}
+
+export interface SpellCardPhaseDef {
+  name?: string;
+  isSpellCard: boolean;
+  hp: number;
+  durationSec: number;
+  patterns: DanmakuPatternDef[];
+  moveStyle?: "hover" | "patrol" | "figure8" | "teleport" | "chase" | "center";
+  customWaveCode?: string;
+}
+
+export interface EncounterDef {
+  id: string;
+  bossName: string;
+  bossTitle?: string;
+  bossAppearance?: WorldEntity["appearance"];
+  arenaTheme?: string;
+  phases: SpellCardPhaseDef[];
+  victoryFlag: string;
+  victoryItems?: ItemDef[];
+  victoryClues?: ClueDef[];
+  onVictoryBanner?: string;
+  origin?: "agent" | "seed";
+}
+
+export function defineEncounter(def: EncounterDef): EncounterDef;
+
 export type WorldEffect =
   | { type: "set_flag"; flag: string; value?: boolean }
   | { type: "entity_leave"; entityId?: string; message?: string; direction?: Dir }
@@ -47,7 +105,17 @@ export type WorldEffect =
   | { type: "give_item"; item: ItemDef }
   | { type: "add_clue"; clue: ClueDef }
   | { type: "unlock_mechanic"; mechanicId: string; panelId?: string; hint?: string }
-  | { type: "banner"; text: string };
+  | { type: "banner"; text: string }
+  | {
+      type: "start_battle";
+      encounterId?: string;
+      bossName?: string;
+      bossTitle?: string;
+      bossAppearance?: WorldEntity["appearance"];
+      victoryFlag?: string;
+      phases?: SpellCardPhaseDef[];
+      onVictoryBanner?: string;
+    };
 
 export interface DialogueChoice {
   label: string;
@@ -74,14 +142,20 @@ export interface DialogueNode {
   speaker: string;
   title?: string;
   text: string;
+  /** 可选：进入/推进该节点时自动执行的标记、道具、线索与世界效果 */
+  setFlag?: string;
+  giveItem?: ItemDef;
+  addClue?: ClueDef;
+  effects?: WorldEffect[];
   choices?: DialogueChoice[];
+  nextNode?: number | string | null;
 }
 
 export interface WorldEntity {
   id: string;
   /** 可选：跨区块角色规范标识（如 "marisa"），用于人物迁移追踪 */
   actorId?: string;
-  kind: "npc" | "boss" | "clue" | "treasure" | "shrine_spot";
+  kind: "npc" | "boss" | "enemy" | "clue" | "treasure" | "shrine_spot";
   name: string;
   title?: string;
   /** 区块内格坐标 0..15 */
@@ -99,6 +173,10 @@ export interface WorldEntity {
     accent: string;
     hat?: "ribbon" | "witch" | "beret" | "crown" | "maid" | "wings" | "none";
   };
+  /** 可选：大地图即时动作战斗敌人的行为与弹幕参数（kind: "enemy"） */
+  combat?: OverworldEnemyCombatDef;
+  /** 可选：关联的垂直 STG Boss 战剧本 id（对应 encounters/<id>.encounter.ts） */
+  encounterId?: string;
   /** 可选：仅当该 flag 为 true 时出现 */
   appearIfFlag?: string;
   /** 可选：当该 flag 达成后离场/消失（人物离开、物品拾走、异象散去） */
@@ -215,6 +293,9 @@ export interface QuestStep {
   completeFlag: string;
   /** 可选：设为 true 时，玩家踏入目标区块或目标区域即自动完成该抵达步骤 */
   autoCompleteOnEnter?: boolean;
+  sourceNpcId?: string;
+  sourceNpcName?: string;
+  discoveredVia?: "npc_dialogue" | "rendezvous";
   hint: string;
 }
 

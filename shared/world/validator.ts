@@ -5,6 +5,8 @@ import {
   CHUNK_SIZE, ChunkSource, ChunkData, Placement, Diagnostic,
   RegionsData, StoryData, Dir, DIR_DELTA, DIR_NAME, chunkPath,
   MechanicDef, UIPanelDef, WorldEntity, CustomAssetDef,
+  EncounterDef, OverworldEnemyCombatDef, OverworldEnemyPattern,
+  SpellCardPhaseDef, DanmakuPatternDef, DanmakuPatternType, WorldEffect,
 } from "./types";
 import { diffFixedShrineTerrain } from "./shrineOrigin";
 import { resolveDialogueNodeIndex, resolveNextDialogueNodeIndex } from "./questLink";
@@ -284,11 +286,53 @@ export function compileAndValidateChunk(
       const flagsSetByEntity = new Set<string>();
       const unlockedMechanicsByEntity = new Set<string>();
       const knownRegionIds = new Set((regions?.regions ?? []).map((r) => r.id));
+      if (raw.combat?.defeatFlag) flagsSetByEntity.add(raw.combat.defeatFlag);
+
+      const inspectEffects = (effects: WorldEffect[] | undefined) => {
+        if (!Array.isArray(effects)) return;
+        for (const ef of effects) {
+          if (!ef || typeof ef !== "object") continue;
+          if (ef.type === "set_flag" && ef.flag && ef.value !== false) {
+            flagsSetByEntity.add(ef.flag);
+          }
+          if (ef.type === "start_battle" && ef.victoryFlag) {
+            flagsSetByEntity.add(ef.victoryFlag);
+          }
+          if (ef.type === "unlock_mechanic" && ef.mechanicId) {
+            unlockedMechanicsByEntity.add(ef.mechanicId);
+          }
+          if (
+            (ef.type === "move_npc" && ef.targetRegion && knownRegionIds.size > 0 && !knownRegionIds.has(ef.targetRegion)) ||
+            (ef.type === "prioritize_destination" && ef.regionId && knownRegionIds.size > 0 && !knownRegionIds.has(ef.regionId))
+          ) {
+            const badId = ef.type === "move_npc" ? ef.targetRegion : ef.regionId;
+            warn(`entities[${i}] ("${raw.id}") effect 引用了未在 map/regions.ts 中定义的区域 "${badId}"（已有区域：${[...knownRegionIds].join(", ")}）`);
+          }
+          if (ef.type === "activate_quest" && ef.quest && Array.isArray(ef.quest.targetChunk) && ef.quest.targetChunk.length === 2) {
+            const qdx = ef.quest.targetChunk[0] - cx;
+            const qdy = ef.quest.targetChunk[1] - cy;
+            const copy = `${ef.quest.hint ?? ""} ${ef.quest.description ?? ""}`;
+            const saysEast = /往东|向东|东边|东侧|东方|东北|东南/.test(copy);
+            const saysWest = /往西|向西|西边|西侧|西方|西北|西南/.test(copy);
+            const saysNorth = /往北|向北|北边|北侧|北方|东北|西北/.test(copy);
+            const saysSouth = /往南|向南|南边|南侧|南方|东南|西南/.test(copy);
+            const wrongEw = (qdx < 0 && saysEast && !saysWest) || (qdx > 0 && saysWest && !saysEast);
+            const wrongNs = (qdy < 0 && saysSouth && !saysNorth) || (qdy > 0 && saysNorth && !saysSouth);
+            if (wrongEw || wrongNs) {
+              warn(
+                `entities[${i}] ("${raw.id}") 激活的任务「${ef.quest.title ?? ef.quest.id}」目标区块 [${ef.quest.targetChunk[0]},${ef.quest.targetChunk[1]}] 相对本区块 (${cx},${cy}) 为 dx=${qdx}, dy=${qdy}（cx+东/cx-西/cy+南/cy-北），但文案出现了相反方位词，容易误导玩家走反方向。`,
+              );
+            }
+          }
+        }
+      };
 
       while (queue.length > 0) {
         const idx = queue.shift()!;
         const node = dialogue[idx];
         if (!node) continue;
+        if (node.setFlag) flagsSetByEntity.add(node.setFlag);
+        inspectEffects(node.effects);
         const choices = Array.isArray(node.choices) ? node.choices : [];
         if (choices.length === 0) {
           if (node.nextNode !== undefined && node.nextNode !== null) {
@@ -326,40 +370,7 @@ export function compileAndValidateChunk(
               }
             }
           }
-          if (Array.isArray(ch.effects)) {
-            for (const ef of ch.effects) {
-              if (!ef || typeof ef !== "object") continue;
-              if (ef.type === "set_flag" && ef.flag && ef.value !== false) {
-                flagsSetByEntity.add(ef.flag);
-              }
-              if (ef.type === "unlock_mechanic" && ef.mechanicId) {
-                unlockedMechanicsByEntity.add(ef.mechanicId);
-              }
-              if (
-                (ef.type === "move_npc" && ef.targetRegion && knownRegionIds.size > 0 && !knownRegionIds.has(ef.targetRegion)) ||
-                (ef.type === "prioritize_destination" && ef.regionId && knownRegionIds.size > 0 && !knownRegionIds.has(ef.regionId))
-              ) {
-                const badId = ef.type === "move_npc" ? ef.targetRegion : ef.regionId;
-                warn(`entities[${i}] ("${raw.id}") effect 引用了未在 map/regions.ts 中定义的区域 "${badId}"（已有区域：${[...knownRegionIds].join(", ")}）`);
-              }
-              if (ef.type === "activate_quest" && ef.quest && Array.isArray(ef.quest.targetChunk) && ef.quest.targetChunk.length === 2) {
-                const qdx = ef.quest.targetChunk[0] - cx;
-                const qdy = ef.quest.targetChunk[1] - cy;
-                const copy = `${ef.quest.hint ?? ""} ${ef.quest.description ?? ""}`;
-                const saysEast = /往东|向东|东边|东侧|东方|东北|东南/.test(copy);
-                const saysWest = /往西|向西|西边|西侧|西方|西北|西南/.test(copy);
-                const saysNorth = /往北|向北|北边|北侧|北方|东北|西北/.test(copy);
-                const saysSouth = /往南|向南|南边|南侧|南方|东南|西南/.test(copy);
-                const wrongEw = (qdx < 0 && saysEast && !saysWest) || (qdx > 0 && saysWest && !saysEast);
-                const wrongNs = (qdy < 0 && saysSouth && !saysNorth) || (qdy > 0 && saysNorth && !saysSouth);
-                if (wrongEw || wrongNs) {
-                  warn(
-                    `entities[${i}] ("${raw.id}") 激活的任务「${ef.quest.title ?? ef.quest.id}」目标区块 [${ef.quest.targetChunk[0]},${ef.quest.targetChunk[1]}] 相对本区块 (${cx},${cy}) 为 dx=${qdx}, dy=${qdy}（cx+东/cx-西/cy+南/cy-北），但文案出现了相反方位词，容易误导玩家走反方向。`,
-                  );
-                }
-              }
-            }
-          }
+          inspectEffects(ch.effects);
         }
       }
 
@@ -393,6 +404,29 @@ export function compileAndValidateChunk(
         }
       }
 
+      const VALID_ENEMY_PATTERNS = new Set<OverworldEnemyPattern>(["aimed", "ring", "spread", "spiral", "dash"]);
+      let normalizedCombat: OverworldEnemyCombatDef | undefined;
+      if (raw.combat && typeof raw.combat === "object") {
+        const c = raw.combat as Partial<OverworldEnemyCombatDef>;
+        const pattern: OverworldEnemyPattern =
+          typeof c.pattern === "string" && VALID_ENEMY_PATTERNS.has(c.pattern as OverworldEnemyPattern)
+            ? (c.pattern as OverworldEnemyPattern)
+            : "aimed";
+        normalizedCombat = {
+          hp: typeof c.hp === "number" && Number.isFinite(c.hp) && c.hp > 0 ? Math.round(c.hp) : 30,
+          speed: typeof c.speed === "number" && Number.isFinite(c.speed) && c.speed > 0 ? c.speed : 36,
+          aggroRadius: typeof c.aggroRadius === "number" && Number.isFinite(c.aggroRadius) && c.aggroRadius > 0 ? c.aggroRadius : 5,
+          patrolRadius: typeof c.patrolRadius === "number" && Number.isFinite(c.patrolRadius) && c.patrolRadius >= 0 ? c.patrolRadius : 2.5,
+          pattern,
+          fireIntervalMs: typeof c.fireIntervalMs === "number" && Number.isFinite(c.fireIntervalMs) && c.fireIntervalMs >= 150 ? Math.round(c.fireIntervalMs) : 1400,
+          bulletSpeed: typeof c.bulletSpeed === "number" && Number.isFinite(c.bulletSpeed) && c.bulletSpeed > 0 ? c.bulletSpeed : 95,
+          bulletColor: typeof c.bulletColor === "string" && c.bulletColor ? c.bulletColor : "#ff5a7a",
+          damage: typeof c.damage === "number" && Number.isFinite(c.damage) && c.damage > 0 ? Math.round(c.damage) : 1,
+          ...(typeof c.defeatFlag === "string" && c.defeatFlag ? { defeatFlag: c.defeatFlag } : {}),
+          ...(c.dropItem && typeof c.dropItem === "object" ? { dropItem: c.dropItem } : {}),
+        };
+      }
+
       normalized.push({
         id: String(raw.id),
         ...(typeof raw.actorId === "string" && raw.actorId ? { actorId: raw.actorId } : {}),
@@ -412,6 +446,8 @@ export function compileAndValidateChunk(
           accent: raw.appearance?.accent ?? "#ffffff",
           hat: raw.appearance?.hat ?? "ribbon",
         },
+        ...(normalizedCombat ? { combat: normalizedCombat } : {}),
+        ...(typeof raw.encounterId === "string" && raw.encounterId ? { encounterId: raw.encounterId } : {}),
         ...(typeof raw.appearIfFlag === "string" && raw.appearIfFlag ? { appearIfFlag: raw.appearIfFlag } : {}),
         ...(typeof raw.disappearIfFlag === "string" && raw.disappearIfFlag ? { disappearIfFlag: raw.disappearIfFlag } : {}),
         completedIfFlag: raw.completedIfFlag,
@@ -857,6 +893,101 @@ export function validateCustomAsset(
       pixels: a.pixels!,
       ...(a.kind === "prefab" ? { w, h, overhang, collision } : {}),
       origin: a.origin ?? origin,
+    },
+    diagnostics: diags,
+  };
+}
+
+const VALID_DANMAKU_PATTERNS = new Set<DanmakuPatternType>([
+  "ring", "spiral", "aimed", "fan", "laser", "rain", "burst", "freeze",
+]);
+
+export function validateEncounter(
+  file: string,
+  src: unknown,
+  origin: "agent" | "seed" = "agent",
+): { data: EncounterDef | null; diagnostics: Diagnostic[] } {
+  const diags: Diagnostic[] = [];
+  const err = (message: string) => diags.push({ severity: "error", file, message });
+  const warn = (message: string) => diags.push({ severity: "warning", file, message });
+  if (!src || typeof src !== "object") {
+    err("export default 必须是 defineEncounter({...}) 返回的对象");
+    return { data: null, diagnostics: diags };
+  }
+  const e = src as Partial<EncounterDef>;
+  if (!e.id || typeof e.id !== "string") {
+    err("encounter 必须包含字符串 id");
+  }
+  if (!e.bossName || typeof e.bossName !== "string") {
+    err("encounter 必须包含字符串 bossName");
+  }
+  if (!e.victoryFlag || typeof e.victoryFlag !== "string") {
+    err("encounter 必须包含字符串 victoryFlag（胜利后设置的标记）");
+  }
+  const normalizedPhases: SpellCardPhaseDef[] = [];
+  if (!Array.isArray(e.phases) || e.phases.length === 0) {
+    err("encounter.phases 必须是非空数组（至少 1 个弹幕阶段/符卡）");
+  } else {
+    for (let i = 0; i < e.phases.length; i++) {
+      const ph = e.phases[i];
+      if (!ph || typeof ph !== "object") {
+        err(`encounter.phases[${i}] 必须是对象`);
+        continue;
+      }
+      const hp = typeof ph.hp === "number" && Number.isFinite(ph.hp) && ph.hp > 0 ? Math.round(ph.hp) : 0;
+      if (hp <= 0) {
+        err(`encounter.phases[${i}].hp 必须是正数`);
+      }
+      const durationSec =
+        typeof ph.durationSec === "number" && Number.isFinite(ph.durationSec) && ph.durationSec > 0
+          ? ph.durationSec
+          : 30;
+      const patterns: DanmakuPatternDef[] = [];
+      if (!Array.isArray(ph.patterns) || (ph.patterns.length === 0 && !ph.customWaveCode)) {
+        err(`encounter.phases[${i}] 必须包含非空 patterns 数组或 customWaveCode`);
+      } else {
+        for (let pi = 0; pi < ph.patterns.length; pi++) {
+          const pat = ph.patterns[pi];
+          if (!pat || typeof pat !== "object" || typeof pat.type !== "string") {
+            err(`encounter.phases[${i}].patterns[${pi}] 必须包含 type`);
+            continue;
+          }
+          if (!VALID_DANMAKU_PATTERNS.has(pat.type as DanmakuPatternType)) {
+            warn(`encounter.phases[${i}].patterns[${pi}].type="${pat.type}" 非内置原语（支持：${[...VALID_DANMAKU_PATTERNS].join(", ")}），将回退为 "ring"`);
+          }
+          patterns.push({
+            ...pat,
+            type: VALID_DANMAKU_PATTERNS.has(pat.type as DanmakuPatternType) ? (pat.type as DanmakuPatternType) : "ring",
+          });
+        }
+      }
+      normalizedPhases.push({
+        ...(typeof ph.name === "string" && ph.name ? { name: ph.name } : {}),
+        isSpellCard: Boolean(ph.isSpellCard),
+        hp: hp > 0 ? hp : 300,
+        durationSec,
+        patterns,
+        ...(ph.moveStyle ? { moveStyle: ph.moveStyle } : {}),
+        ...(typeof ph.customWaveCode === "string" && ph.customWaveCode ? { customWaveCode: ph.customWaveCode } : {}),
+      });
+    }
+  }
+  if (diags.some((d) => d.severity === "error")) {
+    return { data: null, diagnostics: diags };
+  }
+  return {
+    data: {
+      id: e.id!,
+      bossName: e.bossName!,
+      ...(e.bossTitle ? { bossTitle: e.bossTitle } : {}),
+      ...(e.bossAppearance ? { bossAppearance: e.bossAppearance } : {}),
+      ...(e.arenaTheme ? { arenaTheme: e.arenaTheme } : {}),
+      phases: normalizedPhases,
+      victoryFlag: e.victoryFlag!,
+      ...(Array.isArray(e.victoryItems) ? { victoryItems: e.victoryItems } : {}),
+      ...(Array.isArray(e.victoryClues) ? { victoryClues: e.victoryClues } : {}),
+      ...(e.onVictoryBanner ? { onVictoryBanner: e.onVictoryBanner } : {}),
+      origin: e.origin ?? origin,
     },
     diagnostics: diags,
   };

@@ -35,14 +35,22 @@ export function isEntityLive(
 export function entityCanFulfillQuest(ent: WorldEntity, quest: QuestStep): boolean {
   if (quest.targetEntityId && ent.id === quest.targetEntityId) return true;
   if (ent.completedIfFlag && ent.completedIfFlag === quest.completeFlag) return true;
+  if (ent.combat?.defeatFlag && ent.combat.defeatFlag === quest.completeFlag) return true;
+  const checkEffects = (effects?: import("./types").WorldEffect[]): boolean => {
+    for (const ef of effects ?? []) {
+      if (ef.type === "set_flag" && ef.flag === quest.completeFlag) return true;
+      if (ef.type === "complete_quest" && ef.questId === quest.id) return true;
+      if (ef.type === "start_battle" && ef.victoryFlag === quest.completeFlag) return true;
+    }
+    return false;
+  };
   for (const node of ent.dialogue ?? []) {
+    if (node.setFlag === quest.completeFlag) return true;
+    if (checkEffects(node.effects)) return true;
     for (const ch of node.choices ?? []) {
       if (ch.setFlag === quest.completeFlag) return true;
       if (ch.advanceQuest && ch.advanceQuest === quest.id) return true;
-      for (const ef of ch.effects ?? []) {
-        if (ef.type === "set_flag" && ef.flag === quest.completeFlag) return true;
-        if (ef.type === "complete_quest" && ef.questId === quest.id) return true;
-      }
+      if (checkEffects(ch.effects)) return true;
     }
   }
   return false;
@@ -331,6 +339,9 @@ export function relocationToQuestStep(
     ...(reloc.placedEntityId ? { targetEntityId: reloc.placedEntityId } : {}),
     targetName: reloc.name,
     completeFlag: `__reloc_met_${reloc.id}`,
+    sourceNpcId: reloc.departedEntityId ?? reloc.actorId,
+    sourceNpcName: reloc.name,
+    discoveredVia: "rendezvous",
     hint: arrived
       ? `${reloc.name} 已在「${placeName}」(${targetChunk[0]},${targetChunk[1]}) 等候`
       : `${reloc.name} 正前往「${placeName}」(${targetChunk[0]},${targetChunk[1]})`,

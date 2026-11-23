@@ -86,6 +86,70 @@ export function normalizePlayerCharacter(raw: unknown): PlayerCharacterId {
   return raw === "marisa" ? "marisa" : "reimu";
 }
 
+export type OverworldEnemyPattern = "aimed" | "ring" | "spread" | "spiral" | "dash";
+
+export interface OverworldEnemyCombatDef {
+  hp: number;
+  speed: number;
+  aggroRadius: number;
+  patrolRadius: number;
+  pattern: OverworldEnemyPattern;
+  fireIntervalMs: number;
+  bulletSpeed: number;
+  bulletColor: string;
+  damage: number;
+  defeatFlag?: string;
+  dropItem?: ItemDef;
+}
+
+export type DanmakuPatternType =
+  | "ring"
+  | "spiral"
+  | "aimed"
+  | "fan"
+  | "laser"
+  | "rain"
+  | "burst"
+  | "freeze";
+
+export interface DanmakuPatternDef {
+  type: DanmakuPatternType;
+  count?: number;
+  intervalMs?: number;
+  speed?: number;
+  color?: string;
+  bulletShape?: "orb" | "rice" | "needle" | "star" | "amulet" | "laser";
+  bulletRadius?: number;
+  spreadAngle?: number;
+  spinSpeed?: number;
+  layers?: number;
+  delayMs?: number;
+}
+
+export interface SpellCardPhaseDef {
+  name?: string;
+  isSpellCard: boolean;
+  hp: number;
+  durationSec: number;
+  patterns: DanmakuPatternDef[];
+  moveStyle?: "hover" | "patrol" | "figure8" | "teleport" | "chase" | "center";
+  customWaveCode?: string;
+}
+
+export interface EncounterDef {
+  id: string;
+  bossName: string;
+  bossTitle?: string;
+  bossAppearance?: WorldEntity["appearance"];
+  arenaTheme?: string;
+  phases: SpellCardPhaseDef[];
+  victoryFlag: string;
+  victoryItems?: ItemDef[];
+  victoryClues?: ClueDef[];
+  onVictoryBanner?: string;
+  origin?: "agent" | "seed";
+}
+
 export type WorldEffect =
   | { type: "set_flag"; flag: string; value?: boolean }
   | { type: "entity_leave"; entityId?: string; message?: string; direction?: Dir }
@@ -128,7 +192,17 @@ export type WorldEffect =
   | { type: "give_item"; item: ItemDef }
   | { type: "add_clue"; clue: ClueDef }
   | { type: "unlock_mechanic"; mechanicId: string; panelId?: string; hint?: string }
-  | { type: "banner"; text: string };
+  | { type: "banner"; text: string }
+  | {
+      type: "start_battle";
+      encounterId?: string;
+      bossName?: string;
+      bossTitle?: string;
+      bossAppearance?: WorldEntity["appearance"];
+      victoryFlag?: string;
+      phases?: SpellCardPhaseDef[];
+      onVictoryBanner?: string;
+    };
 
 export interface DialogueChoice {
   label: string;
@@ -155,6 +229,11 @@ export interface DialogueNode {
   speaker: string;
   title?: string;
   text: string;
+  /** 可选：进入/推进该节点时自动执行的标记、道具、线索与世界效果（每段对话去重执行一次） */
+  setFlag?: string;
+  giveItem?: ItemDef;
+  addClue?: ClueDef;
+  effects?: WorldEffect[];
   choices?: DialogueChoice[];
   /** 无选项节点说完后的显式去向：填目标节点下标或语义化 id 跳往合流节点；填 null 或 "end" 直接结束对话。省略时默认顺延下一句并自动跳过同级互斥分支 */
   nextNode?: number | string | null;
@@ -164,7 +243,7 @@ export interface WorldEntity {
   id: string;
   /** 可选：跨区块唯一角色标识（如 "marisa"、"rumia"），用于追踪人物去向并避免分身 */
   actorId?: string;
-  kind: "npc" | "boss" | "clue" | "treasure" | "shrine_spot";
+  kind: "npc" | "boss" | "enemy" | "clue" | "treasure" | "shrine_spot";
   name: string;
   title?: string;
   /** 区块内格坐标 0..15 */
@@ -182,6 +261,10 @@ export interface WorldEntity {
     accent: string;
     hat?: "ribbon" | "witch" | "beret" | "crown" | "maid" | "wings" | "none";
   };
+  /** 可选：大地图即时动作战斗敌人的行为与弹幕参数（适用于 kind: "enemy" 等由 Agent 编排的敌人） */
+  combat?: OverworldEnemyCombatDef;
+  /** 可选：关联的垂直 STG Boss 战剧本 id（对应 encounters/<id>.encounter.ts） */
+  encounterId?: string;
   /** 可选：仅当该 flag 为 true 时才在地图上出现 */
   appearIfFlag?: string;
   /** 可选：当该 flag 达成后实体从本区块离场/消失（如 NPC 前往别处、拾取物被收走、异象消散） */
@@ -392,6 +475,12 @@ export interface QuestStep {
   completeFlag: string;
   /** 可选：设为 true 时，玩家踏入目标区块或目标区域即自动完成该抵达步骤（无需在路中间硬塞一个空壳调查点） */
   autoCompleteOnEnter?: boolean;
+  /** 可选：委托/发现来源 NPC id */
+  sourceNpcId?: string;
+  /** 可选：委托/发现来源 NPC 名称 */
+  sourceNpcName?: string;
+  /** 可选：发现途径（NPC 对话或人物赴约） */
+  discoveredVia?: "npc_dialogue" | "rendezvous";
   hint: string;
 }
 
@@ -441,6 +530,10 @@ export interface PlayerSnapshot {
   nearbyEntities: { id: string; name: string; kind: string; x: number; y: number; done: boolean }[];
   activeQuestId?: string | null;
   activeQuestTitle?: string | null;
+  /** 玩家经由 NPC 对话/人物约定已发现的任务 id 列表 */
+  discoveredQuestIds?: string[];
+  /** 玩家当前手动置顶追踪的任务 id */
+  pinnedQuestId?: string | null;
   flags: string[];
   inventory: { id: string; name: string; kind: string; desc?: string }[];
   clues: { id: string; title: string; region: string; summary?: string }[];
@@ -465,6 +558,10 @@ export type WorldEventType =
   | "mechanic_action"
   | "destination_promised"
   | "chunk_generated"
+  | "combat_enemy_defeated"
+  | "boss_battle_started"
+  | "boss_battle_victory"
+  | "boss_battle_defeat"
   | "custom_event";
 
 export interface WorldEvent {
@@ -510,11 +607,25 @@ export interface PriorityDestination {
   ts: number;
 }
 
+export interface LlmErrorNotice {
+  code?: number;
+  message: string;
+  fatal?: boolean;
+}
+
 export interface RuntimeWorldOverlay {
   departedEntityIds: string[];
   castRelocations: CastRelocation[];
   dynamicQuests: QuestStep[];
   priorityTargets: [number, number][];
+  /** 已通过 NPC 对话/约定发现的任务 id（BotW 式零开局任务机制核心状态） */
+  discoveredQuestIds?: string[];
+  /** 当前置顶追踪的任务 id */
+  pinnedQuestId?: string | null;
+  /** 后台 LLM 遇到 401/402 等致命鉴权/余额错误时的简洁通知 */
+  llmError?: LlmErrorNotice | null;
+  /** 后台 Agent 生成/预热是否处于暂停状态 */
+  agentsPaused?: boolean;
 }
 
 export function chunkKey(cx: number, cy: number): string {
