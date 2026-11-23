@@ -68,6 +68,16 @@ export function resolveDestinationChunk(
   return null;
 }
 
+/**
+ * R2-3: 判断总导演是否已完成开局初始化（map/regions.ts + bible/story.ts + 起始神社 c_0_0.chunk.ts 实体均已就绪）。
+ * 在开局三件套就绪前，禁止外围非 (0,0) Builder 抢跑，避免与导演发生角色重复/建筑撞车及浪费 API 轮次。
+ */
+export function isDirectorInitReady(compiled: CompiledWorld): boolean {
+  if (!compiled.regions || !compiled.story) return false;
+  const originEntities = compiled.chunks["0,0"]?.entities?.length ?? 0;
+  return originEntities > 0 || Object.keys(compiled.chunks).length > 1;
+}
+
 /** 判断 (cx, cy) 是否与 chunks 中至少一个已生成区块四向（N/S/W/E）直接邻接 */
 export function hasGeneratedOrthogonalNeighbor(
   chunks: Record<string, unknown>,

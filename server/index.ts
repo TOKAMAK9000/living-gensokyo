@@ -18,7 +18,7 @@ import {
   runDirectorCampaignPlan,
 } from "./agents";
 import { disposeCampaignSessions, refreshPiModels } from "./piRuntime";
-import { WorldRuntimeState, hasGeneratedOrthogonalNeighbor } from "./worldRuntime";
+import { WorldRuntimeState, hasGeneratedOrthogonalNeighbor, isDirectorInitReady } from "./worldRuntime";
 import { createFixedShrineOriginChunk } from "../shared/world/shrineOrigin";
 import { chunkDataToSourceTS } from "../shared/world/serialize";
 import {
@@ -113,8 +113,13 @@ function getRuntimeHooks(seq = campaignSeq): AgentRuntimeHooks {
       pumpPriorityChunks();
     },
     onIncrementalCommit: (touched) => {
-      const hasRegions = touched.includes("map/regions.ts");
-      return applyCommit(touched, seq, { triggerPrefetch: hasRegions });
+      // R2-3: 仅当 Director 开局三件套（regions + story + 起始神社）齐备时才拉起外围预热；
+      // pumpPriorityChunks 自身也会严格检查 isDirectorInitReady(compiled)。
+      const maybeInitDone =
+        touched.includes("map/chunks/c_0_0.chunk.ts") ||
+        touched.includes("bible/story.ts") ||
+        touched.includes("map/regions.ts");
+      return applyCommit(touched, seq, { triggerPrefetch: maybeInitDone });
     },
     onFatalLlmError: (notice) => {
       if (seq !== campaignSeq) return;
@@ -154,7 +159,7 @@ function broadcastRuntimeState() {
 function pumpPriorityChunks() {
   if (
     !getLLMConfigFromEnv().apiKey ||
-    !compiled.regions ||
+    !isDirectorInitReady(compiled) ||
     worldRuntime.agentsPaused ||
     worldRuntime.llmError?.fatal ||
     sseClients.size === 0
@@ -395,6 +400,15 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
   if (!getLLMConfigFromEnv().apiKey) {
     return Promise.resolve({ ok: false, chunk: null, error: "未配置 API Key，无法由 Agent 生成新区块" });
   }
+  const isOriginChunk = cx === 0 && cy === 0;
+  // R2-3: 在总导演完成 map/regions.ts + bible/story.ts + c_0_0.chunk.ts 开局初始化前，严禁任何外围非 (0,0) 区块 Builder 抢跑！
+  if (!isOriginChunk && !isDirectorInitReady(compiled) && !directorPromise) {
+    return Promise.resolve({
+      ok: false,
+      chunk: null,
+      error: "总导演尚未完成开局初始化（regions / story / 起始神社），暂不生成外围区块",
+    });
+  }
   // 强约束：任何新区块必须与现有已生成区域四向（N/S/W/E）直接联通，禁止在远方凭空生成孤岛！
   if (!hasGeneratedOrthogonalNeighbor(compiled.chunks, cx, cy)) {
     worldRuntime.addPriorityDestination(compiled, {
@@ -417,11 +431,17 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
   let p: Promise<{ ok: boolean; chunk: unknown; error?: string }> | null = null;
   p = (async () => {
     try {
-      if (!compiled.regions && directorPromise) {
+      if (!isOriginChunk && !isDirectorInitReady(compiled) && directorPromise) {
         await directorPromise;
       }
       if (seq !== campaignSeq) {
         return { ok: false, chunk: null, error: "战役已切换，已取消旧区块生成" };
+      }
+      if (worldRuntime.agentsPaused || worldRuntime.llmError?.fatal) {
+        return { ok: false, chunk: null, error: "后台 Agent 生成已暂停（零兜底）" };
+      }
+      if (!isOriginChunk && !isDirectorInitReady(compiled)) {
+        return { ok: false, chunk: null, error: "总导演尚未完成开局初始化，跳过外围区块生成" };
       }
       if (compiled.chunks[key]) {
         return { ok: true, chunk: compiled.chunks[key] };

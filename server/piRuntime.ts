@@ -160,6 +160,30 @@ export function createRunLoopGuard(limits?: {
   return state;
 }
 
+/** R2-3: 检查当前运行态是否因 agentsPaused / 致命错误 / 熔断器而需要立即中止工具调用或收尾提醒 */
+export function checkRunExecutionAllowed(
+  guard: RunLoopGuard,
+  opts?: { agentsPaused?: boolean; fatalLlmError?: LlmErrorNotice | null; recordToolCall?: boolean },
+): { allowed: true } | { allowed: false; reason: string; paused?: boolean } {
+  if (opts?.agentsPaused) {
+    const reason = "后台 Agent 生成已暂停（agentsPaused=true），立即中止进行中任务";
+    guard.tripFatal(reason);
+    return { allowed: false, reason, paused: true };
+  }
+  if (opts?.fatalLlmError) {
+    return { allowed: false, reason: opts.fatalLlmError.message };
+  }
+  if (opts?.recordToolCall) {
+    const res = guard.recordToolCall();
+    if (res.tripped) {
+      return { allowed: false, reason: res.reason ?? "Circuit breaker tripped" };
+    }
+  } else if (guard.tripped) {
+    return { allowed: false, reason: guard.tripReason || "Circuit breaker tripped" };
+  }
+  return { allowed: true };
+}
+
 /** A-8.4: Builder 持久会话防上下文膨胀轮转策略 */
 export function shouldRotateRoleSession(
   role: AgentRole,
@@ -836,12 +860,15 @@ function createGensokyoExtension() {
     async beforeTool(call, api) {
       const runCtx = activeRuns.get(api.conversationId);
       if (!runCtx) return undefined;
-      const guard = runCtx.loopGuard.recordToolCall();
-      if (guard.tripped || runCtx.fatalLlmError) {
-        const reason = runCtx.fatalLlmError?.message ?? guard.reason ?? "Circuit breaker tripped";
-        runCtx.lastError = reason;
-        emitTrace(runCtx.sink, runCtx.role, "circuit-breaker", reason, "err");
-        return { block: `已触发熔断中止（${reason}），请立即结束回复，不要继续调用工具。` };
+      const check = checkRunExecutionAllowed(runCtx.loopGuard, {
+        agentsPaused: runCtx.runtime?.agentsPaused,
+        fatalLlmError: runCtx.fatalLlmError ?? (runCtx.runtime?.llmError?.fatal ? runCtx.runtime.llmError : null),
+        recordToolCall: true,
+      });
+      if (!check.allowed) {
+        runCtx.lastError = check.reason;
+        emitTrace(runCtx.sink, runCtx.role, check.paused ? "paused-abort" : "circuit-breaker", check.reason, check.paused ? "warn" : "err");
+        return { block: `已中止执行（${check.reason}），请立即结束回复，不要继续调用工具。` };
       }
       const args = (call.arguments ?? {}) as Record<string, unknown>;
 
@@ -1017,7 +1044,16 @@ function createGensokyoExtension() {
     async onYield(_answer, api) {
       const runCtx = activeRuns.get(api.conversationId);
       if (!runCtx) return undefined;
-      if (runCtx.loopGuard.tripped || runCtx.fatalLlmError) {
+      const yieldCheck = checkRunExecutionAllowed(runCtx.loopGuard, {
+        agentsPaused: runCtx.runtime?.agentsPaused,
+        fatalLlmError: runCtx.fatalLlmError ?? (runCtx.runtime?.llmError?.fatal ? runCtx.runtime.llmError : null),
+        recordToolCall: false,
+      });
+      if (!yieldCheck.allowed) {
+        runCtx.lastError = yieldCheck.reason;
+        if (yieldCheck.paused) {
+          emitTrace(runCtx.sink, runCtx.role, "paused-abort", yieldCheck.reason, "warn");
+        }
         return undefined;
       }
       syncAllEligibleFiles(runCtx);

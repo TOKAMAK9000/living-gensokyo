@@ -62,7 +62,6 @@ export interface SpellCardPhaseDef {
   durationSec: number;
   patterns: DanmakuPatternDef[];
   moveStyle?: "hover" | "patrol" | "figure8" | "teleport" | "chase" | "center";
-  customWaveCode?: string;
 }
 
 export interface EncounterDef {

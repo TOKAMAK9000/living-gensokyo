@@ -23,7 +23,7 @@ import { evalWorldModule } from "../server/sandbox";
 import { WorldRepo } from "../server/repo";
 import { checkWorkingTree, CompiledWorld, formatDiagnosticsReport, mergeCompiledWorld } from "../server/compiler";
 import { canWrite, resolveSafeWorkspacePath } from "../server/tools";
-import { WorldRuntimeState } from "../server/worldRuntime";
+import { isDirectorInitReady, WorldRuntimeState } from "../server/worldRuntime";
 import { wireDialogueForAgent } from "../server/dialogueTool";
 import {
   buildRoleSystemPrompt,
@@ -35,6 +35,7 @@ import {
 import {
   buildSanitizedEnv,
   checkBashCommandSafety,
+  checkRunExecutionAllowed,
   createRunLoopGuard,
   DEFAULT_BASH_TIMEOUT_SECONDS,
   detectFatalLlmError,
@@ -2182,5 +2183,92 @@ export default defineChunk({
     const badEnc = validateEncounter("encounters/bad.encounter.ts", { id: "bad", bossName: "X", victoryFlag: "f", phases: [] });
     expect(badEnc.data).toBeNull();
     expect(badEnc.diagnostics.some((d) => d.severity === "error")).toBe(true);
+  });
+
+  it("R2-1, R2-3 & R2-4: strips static discoveredVia from story.questChain, enforces Director init gate + agentsPaused abort, and rejects empty encounter patterns", () => {
+    // R2-1: validateStory 必须剥离静态 bible/story.ts 里的 discoveredVia / sourceNpcId / sourceNpcName
+    const storyRes = validateStory(
+      {
+        gameId: "th06",
+        title: "红雾异变",
+        premise: "测试",
+        adaptation: ["测试"],
+        chapters: [{ id: "ch0", title: "序", regions: ["reg_plains"], summary: "s", objectives: ["o"], minutes: 5 }],
+        questChain: [
+          {
+            id: "q_static_bypass",
+            chapterIndex: 0,
+            track: "main",
+            title: "试图静态绕过的任务",
+            description: "描述",
+            targetChunk: [1, 0],
+            targetName: "某妖怪",
+            completeFlag: "flag_q",
+            hint: "往东",
+            discoveredVia: "npc_dialogue",
+            sourceNpcId: "ent_fake",
+            sourceNpcName: "直觉",
+          },
+        ],
+      },
+      "agent",
+      testRegions,
+    );
+    expect(storyRes.data).not.toBeNull();
+    const q0 = storyRes.data!.questChain![0];
+    expect(q0.discoveredVia).toBeUndefined();
+    expect(q0.sourceNpcId).toBeUndefined();
+    expect(q0.sourceNpcName).toBeUndefined();
+
+    // R2-3a: Director init gate — 只有 regions 或只有 regions+story（起始神社尚无实体）时，外围 Builder 绝不可抢跑
+    const origin = createFixedShrineOriginChunk();
+    expect(isDirectorInitReady({ regions: null, story: null, chunks: { "0,0": origin } })).toBe(false);
+    expect(isDirectorInitReady({ regions: testRegions, story: null, chunks: { "0,0": origin } })).toBe(false);
+    expect(isDirectorInitReady({ regions: testRegions, story: storyRes.data!, chunks: { "0,0": origin } })).toBe(false);
+    const originWithNpc = {
+      ...origin,
+      entities: [
+        {
+          id: "ent_marisa_0",
+          kind: "npc" as const,
+          name: "雾雨魔理沙",
+          x: 8,
+          y: 8,
+          marker: "!" as const,
+          appearance: { sprite: "marisa" as const, hair: "#f6d36b", outfit: "#2a2a35", accent: "#fff", hat: "witch" as const },
+          dialogue: [{ speaker: "雾雨魔理沙", text: "走吧！" }],
+        },
+      ],
+    };
+    expect(isDirectorInitReady({ regions: testRegions, story: storyRes.data!, chunks: { "0,0": originWithNpc } })).toBe(true);
+
+    // R2-3b: agentsPaused=true 立即中止进行中任务的工具调用与收尾提醒
+    const guard = createRunLoopGuard();
+    expect(checkRunExecutionAllowed(guard, { agentsPaused: false, recordToolCall: true }).allowed).toBe(true);
+    const pausedRes = checkRunExecutionAllowed(guard, { agentsPaused: true, recordToolCall: true });
+    expect(pausedRes.allowed).toBe(false);
+    if (!pausedRes.allowed) {
+      expect(pausedRes.paused).toBe(true);
+    }
+    expect(guard.tripped).toBe(true);
+    expect(checkRunExecutionAllowed(guard, { agentsPaused: false, recordToolCall: false }).allowed).toBe(false);
+
+    // R2-4: validateEncounter 必须拒绝 patterns 为空的阶段（即使传了历史废弃字段 customWaveCode）
+    const emptyPatternEnc = validateEncounter("encounters/empty_patterns.encounter.ts", {
+      id: "empty_pat",
+      bossName: "露米娅",
+      victoryFlag: "flag_rumia_ok",
+      phases: [
+        {
+          isSpellCard: false,
+          hp: 450,
+          durationSec: 30,
+          patterns: [],
+          customWaveCode: "return [];",
+        },
+      ],
+    });
+    expect(emptyPatternEnc.data).toBeNull();
+    expect(emptyPatternEnc.diagnostics.some((d) => d.severity === "error" && d.message.includes("非空 patterns"))).toBe(true);
   });
 });

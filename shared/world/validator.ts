@@ -665,7 +665,14 @@ export function validateStory(
           err(`questChain[${i}] ("${q.id}") 必须包含 targetChunk:[cx,cy] 或指向 map/regions.ts 的有效 targetRegion`);
           return q;
         }
-        return { ...q, targetChunk };
+        // R2-1: 静态 bible/story.ts 仅存放潜伏剧情钩子，剥离任何静态 discoveredVia/sourceNpcId/sourceNpcName（由运行期 NPC 对话动态写入）
+        const {
+          discoveredVia: _stripDiscoveredVia,
+          sourceNpcId: _stripSourceNpcId,
+          sourceNpcName: _stripSourceNpcName,
+          ...cleanQuest
+        } = q;
+        return { ...cleanQuest, targetChunk };
       });
     }
   }
@@ -943,8 +950,8 @@ export function validateEncounter(
           ? ph.durationSec
           : 30;
       const patterns: DanmakuPatternDef[] = [];
-      if (!Array.isArray(ph.patterns) || (ph.patterns.length === 0 && !ph.customWaveCode)) {
-        err(`encounter.phases[${i}] 必须包含非空 patterns 数组或 customWaveCode`);
+      if (!Array.isArray(ph.patterns) || ph.patterns.length === 0) {
+        err(`encounter.phases[${i}] 必须包含非空 patterns 数组（至少 1 个弹幕原语）`);
       } else {
         for (let pi = 0; pi < ph.patterns.length; pi++) {
           const pat = ph.patterns[pi];
@@ -964,11 +971,10 @@ export function validateEncounter(
       normalizedPhases.push({
         ...(typeof ph.name === "string" && ph.name ? { name: ph.name } : {}),
         isSpellCard: Boolean(ph.isSpellCard),
-        hp: hp > 0 ? hp : 300,
+        hp: hp > 0 ? hp : 480,
         durationSec,
         patterns,
         ...(ph.moveStyle ? { moveStyle: ph.moveStyle } : {}),
-        ...(typeof ph.customWaveCode === "string" && ph.customWaveCode ? { customWaveCode: ph.customWaveCode } : {}),
       });
     }
   }
