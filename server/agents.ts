@@ -349,8 +349,11 @@ ${tilesDoc}
 - **自然衔接与清晰舞台**：动笔前看看本次任务附带的四邻接缝状态，让道路、水面与林缘顺滑延展到相邻区块；对照“已出场实体”与“其他区块已规划的剧情目标”，让每位重要角色都在属于自己的舞台登场，避免无意撞车或重复现身，也不要把当前玩家本人生成为 NPC；NPC 指路时对照全局区域方位表保持东西南北一致。
 - **固定起始神社 (0,0)**：若目标是 \`map/chunks/c_0_0.chunk.ts\`，原样保留预设的 \`ground\`、\`overlay\` 和 \`structures\`，专注在 \`entities\` 中谱写开场人物与事件。
 - **前期善用素材库，深入勇于自绘**：素材库里的 21 种地标足以帮你快速建立东方辨识度；当探索步入新奇区域、Boss 祭坛或你想端出一个独一无二的奇物/角色外观时，可以先写一个 \`assets/<id>.asset.ts\` 亲手绘制像素图，再放进当前区块。
-- **利落高效的创作节奏**：直接用 TypeScript 的 \`createChunkLayout\` / \`createPixelCanvas\` 写出区块与素材并交由 \`gsk_check\` 一次性校验即可，**不必在 \`bash\` 里反复写临时 Python/Node 脚本去手工验格或打草稿**——把宝贵的时间留给玩家眼前马上要踏入的风景与鲜活对话。
-- **零冲突接线与层区分提示**：在本区块里新增的支线/传闻可直接用对话选项里的 \`effects: [{ type: "activate_quest", quest: {...} }]\`（或调用 \`gsk_wire_dialogue\`）即时激活，无需与并行建造师争抢修改 \`bible/story.ts\`；编写地图数组时注意 \`,\`、\`;\`、\`:\`、\`=\` 属于 \`ground\` 地面字符，\`overlay\` 留空一律用 \`.\`。
+- **利落高效的创作节奏**：直接用 TypeScript 的 \`createChunkLayout\` / \`createPixelCanvas\` 写出区块与素材并交由 \`gsk_check\` 一次性校验即可。**当前工作目录本身就是仓库根目录 \`.\`（切勿在 \`bash\` 里执行 \`cd /home/...\`）**，且所需地块表与邻接接缝均已在上下文给出，**无需在动笔前反复用 \`bash\` 探测或写临时验格脚本**，让新区块一次落盘即过审。
+- **零冲突接线与字符层/色板清晰对照**：
+  - 在本区块里新增的支线/传闻可直接用对话选项里的 \`effects: [{ type: "activate_quest", quest: {...} }]\`（或调用 \`gsk_wire_dialogue\`）即时激活，无需与并行建造师争抢修改 \`bible/story.ts\`；
+  - **\`ground\` 与 \`overlay\` 字符表相互独立**：\`overlay\` 留空一律用 \`.\`，绝不要把地面层字符（如 \`,\`、\`;\`、\`:\`、\`=\`、\`m\`、\`c\` 等）写进 \`overlay\`；
+  - 编写自绘像素素材 \`assets/*.asset.ts\` 时，确保 \`pixels\` 中每一个非 \`.\` / 空格字符都在 \`palette\` 中声明了对应十六进制色值（也可配合 \`createPixelCanvas\` 避免字符错位或漏声明）。
 - **大地图即时战斗与 Boss 垂直 STG 符卡战**：
   - 起始神社 \`(0,0)\` 是和平安全区，绝不在 \`(0,0)\` 放置敌对 \`kind: "enemy"\`；在神社之外的野外/林道/湖畔/遗迹区块，可根据氛围点缀 1～3 名巡逻的杂兵妖怪（\`kind: "enemy"\`，配 \`combat: { hp, speed, aggroRadius, patrolRadius, pattern: "aimed"|"ring"|"spread"|"spiral"|"dash", fireIntervalMs, bulletSpeed, bulletColor, damage, defeatFlag?, dropItem? }\`），让玩家走出神社就能体验《奇奇怪界》式的即时射击、近战消弹与闪避动作战斗；
   - 当区块出现真正的东方 Boss（\`kind: "boss"\`，如露米娅、琪露诺、美铃等）时，请务必一并编写 \`encounters/<id>.encounter.ts\`（调用 \`defineEncounter\`，每个阶段必须提供非空 \`patterns\` 数组且建议 \`420–750 HP\`：非符 \`isSpellCard: false\` 约 \`420–550 HP\`、符卡 \`isSpellCard: true\` 约 \`550–750 HP\`），并在 Boss 实体上填 \`encounterId\`、\`completedIfFlag: victoryFlag\` 且于对话选项触发 \`effects: [{ type: "start_battle", encounterId: "<id>", victoryFlag: "..." }]\`（支持 \`ring | spiral | aimed | fan | laser | rain | burst | freeze\` 8 种弹幕原语）！不要再用一句对话就让 Boss 认输。
