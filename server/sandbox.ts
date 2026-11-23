@@ -215,6 +215,7 @@ const __sdk = {
   defineMechanic: (c, f) => (typeof c === "object" && c ? c : { id: String(c) }),
   defineUI: (a, b) => (typeof a === "object" && a ? a : typeof b === "object" && b ? { id: String(a), ...b } : { id: String(a) }),
   defineAsset: (x) => x,
+  defineEncounter: (x) => x,
   createChunkLayout: __createChunkLayout,
   createPixelCanvas: __createPixelCanvas,
 };
@@ -225,6 +226,7 @@ const defineActor = __sdk.defineActor;
 const defineMechanic = __sdk.defineMechanic;
 const defineUI = __sdk.defineUI;
 const defineAsset = __sdk.defineAsset;
+const defineEncounter = __sdk.defineEncounter;
 const createChunkLayout = __sdk.createChunkLayout;
 const createPixelCanvas = __sdk.createPixelCanvas;
 const module = { exports: {} };

@@ -20,6 +20,7 @@ import { emitTrace, runPiAgentTask, type TraceEvent, type TraceSink } from "./pi
 import { WorldRuntimeState } from "./worldRuntime";
 import {
   ChunkData,
+  LlmErrorNotice,
   MechanicDef,
   PLAYER_CHARACTERS,
   PlayerCharacterId,
@@ -75,34 +76,45 @@ const COMMON_WORLD_CONTRACT = `你正在为《幻想乡生长》（Living Gensok
   - **南（下方）**：\`cy + 1\` / \`y\` 增大
   - **西（左方）**：\`cx - 1\` / \`x\` 减小
   - **东（右方）**：\`cx + 1\` / \`x\` 增大
-- 起始博丽神社 \`(0, 0)\` 固定格局：玩家初始站位 \`[7, 9]\`；拜殿在北侧 \`[5..10, 2..4]\`、赛钱箱 \`[7..8, 5]\`、鸟居在南侧 \`[6..9, 12]\`（沿参道向南穿过鸟居通向 \`(0, 1)\`，向北绕过拜殿通向 \`(0, -1)\`）；木告示牌在 \`[9, 9]\`；石灯笼在 \`[5,7] [10,7] [5,10] [10,10] [5,14] [10,14]\`。
+- 起始博丽神社 \`(0, 0)\` 固定格局与四向真实出口：
+  - 玩家初始站位 \`[7, 9]\`；拜殿在北侧 \`[5..10, 2..4]\`（实体阻挡）、赛钱箱 \`[7..8, 5]\`、鸟居在南侧 \`[6..9, 12]\`；木告示牌在 \`[9, 9]\`；石灯笼在 \`[5,7] [10,7] [5,10] [10,10] [5,14] [10,14]\`。
+  - **四向可步行出口**（指路台词请与实际出口和屏幕坐标一致，切勿说出“向南穿过鸟居再去北边”之类自相矛盾的方向）：
+    - **南出口 → \`(0, 1)\`**：沿主参道向南穿过鸟居 \`[6..9, 12]\`；
+    - **北出口 → \`(0, -1)\`**：从拜殿左右两侧小路绕过拜殿向北走出；
+    - **西出口 → \`(-1, 0)\`**：沿神社西侧通道向西走出；
+    - **东出口 → \`(1, 0)\`**：沿神社东侧通道向东走出。
 - 视觉提示：石灯笼、树木等 \`16×32\` 高大装饰会向上（正北）伸出 1 格；放置人物时避开其正北侧一格（例如神社内的 \`(5,9)\`、\`(10,9)\`、\`(5,6)\`、\`(10,6)\`），可以避免脸被遮挡。
 
 ## 技术接口速览
-- \`WorldEntity.kind\` 支持 5 种类型：\`"npc"\` | \`"boss"\` | \`"clue"\` | \`"treasure"\` | \`"shrine_spot"\`（人物用 \`"npc"\`/\`"boss"\`，线索与调查点用 \`"clue"\`/\`"shrine_spot"\`，拾取点用 \`"treasure"\`）。
+- \`WorldEntity.kind\` 支持 6 种类型：\`"npc"\` | \`"boss"\` | \`"enemy"\` | \`"clue"\` | \`"treasure"\` | \`"shrine_spot"\`：
+  - 人物与 Boss 用 \`"npc"\` / \`"boss"\`；
+  - **大地图即时动作敌人用 \`"enemy"\`**，并配 \`combat?: OverworldEnemyCombatDef\`（\`{ hp, speed, aggroRadius, patrolRadius, pattern: "aimed"|"ring"|"spread"|"spiral"|"dash", fireIntervalMs, bulletSpeed, bulletColor, damage, defeatFlag?, dropItem? }\`）——玩家可在大地图上用《奇奇怪界》式射击、近战消弹与闪避与其即时交战；
+  - 线索与调查点用 \`"clue"\` / \`"shrine_spot"\`，拾取点用 \`"treasure"\`；
+  - \`kind: "boss"\` 实体可填写 \`encounterId?: string\`（对应 \`encounters/<id>.encounter.ts\` 的 \`defineEncounter\`），并在对话中用 \`{ type: "start_battle", encounterId?, bossName?, bossTitle?, victoryFlag?, phases?, onVictoryBanner? }\` 触发真正的东方传统垂直 STG 多阶段符卡弹幕战，不要只用一句文字让 Boss 直接认输。
 - 实体生命周期字段（让世界真正“活起来”）：
   - \`actorId\`：跨区块规范角色标识（如 \`"marisa"\`、\`"rumia"\`），防止同一角色在多处分身；
   - \`appearIfFlag\`：仅当该标记达成后才出现在地图上；
   - \`disappearIfFlag\`：当该标记达成后，实体会播放离场动画并从当前区块消失（**人物说完“我先去别处等你”、小孩跑回家、物件被拾进袖子、冷雾散去，都请设 \`disappearIfFlag\` 或在选项里用 \`effects\` 离场，不要让角色说完再见还僵立在原地！注意：重逢后的新实体绝不要复用该角色此前离场时已经变成 true 的旧 flag，请为新场景起一个专属新 flag**）。
 - \`appearance.sprite\` 仅支持 \`"reimu"\` 或 \`"marisa"\`（仅在对应角色作为非玩家 NPC 出场时使用）；其他角色可省略 \`sprite\`，通过 \`hair\` / \`outfit\` / \`accent\` / \`hat\`（\`"ribbon" | "witch" | "beret" | "crown" | "maid" | "wings" | "none"\`）描绘像素外观，或通过 \`appearance.customSprite\` 引用你在 \`assets/<id>.asset.ts\` 中亲手绘制的像素图。
 - **真正有回应感的分支对话设计**：
-  - 每个 \`DialogueNode\` 支持语义化 \`id?: string\`（如 \`"start"\`、\`"ask_petal"\`、\`"tease_kotatsu"\`）以及显式流向 \`nextNode?: number | string | null\`（无选项分支节点说完后填合流节点 \`id\`，或填 \`null\` 结束对话，避免分支互相串台）；\`DialogueChoice.nextNode\` 同样支持数字下标或目标节点 \`id\`；若选项同时填了 \`reply\` 与 \`nextNode\`，引擎会**先展示玩家所选台词与 NPC 的即时 \`reply\` 回应**，再进入 \`nextNode\`。
+  - 每个 \`DialogueNode\` 支持语义化 \`id?: string\`（如 \`"start"\`、\`"ask_petal"\`、\`"tease_kotatsu"\`）、节点级可选副作用（\`setFlag?\`、\`giveItem?\`、\`addClue?\`、\`effects?\`，在进入/推进该节点时自动去重执行）以及显式流向 \`nextNode?: number | string | null\`（无选项分支节点说完后填合流节点 \`id\`，或填 \`null\` 结束对话，避免分支互相串台）；\`DialogueChoice.nextNode\` 同样支持数字下标或目标节点 \`id\`；若选项同时填了 \`reply\` 与 \`nextNode\`，引擎会**先展示玩家所选台词与 NPC 的即时 \`reply\` 回应**，再进入 \`nextNode\`。
   - **不要为了凑数而塞“假二选一”**：如果一轮对话本就是自然叙述、不需要玩家做抉择，直接省略 \`choices\`（引擎会显示干净的「继续」）即可；一旦给出多个选项，就让每个选项都真正得到贴合该选项的回应（用不同 \`nextNode\` 走向不同分支，或至少给出针对性的 \`reply\` 与真实后果），避免“无论玩家选什么，下一句都完全无视玩家刚说的话”。
   - 若某个选项会导致角色离场，请确保不把玩家卡死在无法完成前置任务的状态。
-- \`DialogueChoice\`（以及 \`MechanicActionDef\`）除基础字段 \`label\`、\`nextNode\`、\`reply\`、\`requireFlag\`、\`requireItem\`、\`setFlag\`、\`giveItem\`、\`addClue\`、\`unlockMechanic\`、\`unlockPanel\`、\`advanceQuest\`（没有 \`choice.text\`）外，还支持 **\`effects?: WorldEffect[]\`** 驱动连锁反应：
+- \`DialogueChoice\`、\`DialogueNode\`（以及 \`MechanicActionDef\`）除基础字段 \`label\`、\`nextNode\`、\`reply\`、\`requireFlag\`、\`requireItem\`、\`setFlag\`、\`giveItem\`、\`addClue\`、\`unlockMechanic\`、\`unlockPanel\`、\`advanceQuest\`（没有 \`choice.text\`）外，还支持 **\`effects?: WorldEffect[]\`** 驱动连锁反应：
   - \`{ type: "entity_leave", message?, direction? }\`：当前实体离场；
   - \`{ type: "move_npc", actorId?, name, targetRegion?, targetChunk?, arrivalNote }\`：当前 NPC 迈步离场，系统自动在任务手账与小地图里生成可追踪的「赴约」指引、优先沿途预热目标区域地图，并在目标区块生成时交给建造师让该 NPC 带着上下文现身等候（落地后小地图与画布自动吸附到其真实位置）；
-  - \`{ type: "activate_quest", quest }\`：在对话触发后即时激活新线索/约定（无需修改 \`bible/story.ts\`，零剧透且无并行冲突；支持 \`targetRegion\` 区域级指引；若某步只是“抵达某地”的过渡目标，可设 \`autoCompleteOnEnter: true\`，不必在路中间硬放一个名叫地名的悬浮结晶）；
+  - \`{ type: "activate_quest", questId?, quest? }\`：在对话触发后正式将任务/线索写入玩家的冒险手账（支持传 \`questId\` 激活 \`bible/story.ts\` 中潜伏的剧情钩子，或直接传 inline \`quest\`；远方未生成区域只需传 \`targetRegion\`、省略 \`targetChunk\` 即可作为区域级指引）；
+  - \`{ type: "start_battle", encounterId?, bossName?, bossTitle?, bossAppearance?, victoryFlag?, phases?, onVictoryBanner? }\`：暂停大地图并转场进入垂直 STG Boss 符卡弹幕战，胜利后自动置位 \`victoryFlag\`、发放奖励并恢复世界；
   - \`{ type: "prioritize_destination", regionId?, chunk?, reason? }\`：仅在后台优先预热某方向地图而不制造冗余任务标点（适合传闻/风物指向）；
   - \`{ type: "emit_event", eventType, summary, wakeDirector? }\`：向世界事件队列派发自定义事件，需要剧情大转折时可设 \`wakeDirector: true\`。
 - **叙事、实体与标点分层方法论**（让地图清爽、指引与场景严丝合缝）：
-  1. 风景与氛围优先交给地形、建筑地标与自绘像素物件来承载，不必把每个区块塞满一堆漫无目的的可交互小物件——只在真正有鲜活人物邂逅、有意义的线索/抉择或实质机制回报时放置可交互实体；
-  2. 纯风物/吐槽/背景闲聊 → 留在对话或 \`addClue\`，不设任务坐标；
-  3. 模糊传闻/方向暗示（“听说北边湖上冷得像冰窖”）→ 用 \`prioritize_destination\` 静默预热该方向地图，不强行打 GPS 标点；
-  4. **已生成区块铁律**：对话中的 \`move_npc\` 与 \`activate_quest\` 指向的目标区块**必须已经生成且可步行抵达**（\`gsk_wire_dialogue\` 与 \`gsk_check\` 会直接拦截指向未生成区块的对话）。若想把玩家引向尚未生成的远方区域，请用 \`prioritize_destination\`（或 \`gsk_prioritize_map\`）通知后台并行建造师优先预热该方向并在台词里做自然口语引路，不要在对话里派发未生成区块的精确坐标，也无需亲自连环补写外部区块；若目标区块已生成，再用 \`move_npc\` + \`disappearIfFlag\` + \`activate_quest\` 精准锁定；
-  5. 设了 \`blocksPassageUntilFlag: true\` 的拦路角色，请确保其 \`completedIfFlag\` 能在可达的对话选项或关联机制动作中被触发，避免玩家被永久锁路。
+  1. **《旷野之息》式自然发现**：玩家开局进入游戏时任务栏是**完全空白（0 任务）**的。\`bible/story.ts\` 的 \`questChain\` 是给导演与建造师共享的潜伏剧情钩子，绝不会在开局直接倾泻到玩家 HUD；**所有任务都必须通过与 NPC 对话触发 \`activate_quest\` 或 \`move_npc\` 才进入玩家手账**。请让起始神社 \`(0,0)\` 与沿途的角色在自然交谈中把异变线索、委托与约定向玩家托出；
+  2. 风景与氛围优先交给地形、建筑地标与自绘像素物件来承载，不必把每个区块塞满一堆漫无目的的可交互小物件——只在真正有鲜活人物邂逅、有意义的线索/抉择、大地图巡逻妖怪或实质机制回报时放置实体；
+  3. 纯风物/吐槽/背景闲聊 → 留在对话或 \`addClue\`，不设任务坐标；
+  4. **目的地坐标铁律**：对话中的 \`move_npc\` 与 \`activate_quest\` 若显式填写具体的 \`targetChunk: [cx, cy]\`，该区块**必须已经生成且可步行抵达**（否则 \`gsk_check\` 会硬拦截）。若要引导玩家前往尚未生成的远方区域，请**省略 \`targetChunk\`，只填 \`map/regions.ts\` 中有效的 \`targetRegion\`**（或传带有 \`targetRegion\` 的 \`questId\`），引擎会自动入队后台连通预热并在小地图展示区域级方位，落地后自动吸附；
+  5. 设了 \`blocksPassageUntilFlag: true\` 的拦路角色，请确保其 \`completedIfFlag\` 能在可达的对话选项、节点或 \`start_battle\` 胜利标记 / 关联机制动作中被触发，避免玩家被永久锁路。
 - 世界没有固定边长：玩家可以一直向任意方向走下去，\`regions.bounds\` 只是你对“核心舞台”的描述，不是围墙。
-- 角色分工只代表“这次任务交给你的关注点”，不是权限白名单：除只读的 \`sdk/\`、\`lore/\`、\`SEED_SCOPE.md\`、\`AGENTS.md\` 外，\`bible/\`、\`map/\`、\`assets/\`、\`mechanics/\`、\`ui/\`、\`actors/\`、\`features/\` 下的任何模块你都可以新建或修改。
+- 角色分工只代表“这次任务交给你的关注点”，不是权限白名单：除只读的 \`sdk/\`、\`lore/\`、\`SEED_SCOPE.md\`、\`AGENTS.md\` 外，\`bible/\`、\`map/\`、\`assets/\`、\`mechanics/\`、\`encounters/\`、\`ui/\`、\`actors/\`、\`features/\` 下的任何模块你都可以新建或修改。
 - 可用工具：\`write\`、\`edit\`、\`read\`、\`bash\`、\`gsk_check\`、\`gsk_neighbors\`、**\`gsk_world_state\`**（实时查询玩家快照、未消费事件队列、人物动向与某区域/区块是否已生成）、**\`gsk_wire_dialogue\`**（帮你校验对话可达性、自动解析 \`targetRegion\`、检查目的地地图状态、加入优先预热并生成规范 \`effects\` 代码片段）、**\`gsk_prioritize_map\`**（显式优先预热某方向地图）。当前工作目录就是隔离工作区根目录（无需 \`cd /home/...\`，也不要写 \`/tmp/...\`）。所需 SDK 接口、地块表、方位与接缝均已附在上下文中，可直接创作，修改后自动运行 \`gsk_check\`。`;
 
 const DIRECTOR_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
@@ -111,10 +123,11 @@ const DIRECTOR_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
 你负责构筑起始神社 \`(0,0)\` 之外的宏观世界区域（\`map/regions.ts\`）、以渐进多线的方式编织改编剧本（\`bible/story.ts\`），并在开局时顺手把起始神社 \`(0,0)\` 里的第一幕人物与事件落进 \`map/chunks/c_0_0.chunk.ts\`（让玩家看到第一条线索的瞬间，对应的 NPC/异象就已经站在眼前）。
 
 ### 世界与剧本设计方法论
-- **渐进展开、多线交织（绝不一口气剧透整部攻略）**：
-  - 好的 RPG 从不会在开场第 1 秒就把从序章到终幕的所有十几个任务节点全拍在玩家脸上。
-  - **开局只需铺开“眼前这一幕”**：给出开篇的异变切入点（例如眼下的一两条主线牵引），再顺手埋下 1～2 条不同方向、风格各异的**支线或传闻**（\`track: "side" | "rumor"\`），让玩家一出门就有“我想先去那边看看”的选择感。
-  - **边玩边长**：随着玩家完成眼前的目标、走进新区域或做出意想不到的选择，你会被再次唤起，基于玩家的真实经历续写下一幕、展开反转或生长新的支线与区域。你也可以用 \`unlockIfFlag\` / \`unlockIfAnyFlag\` 让某些后续节点在达成前置标记后才渐进浮现。
+- **《旷野之息》式零开局任务与对话发现（绝不在开场第 1 秒往 HUD 倒任务墙）**：
+  - 玩家刚踏进博丽神社 \`(0,0)\` 时，界面上**没有任何强塞的任务**，可以自由环顾神社、主动与站在境内的熟人或异象搭话。
+  - \`bible/story.ts\` 中的 \`questChain\` 是给总导演与建造师共享的**潜伏剧情钩子（latent hooks）**，不会自动弹出到玩家界面；只有当玩家与神社或野外 NPC 对话并触发 \`effects: [{ type: "activate_quest", questId: "..." }]\`（或内联 \`quest\`、或 \`move_npc\` 赴约）时，对应的冒险线索才会以发现提示的方式写入手账！
+  - 因此，在起始神社 \`(0,0)\` 放置开场人物时，请把第一幕的核心引子与 1～2 条趣味传闻/支线自然编入他们的对话选项（使用 \`activate_quest\` 指向有效 \`targetRegion\` 或 \`questId\`，或 \`move_npc\` 指向有效 \`targetRegion\`），让玩家通过真实的交谈亲手揭开异变序幕。
+  - **边玩边长**：随着玩家完成眼前的目标、走进新区域或做出意想不到的选择，你会被再次唤起，基于玩家的真实经历续写下一幕、展开反转或生长新的支线与区域。
 - **空间尺度与可达性节奏**：
   - 1 个区块 = 16×16 格 ≈ 完整一屏（步行 3～4 秒），地图在后台随玩家探索实时生成。
   - **首幕（\`chapter: 0\`）的邻近区域与第一站目标请贴近神社，设在距离 \`(0,0)\` 仅 1～3 格的近处**（例如 \`[0, 2]\`、\`[-2, 1]\`、\`[0, -2]\`），这样玩家走出神社 1～2 屏就能踏入约定的风景与剧情舞台，绝不会因为第一站被放去 8～11 格开外而撞上大片未生成空白；后续篇章的远方深层区域可自然排在 4～7 格开外，随玩家深入逐步展开。
@@ -152,13 +165,12 @@ export default defineStory({
       chapterIndex: 0,
       track: "main", // "main" 主线 | "side" 支线 | "rumor" 传闻（可多线并行）
       group: "红雾初现", // 可选：归属的剧情线名称
-      // unlockIfFlag: "flag_prev", // 可选：达成某标记后才渐进浮现；不填则立即可见
+      // unlockIfFlag: "flag_prev", // 可选：潜伏钩子默认仅在 NPC 对话 activate_quest 后对玩家显现
       title: "阶段目标名",
       description: "事件与调查内容",
-      targetChunk: [0, 0],
-      targetTile: [8, 8],
-      targetEntityId: "ent_...",
-      targetName: "实体名称",
+      targetRegion: "region_id",
+      targetChunk: [0, -2],
+      targetName: "实体或目标名称",
       completeFlag: "flag_...",
       hint: "与 targetChunk 屏幕坐标方向一致的探索提示"
     }
@@ -302,6 +314,9 @@ ${tilesDoc}
 - **前期善用素材库，深入勇于自绘**：素材库里的 21 种地标足以帮你快速建立东方辨识度；当探索步入新奇区域、Boss 祭坛或你想端出一个独一无二的奇物/角色外观时，可以先写一个 \`assets/<id>.asset.ts\` 亲手绘制像素图，再放进当前区块。
 - **利落高效的创作节奏**：直接用 TypeScript 的 \`createChunkLayout\` / \`createPixelCanvas\` 写出区块与素材并交由 \`gsk_check\` 一次性校验即可，**不必在 \`bash\` 里反复写临时 Python/Node 脚本去手工验格或打草稿**——把宝贵的时间留给玩家眼前马上要踏入的风景与鲜活对话。
 - **零冲突接线与层区分提示**：在本区块里新增的支线/传闻可直接用对话选项里的 \`effects: [{ type: "activate_quest", quest: {...} }]\`（或调用 \`gsk_wire_dialogue\`）即时激活，无需与并行建造师争抢修改 \`bible/story.ts\`；编写地图数组时注意 \`,\`、\`;\`、\`:\`、\`=\` 属于 \`ground\` 地面字符，\`overlay\` 留空一律用 \`.\`。
+- **大地图即时战斗与 Boss 垂直 STG 符卡战**：
+  - 在神社 \`(0,0)\` 之外的野外/林道/湖畔/遗迹区块，可根据氛围点缀 1～3 名巡逻的杂兵妖怪（\`kind: "enemy"\`，配 \`combat: { hp, speed, aggroRadius, patrolRadius, pattern: "aimed"|"ring"|"spread"|"spiral"|"dash", fireIntervalMs, bulletSpeed, bulletColor, damage, defeatFlag?, dropItem? }\`），让玩家走出神社就能体验《奇奇怪界》式的即时射击、近战消弹与闪避动作战斗；
+  - 当区块出现真正的东方 Boss（\`kind: "boss"\`，如露米娅、琪露诺、美铃等）时，请编写 \`encounters/<id>.encounter.ts\`（调用 \`defineEncounter({ id, bossName, bossTitle, bossAppearance, arenaTheme, phases: [...], victoryFlag, victoryItems?, victoryClues?, onVictoryBanner? })\`），并在 Boss 实体上填 \`encounterId\` 且于对话触发 \`effects: [{ type: "start_battle", encounterId: "<id>", victoryFlag: "..." }]\`（也可直接在 \`start_battle\` 内联 \`phases\`），让玩家进入正宗的多阶段东方垂直 STG 弹幕战（支持 \`ring | spiral | aimed | fan | laser | rain | burst | freeze\` 等弹幕原语）！不要再用一句对话就让 Boss 认输。
 
 ### 创作利器（完全可选，接口已完整列出，无需翻看 sdk 源码）
 1. **链式构图工具 \`createChunkLayout(baseGroundChar = ",")\`**（也可直接手写 16×16 字符串数组）：
@@ -324,7 +339,7 @@ ${BUILDER_ASSET_EXAMPLE}`;
 const RULESMITH_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
 
 ## 你的角色：规则工匠 Agent（Rulesmith）
-你负责围绕当前异变、主角性格与玩家刚刚经历的探索事件，创作鲜活、有反馈感的可执行规则机制 \`mechanics/<mechanicId>.ts\`。
+你负责围绕当前异变、主角性格与玩家刚刚经历的探索事件，创作鲜活、有反馈感的可执行规则机制 \`mechanics/<mechanicId>.ts\`，也可在需要时为重要头目编排多阶段 STG 符卡战剧本 \`encounters/<encounterId>.encounter.ts\`（使用 \`defineEncounter\`）。
 
 ### 机制设计方法论
 - **与剧情和角色共鸣**：好的机制不是冰冷的数值表，而是把当前异变的奇特法则（如红雾灵压、春度收集、月相紊乱、信仰共鸣等）和当前主角的个性手腕变成玩家可以亲手把玩的互动能力。
@@ -450,13 +465,40 @@ function summarizeRegionsForPrompt(regions: RegionsData | null): string {
     .join("\n");
 }
 
+function collectEntityFlags(e: ChunkData["entities"][number]): string[] {
+  const out = new Set<string>();
+  if (e.completedIfFlag) out.add(`completedIf=${e.completedIfFlag}`);
+  if (e.combat?.defeatFlag) out.add(`defeatFlag=${e.combat.defeatFlag}`);
+  const scanEffects = (effects?: import("../shared/world/types").WorldEffect[]) => {
+    for (const ef of effects ?? []) {
+      if (ef.type === "set_flag" && ef.flag && ef.value !== false) out.add(ef.flag);
+      if (ef.type === "start_battle" && ef.victoryFlag) out.add(`victory=${ef.victoryFlag}`);
+    }
+  };
+  for (const node of e.dialogue ?? []) {
+    if (node.setFlag) out.add(node.setFlag);
+    scanEffects(node.effects);
+    for (const ch of node.choices ?? []) {
+      if (ch.setFlag) out.add(ch.setFlag);
+      scanEffects(ch.effects);
+    }
+  }
+  return [...out];
+}
+
 function summarizeExistingEntities(compiled: CompiledWorld, excludeKey?: string): string {
   const lines: string[] = [];
   for (const ch of Object.values(compiled.chunks)) {
     const k = chunkKey(ch.cx, ch.cy);
     if (k === excludeKey) continue;
     if (!ch.entities || ch.entities.length === 0) continue;
-    const items = ch.entities.map((e) => `${e.name}(id="${e.id}", kind="${e.kind}")`).join("、");
+    const items = ch.entities
+      .map((e) => {
+        const flags = collectEntityFlags(e);
+        const flagStr = flags.length > 0 ? `, flags=[${flags.join(",")}]` : "";
+        return `${e.name}(id="${e.id}", kind="${e.kind}"${flagStr})`;
+      })
+      .join("、");
     lines.push(`- 区块 (${ch.cx},${ch.cy})「${ch.title ?? ch.region}」：${items}`);
   }
   return lines.length > 0 ? lines.join("\n") : "（目前世界上还没有其他区块的实体）";
@@ -542,6 +584,7 @@ export interface AgentRuntimeHooks {
   getInFlightChunks?: () => Set<string>;
   onPrioritizeMap?: () => void;
   onIncrementalCommit?: (touched: string[]) => Promise<void> | void;
+  onFatalLlmError?: (notice: LlmErrorNotice) => void;
   isStale?: () => boolean;
 }
 
@@ -593,6 +636,7 @@ export async function runDirectorCampaignPlan(
     getInFlightChunks: runtimeHooks?.getInFlightChunks,
     onPrioritizeMap: runtimeHooks?.onPrioritizeMap,
     onIncrementalCommit: runtimeHooks?.onIncrementalCommit,
+    onFatalLlmError: runtimeHooks?.onFatalLlmError,
     isStale: runtimeHooks?.isStale,
     prepare: ({ consumerId }) => {
       const latest = getCompiled();
@@ -607,11 +651,11 @@ export async function runDirectorCampaignPlan(
         ? `\n【起始神社 (0,0) 现有源码（请原样保留 ground / overlay / structures，在 entities 中放入开场人物与事件，与剧本同步提交）】：\n\`\`\`ts\n${originChunkSource}\n\`\`\`\n`
         : "";
       const head = occasion
-        ? `本次任务：${occasion}\n请在 \`bible/story.ts\`（以及需要时的 \`map/regions.ts\` 或已有区块文件）上延续这部渐进式、多线并行的改编剧本——认真消费下方新事件队列，回应玩家刚刚的坐标、选择与人物去向，推进新的篇章悬念、主线与支线。`
+        ? `本次任务：${occasion}\n请在 \`bible/story.ts\`（以及需要时的 \`map/regions.ts\` 或已有区块文件）上延续这部渐进式、多线并行的改编剧本——认真消费下方新事件队列与各实体已有 flags，回应玩家刚刚的坐标、选择与人物去向，推进新的篇章悬念、主线与支线。`
         : `本次任务：以当前玩家主角「${hero.name}」为主视角，为《${campaign.game.titleZh}》（gameId="${campaign.game.id}"，异变：${campaign.game.incident}）迅速开启冒险（你每写完一个通过检查的文件，系统都会立刻实时上架给玩家）：
-1. 先写入 \`map/regions.ts\`（宏观区域画卷；它一上架，4 个并行建造师就会立刻在后台铺开四周区块）；
-2. 再写入 \`bible/story.ts\`（**渐进、多线开篇**——先展开眼前这一幕的主线钩子与 1～2 条不同方向的支线/传闻，不要一口气剧透完整部十几个节点的攻略；后续会随玩家游玩继续唤起你演进）；
-3. 最后写入 \`map/chunks/c_0_0.chunk.ts\`（原样保留神社的 \`ground\`、\`overlay\`、\`structures\`，只在 \`entities\` 中布置开场人物与事件；**注意：对话里的 \`move_npc\` / \`activate_quest\` 必须指向已生成的区块（否则会被 \`gsk_check\` 拦截）——如果目标区块尚未生成，请用 \`prioritize_destination\` 后台预热方向并在台词里做自然口语引路，不要在此刻派发未生成区块的精确坐标**）。
+1. 先写入 \`map/regions.ts\`（宏观区域画卷；它一上架，后台并行建造师就会立刻铺开神社紧邻前沿）；
+2. 再写入 \`bible/story.ts\`（**《旷野之息》式潜伏剧情钩子**——\`questChain\` 中的任务默认**不会**在开局弹出，只有玩家与 NPC 对话触发 \`activate_quest\` 时才会显现；请准备眼前这一幕的核心线索与 1～2 条不同方向的支线/传闻）；
+3. 最后写入 \`map/chunks/c_0_0.chunk.ts\`（原样保留神社的 \`ground\`、\`overlay\`、\`structures\`，只在 \`entities\` 中布置开场人物与事件，并在他们的对话选项中通过 \`effects: [{ type: "activate_quest", questId: "..." }]\` 或仅填 \`targetRegion\`（省略未生成 \`targetChunk\`）的 \`activate_quest\` / \`move_npc\` 自然把开篇任务交给玩家！注意：对话里若显式填具体 \`targetChunk\` 则该区块必须已生成，远方未生成区域请只填有效 \`targetRegion\`）。
 **节奏提醒**：完成上述 3 个文件并通过检查即可立刻结束，把外部区块、规则机制与界面面板留给后台并行建造师、规则工匠与界面画师接力完成，让玩家第一时间就能开始游玩！`;
       const ctxBlock = buildPlayerAndQueueBlock(consumerId, latest, getPlayer, runtimeHooks);
       const userBrief = `${head}${existingSummary}${questProgress}${shrineOriginBlock}
@@ -630,8 +674,10 @@ ${ctxBlock.text}
 
 /* ───────── 2. 地形与剧情建造师（Builder & Writer）：实时生成区块地形与实体（零兜底） ───────── */
 
-/** 并行 Builder 会话数：玩家同时逼近多个方向时，多个区块可以同时生长 */
-export const BUILDER_POOL_SIZE = 4;
+/** 并行 Builder 会话数（A-8.2：默认保守为 2，可通过 GSK_BUILDER_POOL_SIZE 调整至 1..4） */
+const _envBuilderPool = Number(process.env.GSK_BUILDER_POOL_SIZE);
+export const BUILDER_POOL_SIZE =
+  Number.isFinite(_envBuilderPool) && _envBuilderPool >= 1 ? Math.min(4, Math.floor(_envBuilderPool)) : 2;
 
 export async function generateChunkWithBuilder(
   cx: number,
@@ -677,6 +723,7 @@ export async function generateChunkWithBuilder(
     getInFlightChunks: runtimeHooks?.getInFlightChunks,
     onPrioritizeMap: runtimeHooks?.onPrioritizeMap,
     onIncrementalCommit: runtimeHooks?.onIncrementalCommit,
+    onFatalLlmError: runtimeHooks?.onFatalLlmError,
     isStale: runtimeHooks?.isStale,
     prepare: ({ consumerId }) => {
       const latest = getCompiled();
@@ -697,14 +744,28 @@ export async function generateChunkWithBuilder(
       const questStepsHere = allQuests.filter(
         (q) => q.targetChunk[0] === cx && q.targetChunk[1] === cy,
       );
+      const regionNames = new Set((latest.regions?.regions ?? []).map((r) => r.name));
       const questRequirementText = questStepsHere.length > 0
-        ? `【规划在本区块的剧情目标（请在 entities 中呈现对应实体）】：\n` +
-          questStepsHere.map((q) =>
-            `- 实体 id="${q.targetEntityId ?? `ent_${q.id}`}", name="${q.targetName}", 坐标约 [${q.targetTile?.[0] ?? 8}, ${q.targetTile?.[1] ?? 8}], completedIfFlag="${q.completeFlag}"\n` +
-            `  内容：${q.title} —— ${q.description}\n` +
-            `  可在该实体的 dialogue 选项中设置 \`setFlag: "${q.completeFlag}"\`，并按剧情灵感触发 \`effects\` / \`unlockMechanic\` / \`unlockPanel\`。`,
-          ).join("\n")
-        : `【自由创作空间】：结合当前剧目《${latest.story?.title ?? campaign.game.titleZh}》与本区域氛围，自由决定是否布置有趣的角色、线索、奇物或静谧的风景留白（避开已出场与已规划在其他区块的核心角色，也不要把当前玩家「${hero.name}」生成为 NPC）。`;
+        ? `【规划在本区块的剧情钩子（请区分人物/物件目标与区域级目标）】：\n` +
+          questStepsHere.map((q) => {
+            const isRegionHook =
+              !q.targetEntityId &&
+              (Boolean(q.targetRegion && (!q.targetName || regionNames.has(q.targetName))) ||
+                regionNames.has(q.targetName));
+            if (isRegionHook) {
+              return (
+                `- [区域级钩子] 目标区域「${q.targetName || regionObj?.name || regInfo.id}」，完成标记 completedIfFlag="${q.completeFlag}"\n` +
+                `  内容：${q.title} —— ${q.description}\n` +
+                `  **注意**：这是区域/地名级钩子，绝不要把 NPC 的名字直接起成地名「${q.targetName}」！请构思符合本区域风土的真实居民、妖怪、线索物件或 Boss，并在其对话/战斗胜利中设置 \`setFlag: "${q.completeFlag}"\`（或 \`victoryFlag: "${q.completeFlag}"\`）。`
+              );
+            }
+            return (
+              `- [实体级钩子] 建议实体 id="${q.targetEntityId ?? `ent_${q.id}`}", name="${q.targetName}", 坐标约 [${q.targetTile?.[0] ?? 8}, ${q.targetTile?.[1] ?? 8}], completedIfFlag="${q.completeFlag}"\n` +
+              `  内容：${q.title} —— ${q.description}\n` +
+              `  可在该实体的对话节点/选项（或 Boss 战 \`start_battle.victoryFlag\`）中设置 \`"${q.completeFlag}"\`，并按剧情灵感触发 \`effects\` / \`unlockMechanic\` / \`unlockPanel\`。`
+            );
+          }).join("\n")
+        : `【自由创作空间】：结合当前剧目《${latest.story?.title ?? campaign.game.titleZh}》与本区域氛围，自由决定是否布置有趣的角色、巡逻妖怪（\`kind: "enemy"\` + \`combat\`）、线索、奇物或静谧的风景留白（避开已出场与已规划在其他区块的核心角色，也不要把当前玩家「${hero.name}」生成为 NPC）。`;
 
       const pendingArrivals = runtimeHooks?.runtime.getPendingArrivalsForChunk(cx, cy, regInfo.id) ?? [];
       const arrivalSection = pendingArrivals.length > 0
@@ -812,6 +873,7 @@ export async function generateGrowthWithRulesmithAndInterface(opts: {
       getInFlightChunks: runtimeHooks?.getInFlightChunks,
       onPrioritizeMap: runtimeHooks?.onPrioritizeMap,
       onIncrementalCommit: runtimeHooks?.onIncrementalCommit,
+      onFatalLlmError: runtimeHooks?.onFatalLlmError,
       isStale: runtimeHooks?.isStale,
       prepare: ({ consumerId }) => {
         const latest = getCompiled();
@@ -855,6 +917,7 @@ ${ctxBlock.text}`;
       getInFlightChunks: runtimeHooks?.getInFlightChunks,
       onPrioritizeMap: runtimeHooks?.onPrioritizeMap,
       onIncrementalCommit: runtimeHooks?.onIncrementalCommit,
+      onFatalLlmError: runtimeHooks?.onFatalLlmError,
       isStale: runtimeHooks?.isStale,
       prepare: ({ consumerId }) => {
         const latest = getCompiled();

@@ -95,6 +95,7 @@ export async function checkWorkingTree(
   const mechanics: Record<string, MechanicDef> = { ...(existingCompiled?.mechanics ?? {}) };
   const panels: Record<string, UIPanelDef> = { ...(existingCompiled?.panels ?? {}) };
   const assets: Record<string, CustomAssetDef> = { ...(existingCompiled?.assets ?? {}) };
+  const encounters: Record<string, EncounterDef> = { ...(existingCompiled?.encounters ?? {}) };
 
   const targetList = targets === undefined
     ? null
@@ -198,8 +199,24 @@ export async function checkWorkingTree(
     if (v.data) mechanics[v.data.id] = v.data;
   }
 
+  // 4.5) encounters/*.ts（Boss 垂直 STG 弹幕战剧本定义）
+  const encounterFiles = wt.list("encounters").filter((f) => f.endsWith(".ts") && shouldCheck(f));
+  for (const file of encounterFiles) {
+    markChecked(file);
+    const ev = await evalWorldModule(file, wt.read(file)!);
+    diagnostics.push(...ev.diagnostics);
+    if (!ev.value) continue;
+    const v = validateEncounter(file, ev.value, "agent");
+    diagnostics.push(...v.diagnostics);
+    if (v.data) encounters[v.data.id] = v.data;
+  }
+
   // 5) map/chunks/*.chunk.ts
-  const chunkFiles = wt.list("map/chunks").filter((f) => f.endsWith(".chunk.ts") && shouldCheck(f));
+  // A-1: 只要本次检查涉及任意区块，就一并重新编译 wt.touched 中所有未提交的脏区块，
+  // 保证 BFS 与邻居接缝校验永远基于最新编辑后的邻块（绝不命中陈旧 existingCompiled 缓存）。
+  const allChunkFiles = wt.list("map/chunks").filter((f) => f.endsWith(".chunk.ts"));
+  const checkingAnyChunk = allChunkFiles.some((f) => shouldCheck(f));
+  const chunkFiles = allChunkFiles.filter((f) => shouldCheck(f) || (checkingAnyChunk && wt.touched.has(f)));
   const checkedChunkCoords: { file: string; cx: number; cy: number }[] = [];
   for (const file of chunkFiles) {
     markChecked(file);
@@ -414,13 +431,20 @@ export async function checkWorkingTree(
       }
     }
 
-    // 5.7) 对话目的地已生成硬闸门：严禁在对话选项里把 move_npc 或 activate_quest 的下一步坐标指向尚未生成（或不可步行抵达）的区块！
+    // 5.7) 对话目的地已生成硬闸门（A-6 v1.1）：
+    // - 若 move_npc 或 activate_quest 显式指定了具体的 targetChunk: [cx, cy]，该区块必须已经生成且可从 (0,0) 步行抵达（硬拦截）；
+    // - 若仅指定了 map/regions.ts 中的有效 targetRegion（或引用含有效 targetRegion 的 questId，不指定未生成的具体 targetChunk），
+    //   则允许作为区域级引导放行（引擎会自动入队后台连通预热，落地后由 resolveQuestTarget/reconcileCast 自动吸附）；
+    // - 未知/无效的 targetRegion 或已生成但不可步行抵达的目标一律硬拦截。
     const availableChunkList = Object.values(chunks)
       .filter((c) => !walkableChunks || walkableChunks.has(chunkKey(c.cx, c.cy)))
       .sort((a, b) => (Math.abs(a.cx) + Math.abs(a.cy)) - (Math.abs(b.cx) + Math.abs(b.cy)))
       .slice(0, 16)
       .map((c) => `(${c.cx},${c.cy})${c.title ? `「${c.title}」` : ""}`)
       .join("、") || "(0,0)";
+    const validRegionIds = new Set((regions?.regions ?? []).map((r) => r.id));
+    const hasConcreteChunk = (c: unknown): c is [number, number] =>
+      Array.isArray(c) && c.length === 2 && Number.isFinite(c[0]) && Number.isFinite(c[1]);
 
     for (const item of checkedChunkCoords) {
       const ck = chunkKey(item.cx, item.cy);
@@ -430,28 +454,49 @@ export async function checkWorkingTree(
         const ent = curChunk.entities[ei];
         for (let ni = 0; ni < (ent.dialogue?.length ?? 0); ni++) {
           const node = ent.dialogue[ni];
+          const effectBuckets: { loc: string; effects: typeof node.effects }[] = [];
+          if (Array.isArray(node.effects) && node.effects.length > 0) {
+            effectBuckets.push({ loc: `dialogue[${ni}]`, effects: node.effects });
+          }
           for (let ci = 0; ci < (node.choices?.length ?? 0); ci++) {
             const ch = node.choices![ci];
-            for (const ef of ch.effects ?? []) {
+            if (Array.isArray(ch.effects) && ch.effects.length > 0) {
+              effectBuckets.push({ loc: `dialogue[${ni}].choices[${ci}]`, effects: ch.effects });
+            }
+          }
+          for (const bucket of effectBuckets) {
+            for (const ef of bucket.effects ?? []) {
               if (!ef || typeof ef !== "object") continue;
               if (ef.type === "move_npc") {
+                const concrete = hasConcreteChunk(ef.targetChunk);
+                const hasValidRegion = Boolean(ef.targetRegion && validRegionIds.has(ef.targetRegion));
+                if (ef.targetRegion && validRegionIds.size > 0 && !hasValidRegion) {
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) ${bucket.loc} 的 move_npc 引用了不存在的区域 targetRegion=${JSON.stringify(ef.targetRegion)}（有效区域：${[...validRegionIds].join(", ")}）。`,
+                  });
+                  continue;
+                }
                 const dest = resolveDestinationChunk(regions, { regionId: ef.targetRegion, chunk: ef.targetChunk });
                 if (!dest) {
                   diagnostics.push({
                     severity: "error",
                     file: item.file,
-                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) dialogue[${ni}].choices[${ci}] 的 move_npc 无法解析目标坐标（targetRegion=${JSON.stringify(ef.targetRegion)}）。`,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) ${bucket.loc} 的 move_npc 无法解析目标坐标（targetRegion=${JSON.stringify(ef.targetRegion)}）。`,
                   });
                   continue;
                 }
                 const [tcx, tcy] = dest.chunk;
                 const tk = chunkKey(tcx, tcy);
                 if (!existingCoords.has(tk)) {
-                  diagnostics.push({
-                    severity: "error",
-                    file: item.file,
-                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 move_npc 指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里把 NPC 下一步赴约坐标指向未生成区块。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一（显式指定 targetChunk）；(2) 改用 prioritize_destination（或 gsk_prioritize_map）交由后台并行建造师预热该方向，对话中只做自然方向指引/传闻留白，不要派发未生成区块的精确坐标，也无需亲自连环补写远方区块。`,
-                  });
+                  if (concrete) {
+                    diagnostics.push({
+                      severity: "error",
+                      file: item.file,
+                      message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 move_npc 指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里把 NPC 下一步赴约的具体坐标 targetChunk 指向未生成区块。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一；(2) 省略 targetChunk 仅填有效的 targetRegion（区域级赴约，交由后台并行预热）。`,
+                    });
+                  }
                 } else if (walkableChunks && chunks[tk] && !walkableChunks.has(tk)) {
                   diagnostics.push({
                     severity: "error",
@@ -461,8 +506,20 @@ export async function checkWorkingTree(
                 }
               } else if (ef.type === "activate_quest") {
                 let questTitle = ef.quest?.title ?? ef.quest?.id ?? ef.questId ?? "未命名任务";
+                let concrete = false;
+                let regionId: string | undefined;
                 let dest: ReturnType<typeof resolveDestinationChunk> = null;
                 if (ef.quest) {
+                  concrete = hasConcreteChunk(ef.quest.targetChunk);
+                  regionId = ef.quest.targetRegion;
+                  if (regionId && validRegionIds.size > 0 && !validRegionIds.has(regionId)) {
+                    diagnostics.push({
+                      severity: "error",
+                      file: item.file,
+                      message: `entities[${ei}] ("${ent.id}" / ${ent.name}) ${bucket.loc} 的 activate_quest（「${questTitle}」）引用了不存在的区域 targetRegion=${JSON.stringify(regionId)}（有效区域：${[...validRegionIds].join(", ")}）。`,
+                    });
+                    continue;
+                  }
                   dest = resolveDestinationChunk(regions, {
                     regionId: ef.quest.targetRegion,
                     chunk: ef.quest.targetChunk,
@@ -471,6 +528,9 @@ export async function checkWorkingTree(
                   const foundQ = story?.questChain?.find((q) => q.id === ef.questId);
                   if (foundQ) {
                     questTitle = foundQ.title;
+                    regionId = foundQ.targetRegion;
+                    // 引用 story.questChain 时，若带有有效 targetRegion 则视为区域级目标；否则校验其具体 targetChunk
+                    concrete = !(regionId && validRegionIds.has(regionId));
                     dest = resolveDestinationChunk(regions, {
                       regionId: foundQ.targetRegion,
                       chunk: foundQ.targetChunk,
@@ -481,18 +541,20 @@ export async function checkWorkingTree(
                   diagnostics.push({
                     severity: "error",
                     file: item.file,
-                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) dialogue[${ni}].choices[${ci}] 的 activate_quest（「${questTitle}」）无法解析目标坐标。`,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) ${bucket.loc} 的 activate_quest（「${questTitle}」）无法解析目标坐标。`,
                   });
                   continue;
                 }
                 const [tcx, tcy] = dest.chunk;
                 const tk = chunkKey(tcx, tcy);
                 if (!existingCoords.has(tk)) {
-                  diagnostics.push({
-                    severity: "error",
-                    file: item.file,
-                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 activate_quest（「${questTitle}」）指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里派发指向未生成区块的任务坐标。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一（显式指定 targetChunk）；(2) 改用 prioritize_destination（或 gsk_prioritize_map）交由后台并行建造师预热该方向，对话中只做自然方向指引/传闻留白，不要派发未生成区块的精确坐标，也无需亲自连环补写远方区块。`,
-                  });
+                  if (concrete) {
+                    diagnostics.push({
+                      severity: "error",
+                      file: item.file,
+                      message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 activate_quest（「${questTitle}」）指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里派发指向未生成区块的具体坐标 targetChunk。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一；(2) 省略 targetChunk 仅填有效的 targetRegion（区域级线索，交由后台并行预热）。`,
+                    });
+                  }
                 } else if (walkableChunks && chunks[tk] && !walkableChunks.has(tk)) {
                   diagnostics.push({
                     severity: "error",
@@ -528,6 +590,7 @@ export async function checkWorkingTree(
     /^assets\/[^/]+\.ts$/.test(p) ||
     /^map\/chunks\/c_-?\d+_-?\d+\.chunk\.ts$/.test(p) ||
     /^mechanics\/[^/]+\.ts$/.test(p) ||
+    /^encounters\/[^/]+\.ts$/.test(p) ||
     /^ui\/[^/]+\.ts$/.test(p);
 
   if (targetList && targetList.length > 0) {
@@ -540,14 +603,14 @@ export async function checkWorkingTree(
         diagnostics.push({
           severity: "warning",
           file: t,
-          message: "未匹配到可校验的世界模块（支持 map/regions.ts、bible/story.ts、assets/*.asset.ts、map/chunks/c_<cx>_<cy>.chunk.ts、mechanics/*.ts、ui/*.ui.ts）",
+          message: "未匹配到可校验的世界模块（支持 map/regions.ts、bible/story.ts、assets/*.asset.ts、map/chunks/c_<cx>_<cy>.chunk.ts、mechanics/*.ts、encounters/*.encounter.ts、ui/*.ui.ts）",
         });
       }
     }
   }
 
   const ok = !diagnostics.some((d) => d.severity === "error");
-  return { compiled: { regions, story, chunks, mechanics, panels, assets }, diagnostics, ok };
+  return { compiled: { regions, story, chunks, mechanics, panels, assets, encounters }, diagnostics, ok };
 }
 
 export function formatDiagnosticsReport(diags: Diagnostic[]): string {

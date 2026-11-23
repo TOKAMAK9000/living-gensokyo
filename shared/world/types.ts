@@ -172,8 +172,8 @@ export type WorldEffect =
       type: "activate_quest";
       /** 若引用 story.questChain 中已有步骤，可传其 id */
       questId?: string;
-      /** 若要即时激活一条新线索/约定，可直接提供步骤定义 */
-      quest?: Omit<QuestStep, "chapterIndex"> & { chapterIndex?: number };
+      /** 若要即时激活一条新线索/约定，可直接提供步骤定义（远方未生成区域可仅填 targetRegion 省略 targetChunk） */
+      quest?: Omit<QuestStep, "chapterIndex" | "targetChunk"> & { chapterIndex?: number; targetChunk?: [number, number] };
     }
   | { type: "complete_quest"; questId: string }
   | {

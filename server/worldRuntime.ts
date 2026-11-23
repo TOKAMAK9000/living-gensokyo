@@ -10,6 +10,7 @@ import {
   CastRelocation,
   ChunkData,
   Dir,
+  LlmErrorNotice,
   PlayerCharacterId,
   PlayerSnapshot,
   PriorityDestination,
@@ -200,6 +201,8 @@ export function createDefaultPlayerSnapshot(character: PlayerCharacterId): Playe
     nearbyEntities: [],
     activeQuestId: null,
     activeQuestTitle: null,
+    discoveredQuestIds: [],
+    pinnedQuestId: null,
     flags: [],
     inventory: [],
     clues: [],
@@ -224,6 +227,14 @@ export class WorldRuntimeState {
   public castRelocations: CastRelocation[] = [];
   /** 运行期由对话/工具即时激活的动态任务步骤（免等下一轮全量编译） */
   public dynamicQuests: QuestStep[] = [];
+  /** 已通过 NPC 对话/人物约定正式发现的任务 id（BotW 式零开局任务机制核心集合） */
+  public discoveredQuestIds = new Set<string>();
+  /** 玩家当前手动置顶追踪的任务 id */
+  public pinnedQuestId: string | null = null;
+  /** 后台 LLM 致命错误通知（如 401/402 余额不足），供前端展示清晰横幅并暂停后台重试 */
+  public llmError: LlmErrorNotice | null = null;
+  /** 后台 Agent 生成/预热暂停开关（用于零成本回归测试与致命错误保护） */
+  public agentsPaused = false;
   /** 高优先级预热目的地（任务目标、NPC 约定地、对话指向地、Agent 显式指定） */
   public priorityDestinations: PriorityDestination[] = [];
 
@@ -239,16 +250,60 @@ export class WorldRuntimeState {
     this.departedEntityIds.clear();
     this.castRelocations = [];
     this.dynamicQuests = [];
+    this.discoveredQuestIds.clear();
+    this.pinnedQuestId = null;
+    this.llmError = null;
+    this.agentsPaused = false;
     this.priorityDestinations = [];
   }
 
   public updatePlayerSnapshot(patch: Partial<PlayerSnapshot>): void {
+    if (Array.isArray(patch.discoveredQuestIds)) {
+      for (const id of patch.discoveredQuestIds) {
+        if (typeof id === "string" && id) this.discoveredQuestIds.add(id);
+      }
+    }
+    if (patch.pinnedQuestId !== undefined) {
+      this.pinnedQuestId = patch.pinnedQuestId ?? null;
+    }
     this.player = {
       ...this.player,
       ...patch,
+      discoveredQuestIds: [...this.discoveredQuestIds],
+      pinnedQuestId: this.pinnedQuestId,
       position: patch.position ? { ...this.player.position, ...patch.position } : this.player.position,
       updatedAt: Date.now(),
     };
+  }
+
+  /** 从本地存档恢复完整的运行态世界覆盖层（A-5） */
+  public restoreRuntimeOverlay(
+    overlay: (Partial<RuntimeWorldOverlay> & { gauges?: Record<string, number> }) | undefined,
+  ): void {
+    if (!overlay || typeof overlay !== "object") return;
+    if (Array.isArray(overlay.departedEntityIds)) {
+      this.departedEntityIds = new Set(overlay.departedEntityIds.filter((x): x is string => typeof x === "string" && x.length > 0));
+    }
+    if (Array.isArray(overlay.castRelocations)) {
+      this.castRelocations = overlay.castRelocations.slice();
+    }
+    if (Array.isArray(overlay.dynamicQuests)) {
+      this.dynamicQuests = overlay.dynamicQuests.slice();
+    }
+    if (Array.isArray(overlay.discoveredQuestIds)) {
+      this.discoveredQuestIds = new Set(overlay.discoveredQuestIds.filter((x): x is string => typeof x === "string" && x.length > 0));
+    }
+    for (const q of this.dynamicQuests) {
+      if (q?.id) this.discoveredQuestIds.add(q.id);
+    }
+    if (overlay.pinnedQuestId !== undefined) {
+      this.pinnedQuestId = overlay.pinnedQuestId ?? null;
+    }
+    if (overlay.gauges && typeof overlay.gauges === "object") {
+      this.player.gauges = { ...overlay.gauges };
+    }
+    this.player.discoveredQuestIds = [...this.discoveredQuestIds];
+    this.player.pinnedQuestId = this.pinnedQuestId;
   }
 
   public pushEvent(input: {
@@ -400,7 +455,11 @@ export class WorldRuntimeState {
     return entry;
   }
 
-  public activateDynamicQuest(compiled: CompiledWorld, step: Omit<QuestStep, "chapterIndex"> & { chapterIndex?: number }): QuestStep | null {
+  public activateDynamicQuest(
+    compiled: CompiledWorld,
+    step: Omit<QuestStep, "chapterIndex" | "targetChunk"> & { chapterIndex?: number; targetChunk?: [number, number] },
+    source?: { sourceNpcId?: string; sourceNpcName?: string; discoveredVia?: "npc_dialogue" | "rendezvous" },
+  ): QuestStep | null {
     const resolved = resolveDestinationChunk(compiled.regions, {
       regionId: step.targetRegion,
       chunk: step.targetChunk,
@@ -411,10 +470,20 @@ export class WorldRuntimeState {
       chapterIndex: step.chapterIndex ?? 0,
       targetRegion: resolved?.regionId ?? step.targetRegion,
       targetChunk,
+      ...(step.sourceNpcId ?? source?.sourceNpcId ? { sourceNpcId: step.sourceNpcId ?? source?.sourceNpcId } : {}),
+      ...(step.sourceNpcName ?? source?.sourceNpcName ? { sourceNpcName: step.sourceNpcName ?? source?.sourceNpcName } : {}),
+      discoveredVia: step.discoveredVia ?? source?.discoveredVia ?? "npc_dialogue",
     };
     const idx = this.dynamicQuests.findIndex((q) => q.id === normalized.id);
     if (idx >= 0) this.dynamicQuests[idx] = normalized;
     else this.dynamicQuests.push(normalized);
+
+    this.discoveredQuestIds.add(normalized.id);
+    this.player.discoveredQuestIds = [...this.discoveredQuestIds];
+    if (!this.pinnedQuestId) {
+      this.pinnedQuestId = normalized.id;
+      this.player.pinnedQuestId = this.pinnedQuestId;
+    }
 
     this.addPriorityDestination(compiled, {
       regionId: normalized.targetRegion,
@@ -428,7 +497,13 @@ export class WorldRuntimeState {
       type: "quest_activated",
       importance: "normal",
       summary: `激活新线索「${normalized.title}」→ (${targetChunk[0]},${targetChunk[1]}) ${normalized.targetName}`,
-      payload: { questId: normalized.id, targetChunk, targetRegion: normalized.targetRegion },
+      payload: {
+        questId: normalized.id,
+        targetChunk,
+        targetRegion: normalized.targetRegion,
+        sourceNpcId: normalized.sourceNpcId,
+        sourceNpcName: normalized.sourceNpcName,
+      },
     });
     return normalized;
   }
@@ -497,6 +572,8 @@ export class WorldRuntimeState {
           appearance: ef.appearance,
         });
         if (reloc) {
+          this.discoveredQuestIds.add(`rendezvous_${reloc.actorId}`);
+          this.player.discoveredQuestIds = [...this.discoveredQuestIds];
           overlayChanged = true;
           const targetKey = chunkKey(reloc.targetChunk[0], reloc.targetChunk[1]);
           if (compiled.chunks[targetKey]) {
@@ -506,11 +583,31 @@ export class WorldRuntimeState {
         }
       } else if (ef.type === "activate_quest") {
         if (ef.quest) {
-          this.activateDynamicQuest(compiled, ef.quest);
+          this.activateDynamicQuest(compiled, ef.quest, {
+            sourceNpcId: context.entityId,
+            sourceNpcName: context.entityName,
+            discoveredVia: "npc_dialogue",
+          });
           overlayChanged = true;
         } else if (ef.questId) {
+          this.discoveredQuestIds.add(ef.questId);
+          this.player.discoveredQuestIds = [...this.discoveredQuestIds];
+          if (!this.pinnedQuestId) {
+            this.pinnedQuestId = ef.questId;
+            this.player.pinnedQuestId = this.pinnedQuestId;
+          }
           const found = compiled.story?.questChain?.find((q) => q.id === ef.questId);
           if (found) {
+            // 将来源 NPC 信息也附到 dynamicQuests 副本中，确保前端 Adventure Log 能展示委托人
+            const withSource: QuestStep = {
+              ...found,
+              ...(context.entityId ? { sourceNpcId: found.sourceNpcId ?? context.entityId } : {}),
+              ...(context.entityName ? { sourceNpcName: found.sourceNpcName ?? context.entityName } : {}),
+              discoveredVia: found.discoveredVia ?? "npc_dialogue",
+            };
+            const existingIdx = this.dynamicQuests.findIndex((q) => q.id === withSource.id);
+            if (existingIdx >= 0) this.dynamicQuests[existingIdx] = withSource;
+            else this.dynamicQuests.push(withSource);
             this.addPriorityDestination(compiled, {
               regionId: found.targetRegion,
               chunk: found.targetChunk,
@@ -518,8 +615,16 @@ export class WorldRuntimeState {
               priority: (found.track ?? "main") === "main" ? 90 : 70,
               source: "quest",
             });
-            overlayChanged = true;
+            this.pushEvent({
+              type: "quest_activated",
+              importance: "normal",
+              cx: context.chunk[0],
+              cy: context.chunk[1],
+              summary: `从「${context.entityName ?? "NPC"}」接获线索「${found.title}」→ (${found.targetChunk[0]},${found.targetChunk[1]}) ${found.targetName}`,
+              payload: { questId: found.id, sourceNpcId: context.entityId, sourceNpcName: context.entityName },
+            });
           }
+          overlayChanged = true;
         }
       } else if (ef.type === "prioritize_destination") {
         const added = this.addPriorityDestination(compiled, {
@@ -559,13 +664,19 @@ export class WorldRuntimeState {
   }
 
   /**
-   * 从编译好的 story.questChain 与区块实体 effects 自动提取优先预热方向：
-   * 即使当前步骤就在 (0,0)，也会提前把“下一个跨区块主线/NPC约定地”排进优先队列，
-   * 绝不会像之前那样先盲目把东西南三面填满而饿死主线所在的北面！
+   * 从已发现的活跃任务（BotW 原则：绝不把未通过 NPC 对话发现的潜伏 questChain 强行塞入预热）
+   * 与当前区块实体的温和指向提取优先预热方向。
    */
   public seedPrioritiesFromCompiled(compiled: CompiledWorld): void {
     const done = new Set(this.player.flags);
-    const steps = [...(compiled.story?.questChain ?? []), ...this.dynamicQuests];
+    const storyDiscovered = (compiled.story?.questChain ?? []).filter((q) => this.discoveredQuestIds.has(q.id));
+    const seenIds = new Set<string>();
+    const steps: QuestStep[] = [];
+    for (const q of [...this.dynamicQuests, ...storyDiscovered]) {
+      if (seenIds.has(q.id)) continue;
+      seenIds.add(q.id);
+      steps.push(q);
+    }
     const pCx = this.player.position.cx;
     const pCy = this.player.position.cy;
 
@@ -599,29 +710,33 @@ export class WorldRuntimeState {
     // 也扫描当前区块实体的 dialogue effects，提前获知对话即将指向的目的地（温和预热）
     const curChunk = compiled.chunks[chunkKey(pCx, pCy)];
     if (curChunk) {
+      const scanEffects = (effects: WorldEffect[] | undefined) => {
+        for (const ef of effects ?? []) {
+          if (ef.type === "move_npc") {
+            this.addPriorityDestination(compiled, {
+              regionId: ef.targetRegion,
+              chunk: ef.targetChunk,
+              reason: `对话中「${ef.name}」即将前往此处`,
+              priority: 78,
+              source: "dialogue",
+            });
+          } else if (ef.type === "prioritize_destination") {
+            this.addPriorityDestination(compiled, {
+              regionId: ef.regionId,
+              chunk: ef.chunk,
+              reason: ef.reason || "开场对话指向此方向",
+              priority: 76,
+              source: "dialogue",
+            });
+          }
+        }
+      };
       for (const ent of curChunk.entities ?? []) {
         if (this.departedEntityIds.has(ent.id)) continue;
         for (const node of ent.dialogue ?? []) {
+          scanEffects(node.effects);
           for (const ch of node.choices ?? []) {
-            for (const ef of ch.effects ?? []) {
-              if (ef.type === "move_npc") {
-                this.addPriorityDestination(compiled, {
-                  regionId: ef.targetRegion,
-                  chunk: ef.targetChunk,
-                  reason: `对话中「${ef.name}」即将前往此处`,
-                  priority: 78,
-                  source: "dialogue",
-                });
-              } else if (ef.type === "prioritize_destination") {
-                this.addPriorityDestination(compiled, {
-                  regionId: ef.regionId,
-                  chunk: ef.chunk,
-                  reason: ef.reason || "开场对话指向此方向",
-                  priority: 76,
-                  source: "dialogue",
-                });
-              }
-            }
+            scanEffects(ch.effects);
           }
         }
       }
@@ -714,15 +829,19 @@ export class WorldRuntimeState {
   }
 
   /**
-   * 挑选下一批最应该立即生成的未生成边界区块（严格四向直接联通生长）。
-   * 强约束：返回的每一块都必须与 `compiled.chunks` 中至少一个已生成区块四向（N/S/W/E）直接邻接，
-   * 绝不跳过尚未落地的中间格而在远方凭空生成孤岛！
+   * 挑选下一批最应该立即生成的未生成边界区块（严格四向直接联通生长 + 邻近距离上限）。
+   * 强约束：
+   * 1. 返回的每一块都必须与 `compiled.chunks` 中至少一个已生成区块四向（N/S/W/E）直接邻接，绝不生成远方孤岛；
+   * 2. A-8.2 邻近边界上限：后台自动预热严格限制在玩家当前位置的邻近前沿内（常规 <= maxPlayerDist=2 格，
+   *    正在追踪/约定的高优方向最多 <= maxPlayerDist+1=3 格），绝不在玩家原地不动时无人值守地一路铺出 5+ 格以外的区块！
    */
   public pickNextPriorityChunks(
     compiled: CompiledWorld,
     inFlightKeys: Set<string>,
     maxCount = 2,
+    maxPlayerDist = 2,
   ): { cx: number; cy: number; reason: string; priority: number }[] {
+    if (this.agentsPaused || this.llmError?.fatal || maxCount <= 0) return [];
     const pCx = this.player.position.cx;
     const pCy = this.player.position.cy;
     const sortedDests = [...this.priorityDestinations].sort((a, b) => b.priority - a.priority || b.ts - a.ts);
@@ -732,6 +851,7 @@ export class WorldRuntimeState {
     const pickForDest = (dest: PriorityDestination, allowBatch: number) => {
       const targetKey = chunkKey(dest.targetChunk[0], dest.targetChunk[1]);
       if (compiled.chunks[targetKey]) return;
+      const distLimit = dest.priority >= 90 ? maxPlayerDist + 1 : maxPlayerDist;
       for (let step = 0; step < allowBatch && chosen.length < maxCount; step++) {
         let minFrontierDist = Infinity;
         for (const k of Object.keys(compiled.chunks)) {
@@ -755,6 +875,8 @@ export class WorldRuntimeState {
         if (!nextFrontier) break;
 
         const [fx, fy] = nextFrontier;
+        const playerDist = Math.abs(fx - pCx) + Math.abs(fy - pCy);
+        if (playerDist > distLimit) break;
         const fDist = Math.abs(dest.targetChunk[0] - fx) + Math.abs(dest.targetChunk[1] - fy);
         // 只挑选真正缩短到目的地距离的直接邻接前沿（绝不绕远路填无关方向）
         if (fDist >= minFrontierDist) break;
@@ -836,6 +958,10 @@ export class WorldRuntimeState {
       castRelocations: this.castRelocations.slice(),
       dynamicQuests: this.dynamicQuests.slice(),
       priorityTargets: sortedTargets,
+      discoveredQuestIds: [...this.discoveredQuestIds],
+      pinnedQuestId: this.pinnedQuestId,
+      llmError: this.llmError,
+      agentsPaused: this.agentsPaused,
     };
   }
 

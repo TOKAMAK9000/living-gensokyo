@@ -42,6 +42,135 @@ import { WorkingTree, WorldRepo } from "./repo";
 import { CompiledWorld, checkWorkingTree, formatDiagnosticsReport } from "./compiler";
 import { WorldRuntimeState } from "./worldRuntime";
 import { WireDialogueInput, formatWireDialogueReport, wireDialogueForAgent } from "./dialogueTool";
+import type { LlmErrorNotice } from "../shared/world/types";
+
+export const DEFAULT_MAX_IDENTICAL_ERRORS = 3;
+export const DEFAULT_MAX_NUDGES = 4;
+export const DEFAULT_MAX_TOOL_CALLS = 28;
+export const BUILDER_ROTATE_TOKEN_THRESHOLD = 32_000;
+export const BUILDER_ROTATE_MAX_TASKS = 5;
+
+/** 识别 401/402/余额不足等致命鉴权/计费错误：命中后立即中止重试并暂停后台预热（零兜底） */
+export function detectFatalLlmError(raw: string): LlmErrorNotice | null {
+  const msg = String(raw ?? "").trim();
+  if (!msg) return null;
+  const is402 = /\b402\b|insufficient\s+balance|insufficient_quota|payment\s+required|余额不足/i.test(msg);
+  if (is402) {
+    return {
+      code: 402,
+      message: "LLM 接口返回 402 / 余额不足（Insufficient Balance），已暂停后台 Agent 生成。请充值或更换 API Key 后继续。",
+      fatal: true,
+    };
+  }
+  const is401 = /\b401\b|invalid[_\s-]?api[_\s-]?key|authentication\s+fail|unauthorized|无效的\s*api\s*key/i.test(msg);
+  if (is401) {
+    return {
+      code: 401,
+      message: "LLM 接口返回 401 / 鉴权失败（API Key 无效），已暂停后台 Agent 生成。请在设置中更新 API Key。",
+      fatal: true,
+    };
+  }
+  return null;
+}
+
+/** 归一化 gsk_check 报错签名，即使文件字节略有变化也能识别连续重复的相同错误 */
+export function normalizeCheckErrorSignature(report: string): string {
+  const lines = String(report ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.includes(": error:") || l.startsWith("✘"));
+  const base = lines.length > 0 ? lines.join("\n") : String(report ?? "").trim();
+  return base.replace(/:\d+:\s*error:/g, ":error:").replace(/\s+/g, " ").trim();
+}
+
+export interface RunLoopGuard {
+  toolCalls: number;
+  nudges: number;
+  lastErrorSig: string;
+  consecutiveSameError: number;
+  tripped: boolean;
+  tripReason: string;
+  recordToolCall(): { tripped: boolean; reason?: string };
+  recordCheckError(report: string): { tripped: boolean; consecutive: number; reason?: string };
+  recordCheckSuccess(): void;
+  recordNudge(): { tripped: boolean; reason?: string };
+  tripFatal(reason: string): void;
+}
+
+export function createRunLoopGuard(limits?: {
+  maxIdenticalErrors?: number;
+  maxNudges?: number;
+  maxToolCalls?: number;
+}): RunLoopGuard {
+  const maxIdenticalErrors = limits?.maxIdenticalErrors ?? DEFAULT_MAX_IDENTICAL_ERRORS;
+  const maxNudges = limits?.maxNudges ?? DEFAULT_MAX_NUDGES;
+  const maxToolCalls = limits?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
+
+  const state: RunLoopGuard = {
+    toolCalls: 0,
+    nudges: 0,
+    lastErrorSig: "",
+    consecutiveSameError: 0,
+    tripped: false,
+    tripReason: "",
+    recordToolCall() {
+      this.toolCalls += 1;
+      if (this.tripped) return { tripped: true, reason: this.tripReason };
+      if (this.toolCalls > maxToolCalls) {
+        this.tripped = true;
+        this.tripReason = `单任务工具调用次数超过安全上限 (${maxToolCalls})，触发熔断中止`;
+        return { tripped: true, reason: this.tripReason };
+      }
+      return { tripped: false };
+    },
+    recordCheckError(report: string) {
+      const sig = normalizeCheckErrorSignature(report);
+      if (sig && sig === this.lastErrorSig) {
+        this.consecutiveSameError += 1;
+      } else {
+        this.lastErrorSig = sig;
+        this.consecutiveSameError = 1;
+      }
+      if (this.consecutiveSameError >= maxIdenticalErrors) {
+        this.tripped = true;
+        this.tripReason = `相同 gsk_check 错误连续重复 ${this.consecutiveSameError} 次，触发防死循环熔断中止：${sig.slice(0, 180)}`;
+        return { tripped: true, consecutive: this.consecutiveSameError, reason: this.tripReason };
+      }
+      return { tripped: false, consecutive: this.consecutiveSameError };
+    },
+    recordCheckSuccess() {
+      this.lastErrorSig = "";
+      this.consecutiveSameError = 0;
+    },
+    recordNudge() {
+      if (this.tripped) return { tripped: true, reason: this.tripReason };
+      if (this.nudges >= maxNudges) {
+        this.tripped = true;
+        this.tripReason = `收尾提醒次数达到上限 (${maxNudges})，触发熔断中止`;
+        return { tripped: true, reason: this.tripReason };
+      }
+      this.nudges += 1;
+      return { tripped: false };
+    },
+    tripFatal(reason: string) {
+      this.tripped = true;
+      this.tripReason = reason;
+    },
+  };
+  return state;
+}
+
+/** A-8.4: Builder 持久会话防上下文膨胀轮转策略 */
+export function shouldRotateRoleSession(
+  role: AgentRole,
+  stats: { tasksCompleted: number; lastInputTokens: number },
+): boolean {
+  if (role !== "builder") return false;
+  return (
+    stats.lastInputTokens >= BUILDER_ROTATE_TOKEN_THRESHOLD ||
+    stats.tasksCompleted >= BUILDER_ROTATE_MAX_TASKS
+  );
+}
 
 export interface TraceEvent {
   id: string;
@@ -91,8 +220,16 @@ interface ActiveRunContext {
   requiredFiles: string[];
   sink: TraceSink;
   lastError: string;
-  /** 已发出的收尾提醒次数（仅用于日志标号，不构成上限） */
+  /** 已发出的收尾提醒次数 */
   nudges: number;
+  /** 防死循环/预算失控熔断器（A-8.1） */
+  loopGuard: RunLoopGuard;
+  /** 本次运行关联的角色会话引用（用于追踪 token 用量与轮转） */
+  session?: RoleSession;
+  /** 致命 LLM 鉴权/余额错误回调 */
+  onFatalLlmError?: (notice: LlmErrorNotice) => void;
+  /** 本次运行是否已触发致命 LLM 错误 */
+  fatalLlmError?: LlmErrorNotice | null;
   /** 上一次收尾提醒时的工作区签名：Agent 在提醒后未做任何改动就再次结束，视为它主动收尾 */
   lastNudgeSignature?: string;
   /** 冲突变基后的基线内容（文件 -> 视为“基线”的内容） */
@@ -108,8 +245,8 @@ export const PI_COMPACTION_POLICY = {
 
 export const PI_HARNESS_SETTINGS = {
   // timeoutMs 是首字节超时（流式响应开始后不再计时），用于发现挂死的连接，而不是限制生成长度
-  stream: { timeoutMs: 120_000, maxRetries: 2 },
-  retry: { enabled: true, maxRetries: 3, baseDelayMs: 1_500 },
+  stream: { timeoutMs: 120_000, maxRetries: 1 },
+  retry: { enabled: true, maxRetries: 1, baseDelayMs: 1_500 },
   compaction: PI_COMPACTION_POLICY,
   afterFailedRun: "continue" as const,
 } as const;
@@ -128,6 +265,10 @@ interface RoleSession {
   queue: Promise<void>;
   pending: number;
   disposed: boolean;
+  /** 该会话自创建/上次轮转以来完成的任务数（用于 A-8.4 Builder 轮转） */
+  tasksCompleted: number;
+  /** 最近一次模型回复的输入 token 总量（含 cacheRead，用于 A-8.4 轮转） */
+  lastInputTokens: number;
 }
 
 const activeRuns = new Map<ConversationId, ActiveRunContext>();
@@ -302,6 +443,7 @@ function isCommittableWorldModulePath(rel: string): boolean {
     /^map\/chunks\/c_-?\d+_-?\d+\.chunk\.ts$/.test(rel) ||
     /^assets\/[^/]+\.ts$/.test(rel) ||
     /^mechanics\/[^/]+\.ts$/.test(rel) ||
+    /^encounters\/[^/]+\.ts$/.test(rel) ||
     /^ui\/[^/]+\.ts$/.test(rel) ||
     /^actors\/[^/]+\.ts$/.test(rel) ||
     /^features\/[^/]+\.ts$/.test(rel)
@@ -504,7 +646,7 @@ function createGensokyoExtension() {
   const gskCheckTool = defineTool({
     name: "gsk_check",
     description:
-      "Run the deterministic Gensokyo compiler and validator (QuickJS sandbox + regions/story/chunks/assets/mechanics/ui validation + shrine origin protection) on the current workspace or a specific relative file path.",
+      "Run the deterministic Gensokyo compiler and validator (QuickJS sandbox + regions/story/chunks/assets/mechanics/encounters/ui validation + shrine origin protection) on the current workspace or a specific relative file path (always includes all dirty sibling edits).",
     parameters: obj(
       {
         path: opt(str({ description: "Optional relative file or directory path, e.g. 'map/chunks/c_1_0.chunk.ts'" })),
@@ -517,17 +659,30 @@ function createGensokyoExtension() {
         return { isError: true, output: [{ type: "text", text: "Error: no active Gensokyo run context" }] };
       }
       syncAllEligibleFiles(runCtx);
-      let targets: string[] = currentCheckTargets(runCtx);
+      // A-1: 永远并入 runCtx.wt.touched 中的所有未提交改动文件，防止编辑邻块 c_0_-4 后单独检查 c_0_-5 时仍命中陈旧编译缓存
+      const targetSet = new Set<string>(currentCheckTargets(runCtx));
       if (args.path && args.path.trim()) {
         const safe = resolveSafeWorkspacePath(runCtx.runDir, args.path);
         if (!safe.ok) {
           return { isError: true, output: [{ type: "text", text: `Error: ${safe.reason}` }] };
         }
-        targets = safe.relPath ? [safe.relPath] : [];
+        if (safe.relPath) targetSet.add(safe.relPath);
       }
+      const targets = [...targetSet];
       const chk = await checkWithRuntimeDiagnostics(runCtx, targets.length ? targets : undefined);
       const report = formatDiagnosticsReport(chk.diagnostics);
-      if (!chk.ok) runCtx.lastError = report;
+      let breakerNote = "";
+      if (!chk.ok) {
+        runCtx.lastError = report;
+        const guardRes = runCtx.loopGuard.recordCheckError(report);
+        if (guardRes.tripped) {
+          runCtx.lastError = guardRes.reason ?? report;
+          emitTrace(runCtx.sink, runCtx.role, "circuit-breaker", runCtx.lastError, "err");
+          breakerNote = `\n⛔ ${runCtx.lastError}。请立即停止重试并结束本轮回复。`;
+        }
+      } else {
+        runCtx.loopGuard.recordCheckSuccess();
+      }
       const checkedAllTouched = [...runCtx.wt.touched].every((f) => targets.includes(f));
       let publishNote = "";
       if (chk.ok && checkedAllTouched) {
@@ -538,7 +693,7 @@ function createGensokyoExtension() {
       }
       return {
         isError: !chk.ok,
-        output: [{ type: "text", text: `${report}${publishNote}` }],
+        output: [{ type: "text", text: `${report}${publishNote}${breakerNote}` }],
       };
     },
   });
@@ -681,6 +836,13 @@ function createGensokyoExtension() {
     async beforeTool(call, api) {
       const runCtx = activeRuns.get(api.conversationId);
       if (!runCtx) return undefined;
+      const guard = runCtx.loopGuard.recordToolCall();
+      if (guard.tripped || runCtx.fatalLlmError) {
+        const reason = runCtx.fatalLlmError?.message ?? guard.reason ?? "Circuit breaker tripped";
+        runCtx.lastError = reason;
+        emitTrace(runCtx.sink, runCtx.role, "circuit-breaker", reason, "err");
+        return { block: `已触发熔断中止（${reason}），请立即结束回复，不要继续调用工具。` };
+      }
       const args = (call.arguments ?? {}) as Record<string, unknown>;
 
       if (call.name === "read" || call.name === "write" || call.name === "edit") {
@@ -750,7 +912,18 @@ function createGensokyoExtension() {
           runCtx.everTouched.add(safe.relPath);
           const chk = await checkWithRuntimeDiagnostics(runCtx, currentCheckTargets(runCtx));
           const report = formatDiagnosticsReport(chk.diagnostics);
-          if (!chk.ok) runCtx.lastError = report;
+          let breakerNote = "";
+          if (!chk.ok) {
+            runCtx.lastError = report;
+            const guardRes = runCtx.loopGuard.recordCheckError(report);
+            if (guardRes.tripped) {
+              runCtx.lastError = guardRes.reason ?? report;
+              emitTrace(runCtx.sink, runCtx.role, "circuit-breaker", runCtx.lastError, "err");
+              breakerNote = `\n⛔ ${runCtx.lastError}。请立即停止重试并结束回复。`;
+            }
+          } else {
+            runCtx.loopGuard.recordCheckSuccess();
+          }
           emitTrace(
             runCtx.sink,
             runCtx.role,
@@ -769,7 +942,7 @@ function createGensokyoExtension() {
             (f) => !runCtx.wt.touched.has(f) && !runCtx.everTouched.has(f),
           );
           const progressNote = !chk.ok
-            ? ""
+            ? breakerNote
             : remaining.length > 0
               ? `\n尚余必需文件待写入：${remaining.join(", ")}`
               : "\n所有必需文件均已通过 gsk_check 并上架，可直接结束回复。";
@@ -817,6 +990,9 @@ function createGensokyoExtension() {
       const usage = message.usage;
       if (usage && (usage.input > 0 || usage.cacheRead > 0)) {
         const totalIn = usage.input + usage.cacheRead;
+        if (runCtx.session) {
+          runCtx.session.lastInputTokens = totalIn;
+        }
         const pct = totalIn > 0 ? Math.round((usage.cacheRead / totalIn) * 100) : 0;
         emitTrace(
           runCtx.sink,
@@ -829,21 +1005,35 @@ function createGensokyoExtension() {
       if (message.stopReason === "error" && message.errorMessage) {
         runCtx.lastError = `model_error: ${message.errorMessage}`;
         emitTrace(runCtx.sink, runCtx.role, "llm-error", message.errorMessage.slice(0, 300), "err");
+        const fatal = detectFatalLlmError(message.errorMessage);
+        if (fatal) {
+          runCtx.fatalLlmError = fatal;
+          runCtx.loopGuard.tripFatal(fatal.message);
+          runCtx.onFatalLlmError?.(fatal);
+        }
       }
     },
 
     async onYield(_answer, api) {
       const runCtx = activeRuns.get(api.conversationId);
       if (!runCtx) return undefined;
+      if (runCtx.loopGuard.tripped || runCtx.fatalLlmError) {
+        return undefined;
+      }
       syncAllEligibleFiles(runCtx);
 
-      // 没有次数上限：只要 Agent 在上一次提醒之后还在推进（工作区有变化），就继续提醒它收尾；
-      // 如果它在提醒后原封不动地再次结束，就尊重它的决定（闸门照常判定）。
+      // A-8.1: 有明确安全熔断上限（最多 4 次 nudge；连续相同错误 >= 3 次或工具调用超上限立即停止）
       const nudge = (reason: string, message: string) => {
         const sig = workspaceSignature(runCtx, reason);
         if (sig === runCtx.lastNudgeSignature) return undefined;
+        const nRes = runCtx.loopGuard.recordNudge();
+        if (nRes.tripped) {
+          runCtx.lastError = nRes.reason ?? reason;
+          emitTrace(runCtx.sink, runCtx.role, "circuit-breaker", runCtx.lastError, "err");
+          return undefined;
+        }
         runCtx.lastNudgeSignature = sig;
-        runCtx.nudges += 1;
+        runCtx.nudges = runCtx.loopGuard.nudges;
         emitTrace(runCtx.sink, runCtx.role, `nudge #${runCtx.nudges}`, reason.split("\n").slice(-3).join(" | ").slice(0, 260), "warn");
         return { continue: message };
       };
@@ -988,6 +1178,8 @@ function getOrCreateRoleSession(
         queue: Promise.resolve(),
         pending: 0,
         disposed: false,
+        tasksCompleted: 0,
+        lastInputTokens: 0,
       };
       roleSessions.set(key, sess);
     }
@@ -1018,6 +1210,7 @@ export async function runPiAgentTask(opts: {
   getInFlightChunks?: () => Set<string>;
   onPrioritizeMap?: () => void;
   onIncrementalCommit?: (touched: string[]) => Promise<void> | void;
+  onFatalLlmError?: (notice: LlmErrorNotice) => void;
   isStale?: () => boolean;
   targetCheckPath?: string;
   requiredFiles?: string[];
@@ -1025,6 +1218,12 @@ export async function runPiAgentTask(opts: {
   poolSize?: number;
   sink: TraceSink;
 }): Promise<PiAgentTaskResult> {
+  if (opts.runtime?.agentsPaused) {
+    return { ok: false, compiled: opts.getCompiled(), error: "后台 Agent 生成已暂停（零兜底）" };
+  }
+  if (opts.runtime?.llmError?.fatal) {
+    return { ok: false, compiled: opts.getCompiled(), error: opts.runtime.llmError.message };
+  }
   const cfg = getLLMConfigFromEnv();
   if (!cfg.apiKey) {
     const reason = "未配置 API Key，无法运行 Agent（本系统不提供离线程序化兜底）";
@@ -1041,6 +1240,26 @@ export async function runPiAgentTask(opts: {
   const runTask = async (): Promise<PiAgentTaskResult> => {
     if (session.disposed) {
       return { ok: false, compiled: opts.getCompiled(), error: "战役会话已切换，已取消旧任务" };
+    }
+    if (opts.runtime?.agentsPaused) {
+      return { ok: false, compiled: opts.getCompiled(), error: "后台 Agent 生成已暂停（零兜底）" };
+    }
+    if (opts.runtime?.llmError?.fatal) {
+      return { ok: false, compiled: opts.getCompiled(), error: opts.runtime.llmError.message };
+    }
+
+    // A-8.4: Builder 持久会话防上下文膨胀轮转（输入 token >= 32k 或累计完成 >= 5 块后自动换新会话）
+    if (session.conversationId && shouldRotateRoleSession(opts.role, session)) {
+      emitTrace(
+        opts.sink,
+        opts.role,
+        "session-rotate",
+        `轮转 ${consumerId} 持久会话防止上下文膨胀（tokens=${session.lastInputTokens}, tasks=${session.tasksCompleted}）`,
+        "ok",
+      );
+      session.conversationId = null;
+      session.tasksCompleted = 0;
+      session.lastInputTokens = 0;
     }
 
     const latestCfg = getLLMConfigFromEnv();
@@ -1073,6 +1292,7 @@ export async function runPiAgentTask(opts: {
       initialFiles: { ...wt.files },
       everTouched: new Set<string>(),
       onIncrementalCommit: opts.onIncrementalCommit,
+      onFatalLlmError: opts.onFatalLlmError,
       isStale: opts.isStale,
       getCompiled: opts.getCompiled,
       runtime: opts.runtime,
@@ -1083,6 +1303,9 @@ export async function runPiAgentTask(opts: {
       sink: opts.sink,
       lastError: "Agent 未能产出通过确定性闸门的代码",
       nudges: 0,
+      loopGuard: createRunLoopGuard(),
+      session,
+      fatalLlmError: null,
       rebasedBase: {},
     };
 
@@ -1135,6 +1358,11 @@ export async function runPiAgentTask(opts: {
           const failMsg = `${live.runFailure.reason}${live.runFailure.detail ? `: ${live.runFailure.detail}` : ""}`;
           runCtx.lastError = failMsg;
           emitTrace(opts.sink, opts.role, `run-${live.runFailure.reason}`, failMsg.slice(0, 320), "err");
+          const fatal = detectFatalLlmError(failMsg);
+          if (fatal && !runCtx.fatalLlmError) {
+            runCtx.fatalLlmError = fatal;
+            runCtx.onFatalLlmError?.(fatal);
+          }
         } else {
           runCtx.lastError = `Pi run ended with status=${settled.status}`;
           emitTrace(opts.sink, opts.role, "run-unanswered", runCtx.lastError, "err");
@@ -1189,6 +1417,7 @@ export async function runPiAgentTask(opts: {
         if (opts.runtime && prepared.consumeUpToSeq !== undefined) {
           opts.runtime.markConsumed(consumerId, prepared.consumeUpToSeq);
         }
+        session.tasksCompleted += 1;
         return {
           ok: true,
           commitId: runCtx.lastPublishedCommitId,
@@ -1210,10 +1439,16 @@ export async function runPiAgentTask(opts: {
         `✔ Agent 产物通过闸门并原子挂载：${touched.join(", ") || commitLabel}`,
         "ok",
       );
+      session.tasksCompleted += 1;
       return { ok: true, commitId: commit.id, compiled: finalCompiled, touched: [...wt.touched] };
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       runCtx.lastError = errMsg;
+      const fatal = detectFatalLlmError(errMsg);
+      if (fatal && !runCtx.fatalLlmError) {
+        runCtx.fatalLlmError = fatal;
+        runCtx.onFatalLlmError?.(fatal);
+      }
       emitTrace(opts.sink, opts.role, "runtime-error", errMsg.slice(0, 320), "err");
       emitTrace(
         opts.sink,

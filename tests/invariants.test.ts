@@ -13,10 +13,10 @@ import { BIOMES } from "../shared/catalog/biomes";
 import { PREFABS } from "../shared/catalog/prefabs";
 import { createFixedShrineOriginChunk } from "../shared/world/shrineOrigin";
 import { chunkDataToSourceTS, mechanicToSourceTS, uiPanelToSourceTS } from "../shared/world/serialize";
-import { compileAndValidateChunk, isTilePassableInChunk, validateCustomAsset, validateMechanic, validateRegions, validateStory, validateUIPanel } from "../shared/world/validator";
+import { compileAndValidateChunk, isTilePassableInChunk, validateCustomAsset, validateEncounter, validateMechanic, validateRegions, validateStory, validateUIPanel } from "../shared/world/validator";
 import { createChunkLayout } from "../shared/world/layout";
 import { CustomAssetDef, MechanicDef, QuestStep, RegionsData, StoryData, UIPanelDef } from "../shared/world/types";
-import { relocationToQuestStep, resolveDialogueNodeIndex, resolveNextDialogueNodeIndex, resolveQuestTarget } from "../shared/world/questLink";
+import { entityCanFulfillQuest, relocationToQuestStep, resolveDialogueNodeIndex, resolveNextDialogueNodeIndex, resolveQuestTarget } from "../shared/world/questLink";
 import { partitionVisibleQuests, pickTrackedQuestStep } from "../src/components/QuestTracker";
 import { detectSpeakerRole } from "../src/components/DialogueBox";
 import { evalWorldModule } from "../server/sandbox";
@@ -35,9 +35,12 @@ import {
 import {
   buildSanitizedEnv,
   checkBashCommandSafety,
+  createRunLoopGuard,
   DEFAULT_BASH_TIMEOUT_SECONDS,
+  detectFatalLlmError,
   PI_COMPACTION_POLICY,
   PI_HARNESS_SETTINGS,
+  shouldRotateRoleSession,
 } from "../server/piRuntime";
 
 const testRegions: RegionsData = {
@@ -746,7 +749,7 @@ export default defineChunk({
                 label: "「好，一会儿见。」",
                 nextNode: null,
                 setFlag: "flag_marisa_talked",
-                npcGoesTo: { targetRegion: "misty_lake", arrivalNote: "在湖畔等灵梦" },
+                npcGoesTo: { targetRegion: "misty_lake", targetChunk: [-1, -3], arrivalNote: "在湖畔等灵梦" },
                 createLead: {
                   id: "lead_lake_meet",
                   track: "main",
@@ -754,6 +757,7 @@ export default defineChunk({
                   description: "魔理沙先去了北方的雾之湖。",
                   hint: "向北穿过林道前往雾之湖。",
                   targetRegion: "misty_lake",
+                  targetChunk: [-1, -3],
                   targetName: "雾雨魔理沙",
                   completeFlag: "flag_marisa_lake_met",
                 },
@@ -796,7 +800,7 @@ export default defineChunk({
                 label: "「好，一会儿见。」",
                 nextNode: null,
                 setFlag: "flag_marisa_talked",
-                npcGoesTo: { targetRegion: "misty_lake", arrivalNote: "在湖畔等灵梦" },
+                npcGoesTo: { targetRegion: "misty_lake", targetChunk: [-1, -3], arrivalNote: "在湖畔等灵梦" },
                 createLead: {
                   id: "lead_lake_meet",
                   track: "main",
@@ -804,6 +808,7 @@ export default defineChunk({
                   description: "魔理沙先去了北方的雾之湖。",
                   hint: "向北穿过林道前往雾之湖。",
                   targetRegion: "misty_lake",
+                  targetChunk: [-1, -3],
                   targetName: "雾雨魔理沙",
                   completeFlag: "flag_marisa_lake_met",
                 },
@@ -1475,7 +1480,7 @@ export default defineChunk({
                   nextNode: null,
                   setFlag: "marisa_scouted",
                   effects: [
-                    { type: "move_npc" as const, actorId: "marisa", name: "雾雨魔理沙", targetRegion: "misty_lake", arrivalNote: "在雾之湖等你" },
+                    { type: "move_npc" as const, actorId: "marisa", name: "雾雨魔理沙", targetRegion: "misty_lake", targetChunk: [0, -2] as [number, number], arrivalNote: "在雾之湖等你" },
                     {
                       type: "activate_quest" as const,
                       quest: {
@@ -1606,5 +1611,576 @@ export default defineChunk({
     ]);
     expect(rep.indexOf("一般提醒")).toBeLessThan(rep.indexOf("关键错误"));
     expect(rep.endsWith("✘ gsk check: 1 error(s), 1 warning(s)")).toBe(true);
+  });
+
+  it("A-1: checkWorkingTree with a single target path always unions dirty sibling edits in wt.touched before BFS", async () => {
+    const origin = createFixedShrineOriginChunk();
+    const blockedMidSrc = `
+      import { defineChunk } from "../../sdk";
+      export default defineChunk({
+        biome: "lake",
+        title: "被深水阻断的湖岸",
+        ground: [
+          "WWWWWWWWWWWWWWWW",
+          "WWWWWWWWWWWWWWWW",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+          ",,,,,,,==,,,,,,,",
+        ],
+      });
+    `;
+    const bridgedMidSrc = `
+      import { defineChunk } from "../../sdk";
+      export default defineChunk({
+        biome: "lake",
+        title: "已架桥的湖岸",
+        ground: Array(16).fill(",,,,,,,HH,,,,,,,"),
+      });
+    `;
+    const northTargetSrc = `
+      import { defineChunk } from "../../sdk";
+      export default defineChunk({
+        biome: "lake",
+        title: "湖心栈桥",
+        ground: Array(16).fill("~~~~~~~HH~~~~~~~"),
+      });
+    `;
+    const repo = new WorldRepo({
+      "map/chunks/c_0_0.chunk.ts": chunkDataToSourceTS(origin),
+      "map/chunks/c_0_-1.chunk.ts": blockedMidSrc,
+    });
+    const initial = await checkWorkingTree(repo.checkoutWorkingTree());
+    expect(initial.ok).toBe(true);
+
+    // 模拟 Builder 改好了脏邻块 c_0_-1（架起木桥），然后仅对 c_0_-2 调用 checkWorkingTree
+    const wt = repo.checkoutWorkingTree();
+    wt.write("map/chunks/c_0_-1.chunk.ts", bridgedMidSrc);
+    wt.write("map/chunks/c_0_-2.chunk.ts", northTargetSrc);
+    const singleTargetChk = await checkWorkingTree(wt, ["map/chunks/c_0_-2.chunk.ts"], initial.compiled);
+    expect(singleTargetChk.ok).toBe(true);
+    expect(singleTargetChk.compiled.chunks["0,-2"]).toBeTruthy();
+    expect(singleTargetChk.compiled.chunks["0,-1"]?.title).toBe("已架桥的湖岸");
+  });
+
+  it("A-2: supports DialogueNode-level setFlag/giveItem/addClue/effects and matches them in entityCanFulfillQuest", () => {
+    const origin = createFixedShrineOriginChunk();
+    const res = compileAndValidateChunk(
+      1,
+      0,
+      {
+        biome: "forest",
+        title: "林间小路",
+        ground: Array(16).fill(",,,,,,,==,,,,,,,"),
+        entities: [
+          {
+            id: "ent_node_clue",
+            kind: "npc",
+            name: "线索妖精",
+            x: 7,
+            y: 7,
+            marker: "!",
+            appearance: { hair: "#88c", outfit: "#335", accent: "#fff", hat: "ribbon" },
+            completedIfFlag: "flag_node_clue_done",
+            blocksPassageUntilFlag: true,
+            dialogue: [
+              {
+                id: "n0",
+                speaker: "线索妖精",
+                text: "这是林间飘落的红雾结晶！",
+                setFlag: "flag_node_clue_done",
+                addClue: { id: "c_node", title: "节点级线索", region: "forest", summary: "直接挂在 DialogueNode 上" },
+                giveItem: { id: "i_node", name: "雾露", kind: "clue_item", desc: "节点级道具" },
+                effects: [{ type: "banner", text: "获得雾露" }],
+              },
+            ],
+          },
+        ],
+      },
+      testRegions,
+    );
+    expect(res.data).not.toBeNull();
+    // 节点级 setFlag 解除 blocksPassageUntilFlag，不应误报永久拦路 warning
+    expect(res.diagnostics.some((d) => d.message.includes("永久拦路"))).toBe(false);
+    const ent = res.data!.entities[0];
+    expect(ent.dialogue[0].addClue?.id).toBe("c_node");
+    const q: QuestStep = {
+      id: "q_node",
+      chapterIndex: 0,
+      title: "寻访妖精",
+      description: "打听红雾结晶",
+      targetChunk: [1, 0],
+      targetName: "线索妖精",
+      completeFlag: "flag_node_clue_done",
+      hint: "向东",
+    };
+    expect(entityCanFulfillQuest(ent, q)).toBe(true);
+    const resolved = resolveQuestTarget(q, { "0,0": origin, "1,0": res.data! }, testRegions, {});
+    expect(resolved.resolvedBy).toBe("complete_flag");
+    expect(resolved.entity?.id).toBe("ent_node_clue");
+  });
+
+  it("A-6 & AF-9: blocks concrete ungenerated targetChunk in dialogue while allowing region-level targetRegion and enqueueing prefetch", async () => {
+    const origin = createFixedShrineOriginChunk();
+    const repo = new WorldRepo({
+      "map/chunks/c_0_0.chunk.ts": chunkDataToSourceTS(origin),
+      "map/regions.ts": `
+        import { defineRegions } from "../sdk";
+        export default defineRegions({
+          start: { chunk: [0, 0], tile: [7, 9] },
+          bounds: { minX: -5, minY: -5, maxX: 5, maxY: 5 },
+          regions: [
+            { id: "hakurei_shrine", name: "博丽神社", biome: "shrine_grounds", center: [0, 0], radius: 1.2, description: "起点" },
+            { id: "misty_lake", name: "雾之湖", biome: "lake", center: [0, -2], radius: 1.8, description: "雾之湖" },
+          ],
+        });
+      `,
+      "bible/story.ts": `
+        import { defineStory } from "../sdk";
+        export default defineStory({
+          gameId: "th06",
+          title: "红雾异变",
+          premise: "测试",
+          adaptation: ["测试"],
+          chapters: [{ id: "ch0", title: "序", regions: ["hakurei_shrine", "misty_lake"], summary: "s", objectives: ["o"], minutes: 5 }],
+          questChain: [{
+            id: "q_lake_hook",
+            chapterIndex: 0,
+            track: "main",
+            title: "探查雾之湖",
+            description: "前往北方雾之湖调查红雾源头",
+            targetRegion: "misty_lake",
+            targetName: "雾之湖畔",
+            completeFlag: "flag_lake_checked",
+            hint: "向北前往雾之湖",
+          }],
+          origin: "agent",
+        });
+      `,
+    });
+
+    // 1) 纯区域级 targetRegion（不含未生成具体 targetChunk）与 questId 激活必须通过 checkWorkingTree
+    const wtRegionOk = repo.checkoutWorkingTree();
+    wtRegionOk.write(
+      "map/chunks/c_0_0.chunk.ts",
+      chunkDataToSourceTS({
+        ...origin,
+        entities: [
+          {
+            id: "ent_marisa_region_ok",
+            actorId: "marisa",
+            kind: "npc",
+            name: "雾雨魔理沙",
+            x: 7,
+            y: 7,
+            marker: "!",
+            appearance: { sprite: "marisa", hair: "#f6d36b", outfit: "#2a2a35", accent: "#fff", hat: "witch" },
+            disappearIfFlag: "flag_marisa_went_lake",
+            dialogue: [
+              {
+                id: "start",
+                speaker: "雾雨魔理沙",
+                text: "我先飞去雾之湖那边探路，你也跟过来吧！",
+                choices: [
+                  {
+                    label: "湖边见",
+                    nextNode: null,
+                    setFlag: "flag_marisa_went_lake",
+                    effects: [
+                      { type: "move_npc", actorId: "marisa", name: "雾雨魔理沙", targetRegion: "misty_lake", arrivalNote: "在雾之湖等你" },
+                      { type: "activate_quest", questId: "q_lake_hook" },
+                      {
+                        type: "activate_quest",
+                        quest: {
+                          id: "q_inline_region",
+                          title: "湖畔异变传闻",
+                          description: "打听雾之湖上的冷雾",
+                          targetRegion: "misty_lake",
+                          targetName: "雾之湖",
+                          completeFlag: "flag_inline_done",
+                          hint: "向北走",
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const regionChk = await checkWorkingTree(wtRegionOk);
+    expect(regionChk.ok).toBe(true);
+
+    // 2) wireDialogueForAgent 对纯 targetRegion 放行并自动加入优先预热，而对未生成的具体 targetChunk 严格报错
+    const rt = new WorldRuntimeState("reimu");
+    const wireRegion = wireDialogueForAgent(
+      {
+        cx: 0,
+        cy: 0,
+        entityId: "ent_marisa_region_ok",
+        entityName: "雾雨魔理沙",
+        actorId: "marisa",
+        dialogue: [
+          {
+            id: "s",
+            speaker: "雾雨魔理沙",
+            text: "雾之湖见！",
+            choices: [
+              {
+                label: "好",
+                npcGoesTo: { targetRegion: "misty_lake", arrivalNote: "湖边等你" },
+              },
+            ],
+          },
+        ],
+      },
+      regionChk.compiled,
+      rt,
+    );
+    expect(wireRegion.ok).toBe(true);
+    expect(rt.priorityDestinations.some((d) => d.regionId === "misty_lake")).toBe(true);
+
+    const wireConcrete = wireDialogueForAgent(
+      {
+        cx: 0,
+        cy: 0,
+        entityId: "ent_marisa_bad",
+        entityName: "雾雨魔理沙",
+        dialogue: [
+          {
+            id: "s",
+            speaker: "雾雨魔理沙",
+            text: "去 (0,-2)！",
+            choices: [
+              {
+                label: "好",
+                npcGoesTo: { targetRegion: "misty_lake", targetChunk: [0, -2], arrivalNote: "湖边等你" },
+              },
+            ],
+          },
+        ],
+      },
+      regionChk.compiled,
+      rt,
+    );
+    expect(wireConcrete.ok).toBe(false);
+    expect(wireConcrete.errors.some((e) => e.includes("尚未生成的区块 (0,-2)"))).toBe(true);
+
+    // 3) 未知/不存在的 targetRegion 必须仍然报错
+    const wtBadRegion = repo.checkoutWorkingTree();
+    wtBadRegion.write(
+      "map/chunks/c_0_0.chunk.ts",
+      chunkDataToSourceTS({
+        ...origin,
+        entities: [
+          {
+            id: "ent_bad_reg",
+            kind: "npc",
+            name: "迷路妖精",
+            x: 7,
+            y: 7,
+            marker: "!",
+            appearance: { hair: "#88c", outfit: "#335", accent: "#fff", hat: "ribbon" },
+            dialogue: [
+              {
+                id: "s",
+                speaker: "迷路妖精",
+                text: "去不存在的区域！",
+                choices: [
+                  {
+                    label: "走",
+                    effects: [{ type: "move_npc", name: "迷路妖精", targetRegion: "nonexistent_region", arrivalNote: "去那里" }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const badRegChk = await checkWorkingTree(wtBadRegion);
+    expect(badRegChk.ok).toBe(false);
+    expect(badRegChk.diagnostics.some((d) => d.severity === "error" && d.message.includes("nonexistent_region"))).toBe(true);
+  });
+
+  it("A-8: enforces identical-error/nudge/tool-call circuit-breakers, fatal 401/402 detection, builder session rotation, and bounded prefetch proximity", () => {
+    // 1) 连续 3 次相同 gsk_check 错误触发熔断（即使行号略有变化）
+    const guard = createRunLoopGuard({ maxIdenticalErrors: 3, maxNudges: 4, maxToolCalls: 10 });
+    expect(guard.recordCheckError("map/chunks/c_0_-5.chunk.ts:12: error: 无法从起始神社 (0,0) 步行抵达\n✘ gsk check: 1 error(s)").tripped).toBe(false);
+    expect(guard.recordCheckError("map/chunks/c_0_-5.chunk.ts:18: error: 无法从起始神社 (0,0) 步行抵达\n✘ gsk check: 1 error(s)").tripped).toBe(false);
+    const third = guard.recordCheckError("map/chunks/c_0_-5.chunk.ts:25: error: 无法从起始神社 (0,0) 步行抵达\n✘ gsk check: 1 error(s)");
+    expect(third.tripped).toBe(true);
+    expect(third.consecutive).toBe(3);
+
+    // 2) 最大 nudge 上限与最大工具调用上限熔断
+    const nudgeGuard = createRunLoopGuard({ maxNudges: 4 });
+    expect(nudgeGuard.recordNudge().tripped).toBe(false);
+    expect(nudgeGuard.recordNudge().tripped).toBe(false);
+    expect(nudgeGuard.recordNudge().tripped).toBe(false);
+    expect(nudgeGuard.recordNudge().tripped).toBe(false);
+    expect(nudgeGuard.recordNudge().tripped).toBe(true);
+
+    const toolGuard = createRunLoopGuard({ maxToolCalls: 2 });
+    expect(toolGuard.recordToolCall().tripped).toBe(false);
+    expect(toolGuard.recordToolCall().tripped).toBe(false);
+    expect(toolGuard.recordToolCall().tripped).toBe(true);
+
+    // 3) 401/402 致命计费与鉴权错误识别
+    const err402 = detectFatalLlmError("HTTP 402 Insufficient Balance");
+    expect(err402?.fatal).toBe(true);
+    expect(err402?.code).toBe(402);
+    const err401 = detectFatalLlmError("401 Invalid API key provided");
+    expect(err401?.fatal).toBe(true);
+    expect(err401?.code).toBe(401);
+    expect(detectFatalLlmError("temporary network timeout")).toBeNull();
+
+    // 4) A-8.4 Builder 持久会话轮转策略
+    expect(shouldRotateRoleSession("builder", { tasksCompleted: 2, lastInputTokens: 12_000 })).toBe(false);
+    expect(shouldRotateRoleSession("builder", { tasksCompleted: 2, lastInputTokens: 35_000 })).toBe(true);
+    expect(shouldRotateRoleSession("builder", { tasksCompleted: 5, lastInputTokens: 8_000 })).toBe(true);
+    expect(shouldRotateRoleSession("director", { tasksCompleted: 10, lastInputTokens: 50_000 })).toBe(false);
+
+    // 5) A-8.2 有界预热距离上限：玩家在 (0,0) 原地不动且 (0,-1)..(0,-3) 已生成时，绝不无人值守地继续铺出 (0,-4)/(0,-5)
+    const origin = createFixedShrineOriginChunk();
+    const compiledFar: CompiledWorld = {
+      regions: {
+        start: { chunk: [0, 0], tile: [7, 9] },
+        bounds: { minX: -6, minY: -6, maxX: 6, maxY: 6 },
+        regions: [
+          { id: "hakurei_shrine", name: "博丽神社", biome: "shrine_grounds", center: [0, 0], radius: 1, description: "起点" },
+          { id: "scarlet_mansion", name: "红魔馆", biome: "mansion_grounds", center: [0, -6], radius: 1.5, description: "远处" },
+        ],
+      },
+      story: null,
+      chunks: {
+        "0,0": origin,
+        "0,1": { ...origin, cx: 0, cy: 1 },
+        "1,0": { ...origin, cx: 1, cy: 0 },
+        "-1,0": { ...origin, cx: -1, cy: 0 },
+        "0,-1": { ...origin, cx: 0, cy: -1 },
+        "0,-2": { ...origin, cx: 0, cy: -2 },
+        "0,-3": { ...origin, cx: 0, cy: -3 },
+      },
+    };
+    const rt = new WorldRuntimeState("reimu");
+    rt.addPriorityDestination(compiledFar, {
+      regionId: "scarlet_mansion",
+      chunk: [0, -6],
+      reason: "远方红魔馆",
+      priority: 95,
+      source: "quest",
+    });
+    // 所有紧邻四向 (0,1)/(1,0)/(-1,0)/(0,-1) 均已生成，且朝向 (0,-6) 的下一前沿 (0,-4) 距玩家 4 格 > 上限 3，必须返回空数组
+    expect(rt.pickNextPriorityChunks(compiledFar, new Set(), 2)).toEqual([]);
+
+    // 6) A-8.5 暂停开关生效：agentsPaused=true 时绝不挑选预热区块
+    rt.agentsPaused = true;
+    expect(rt.pickNextPriorityChunks({ ...compiledFar, chunks: { "0,0": origin } }, new Set(), 2)).toEqual([]);
+  });
+
+  it("B-1, B-2 & A-5: tracks discoveredQuestIds exclusively via NPC dialogue effects and restores full runtime overlay", () => {
+    const origin = createFixedShrineOriginChunk();
+    const storyWithLatentHooks: StoryData = {
+      gameId: "th06",
+      title: "红雾异变",
+      premise: "测试",
+      adaptation: ["测试"],
+      chapters: [{ id: "ch0", title: "序", regions: ["hakurei_shrine", "misty_lake"], summary: "s", objectives: ["o"], minutes: 5 }],
+      questChain: [
+        {
+          id: "q_latent_main",
+          chapterIndex: 0,
+          track: "main",
+          title: "查明红雾",
+          description: "去雾之湖看看",
+          targetRegion: "misty_lake",
+          targetChunk: [0, -2],
+          targetName: "雾之湖",
+          completeFlag: "flag_lake_done",
+          hint: "向北",
+        },
+      ],
+      origin: "agent",
+    };
+    const compiled: CompiledWorld = {
+      regions: {
+        start: { chunk: [0, 0], tile: [7, 9] },
+        bounds: { minX: -5, minY: -5, maxX: 5, maxY: 5 },
+        regions: [
+          { id: "hakurei_shrine", name: "博丽神社", biome: "shrine_grounds", center: [0, 0], radius: 1, description: "起点" },
+          { id: "misty_lake", name: "雾之湖", biome: "lake", center: [0, -2], radius: 1.5, description: "湖" },
+        ],
+      },
+      story: storyWithLatentHooks,
+      chunks: { "0,0": origin },
+    };
+    const rt = new WorldRuntimeState("reimu");
+    // 开局：即使 story.questChain 已存在，discoveredQuestIds 严格为空且 seedPrioritiesFromCompiled 不主动塞入未发现主线
+    rt.seedPrioritiesFromCompiled(compiled);
+    expect(rt.discoveredQuestIds.size).toBe(0);
+    expect(rt.priorityDestinations.length).toBe(0);
+
+    // 经由 NPC 对话激活 questId 后，才正式写入 discoveredQuestIds 与委托人 provenance
+    rt.applyEffects(
+      compiled,
+      [{ type: "activate_quest", questId: "q_latent_main" }],
+      { entityId: "ent_marisa_0", entityName: "雾雨魔理沙", chunk: [0, 0] },
+    );
+    expect(rt.discoveredQuestIds.has("q_latent_main")).toBe(true);
+    const dyn = rt.dynamicQuests.find((q) => q.id === "q_latent_main");
+    expect(dyn?.sourceNpcId).toBe("ent_marisa_0");
+    expect(dyn?.sourceNpcName).toBe("雾雨魔理沙");
+    expect(dyn?.discoveredVia).toBe("npc_dialogue");
+
+    const snapOverlay = rt.getRuntimeOverlay();
+    expect(snapOverlay.discoveredQuestIds).toContain("q_latent_main");
+    expect(snapOverlay.pinnedQuestId).toBe("q_latent_main");
+
+    // A-5: 存档恢复完整保留 discoveredQuestIds / departedEntityIds / dynamicQuests / pinnedQuestId / gauges
+    const rt2 = new WorldRuntimeState("reimu");
+    rt2.restoreRuntimeOverlay({
+      ...snapOverlay,
+      departedEntityIds: ["ent_marisa_0"],
+      gauges: { mist: 42 },
+    });
+    expect(rt2.discoveredQuestIds.has("q_latent_main")).toBe(true);
+    expect(rt2.departedEntityIds.has("ent_marisa_0")).toBe(true);
+    expect(rt2.pinnedQuestId).toBe("q_latent_main");
+    expect(rt2.player.gauges.mist).toBe(42);
+  });
+
+  it("C-1: compiles defineEncounter modules in QuickJS sandbox, allows encounters/ writes, and validates overworld enemies + boss start_battle", async () => {
+    expect(canWrite("builder", "encounters/rumia_night.encounter.ts").ok).toBe(true);
+    expect(canWrite("rulesmith", "encounters/rumia_night.encounter.ts").ok).toBe(true);
+
+    const origin = createFixedShrineOriginChunk();
+    const repo = new WorldRepo({
+      "map/chunks/c_0_0.chunk.ts": chunkDataToSourceTS(origin),
+    });
+    const wt = repo.checkoutWorkingTree();
+    wt.write(
+      "encounters/rumia_night.encounter.ts",
+      `
+      import { defineEncounter } from "../sdk";
+      export default defineEncounter({
+        id: "rumia_night",
+        bossName: "露米娅",
+        bossTitle: "宵暗的妖怪",
+        arenaTheme: "night_forest",
+        victoryFlag: "flag_rumia_stg_victory",
+        onVictoryBanner: "暗符散去，宵暗的妖怪落败！",
+        phases: [
+          {
+            isSpellCard: false,
+            hp: 400,
+            durationSec: 25,
+            moveStyle: "patrol",
+            patterns: [{ type: "aimed", count: 5, intervalMs: 900, speed: 150, color: "#ff5a7a" }],
+          },
+          {
+            name: "暗符「境界线」",
+            isSpellCard: true,
+            hp: 650,
+            durationSec: 40,
+            moveStyle: "figure8",
+            patterns: [
+              { type: "ring", count: 16, intervalMs: 1100, speed: 120, color: "#a855f7" },
+              { type: "spiral", count: 8, intervalMs: 260, speed: 140, spinSpeed: 1.8, color: "#f43f5e" },
+            ],
+          },
+        ],
+      });
+      `,
+    );
+    wt.write(
+      "map/chunks/c_0_-1.chunk.ts",
+      `
+      import { defineChunk } from "../../sdk";
+      export default defineChunk({
+        biome: "forest",
+        title: "宵暗林道",
+        ground: Array(16).fill(",,,,,,,==,,,,,,,"),
+        entities: [
+          {
+            id: "enemy_fairy_01",
+            kind: "enemy",
+            name: "红雾小妖精",
+            x: 5,
+            y: 10,
+            marker: "⚔",
+            appearance: { hair: "#7bd389", outfit: "#e05263", accent: "#fff", hat: "wings" },
+            combat: {
+              hp: 40,
+              speed: 42,
+              aggroRadius: 5,
+              patrolRadius: 2,
+              pattern: "spread",
+              fireIntervalMs: 1200,
+              bulletSpeed: 105,
+              bulletColor: "#ff4d6d",
+              damage: 1,
+              defeatFlag: "flag_enemy_fairy_01_down",
+            },
+            dialogue: [{ speaker: "红雾小妖精", text: "别想过去！" }],
+          },
+          {
+            id: "boss_rumia",
+            actorId: "rumia",
+            kind: "boss",
+            name: "露米娅",
+            title: "宵暗的妖怪",
+            x: 8,
+            y: 5,
+            marker: "⚔",
+            encounterId: "rumia_night",
+            completedIfFlag: "flag_rumia_stg_victory",
+            blocksPassageUntilFlag: true,
+            appearance: { hair: "#f5d76e", outfit: "#1f1d2b", accent: "#e11d48", hat: "ribbon" },
+            dialogue: [
+              {
+                id: "start",
+                speaker: "露米娅",
+                text: "是人类吗？正好接我一记暗符吧！",
+                choices: [
+                  {
+                    label: "迎战符卡！",
+                    nextNode: null,
+                    effects: [{ type: "start_battle", encounterId: "rumia_night", victoryFlag: "flag_rumia_stg_victory" }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      `,
+    );
+
+    const chk = await checkWorkingTree(wt);
+    expect(chk.ok).toBe(true);
+    expect(chk.compiled.encounters?.rumia_night?.bossName).toBe("露米娅");
+    expect(chk.compiled.encounters?.rumia_night?.phases.length).toBe(2);
+    const ch = chk.compiled.chunks["0,-1"];
+    expect(ch?.entities.find((e) => e.id === "enemy_fairy_01")?.combat?.pattern).toBe("spread");
+    expect(ch?.entities.find((e) => e.id === "boss_rumia")?.encounterId).toBe("rumia_night");
+    // start_battle.victoryFlag 满足 blocksPassageUntilFlag，不误报永久拦路
+    expect(chk.diagnostics.some((d) => d.message.includes("永久拦路"))).toBe(false);
+
+    // 缺失 phases 的非法 encounter 必须被拦截
+    const badEnc = validateEncounter("encounters/bad.encounter.ts", { id: "bad", bossName: "X", victoryFlag: "f", phases: [] });
+    expect(badEnc.data).toBeNull();
+    expect(badEnc.diagnostics.some((d) => d.severity === "error")).toBe(true);
   });
 });

@@ -74,7 +74,7 @@ function loadGamesIndex(): GameIndexEntry[] {
 
 // ───────── 全局会话状态 ─────────
 let repo: WorldRepo;
-let compiled: CompiledWorld = { regions: null, story: null, chunks: {}, mechanics: {}, panels: {}, assets: {} };
+let compiled: CompiledWorld = { regions: null, story: null, chunks: {}, mechanics: {}, panels: {}, assets: {}, encounters: {} };
 let currentGameId = "th06";
 let currentIncidentName = "红雾异变";
 let currentCharacter: PlayerCharacterId = "reimu";
@@ -92,6 +92,12 @@ const worldRuntime = new WorldRuntimeState("reimu");
 /** 已为哪一版剧本触发过“任务链走完后的续写”，避免重复触发 */
 let storyContinuationFor: string | null = null;
 let reactiveDirectorTimer: NodeJS.Timeout | null = null;
+/** A-8.2: 后台预热并发上限（默认保守为 2，可通过 GSK_PREFETCH_CONCURRENCY 覆盖） */
+const _envPrefetchCap = Number(process.env.GSK_PREFETCH_CONCURRENCY);
+const BG_PREFETCH_CONCURRENCY = Math.min(
+  BUILDER_POOL_SIZE,
+  Number.isFinite(_envPrefetchCap) && _envPrefetchCap >= 1 ? Math.floor(_envPrefetchCap) : 2,
+);
 
 function getPlayerContext(): PlayerContext {
   return { telemetry: telemetryLog.slice(), ...playerState };
@@ -106,7 +112,28 @@ function getRuntimeHooks(seq = campaignSeq): AgentRuntimeHooks {
       broadcastRuntimeState();
       pumpPriorityChunks();
     },
-    onIncrementalCommit: (touched) => applyCommit(touched, seq),
+    onIncrementalCommit: (touched) => {
+      const hasRegions = touched.includes("map/regions.ts");
+      return applyCommit(touched, seq, { triggerPrefetch: hasRegions });
+    },
+    onFatalLlmError: (notice) => {
+      if (seq !== campaignSeq) return;
+      worldRuntime.llmError = notice;
+      worldRuntime.agentsPaused = true;
+      if (reactiveDirectorTimer) {
+        clearTimeout(reactiveDirectorTimer);
+        reactiveDirectorTimer = null;
+      }
+      pushTrace({
+        id: `fatal_${Date.now()}`,
+        ts: Date.now(),
+        agent: "system",
+        action: `llm-fatal-${notice.code ?? "err"}`,
+        detail: notice.message,
+        status: "err",
+      });
+      broadcastRuntimeState();
+    },
     isStale: () => seq !== campaignSeq,
   };
 }
@@ -118,10 +145,23 @@ function broadcastRuntimeState() {
   });
 }
 
-/** 趁有空闲 Builder 槽位时，自动沿剧情/NPC约定/对话指向的最高优先级路径连通预热区块 */
+/**
+ * 趁有空闲 Builder 槽位时，自动沿已发现剧情/NPC约定/玩家紧邻前沿预热区块（A-8.2 严格限流与边界约束）：
+ * - 无活跃 SSE 前端连接、已暂停或遇到 401/402 致命错误时完全静默暂停；
+ * - 并发上限保守为 BG_PREFETCH_CONCURRENCY（默认 <= 2）；
+ * - 距离上限由 worldRuntime.pickNextPriorityChunks 严格限制在玩家紧邻前沿（<= 2~3 格）。
+ */
 function pumpPriorityChunks() {
-  if (!getLLMConfigFromEnv().apiKey || !compiled.regions) return;
-  const freeSlots = Math.max(0, BUILDER_POOL_SIZE - inFlightChunks.size);
+  if (
+    !getLLMConfigFromEnv().apiKey ||
+    !compiled.regions ||
+    worldRuntime.agentsPaused ||
+    worldRuntime.llmError?.fatal ||
+    sseClients.size === 0
+  ) {
+    return;
+  }
+  const freeSlots = Math.max(0, BG_PREFETCH_CONCURRENCY - inFlightChunks.size);
   if (freeSlots <= 0) return;
   const inFlightKeys = new Set(inFlightChunks.keys());
   const next = worldRuntime.pickNextPriorityChunks(compiled, inFlightKeys, freeSlots);
@@ -144,12 +184,30 @@ function pumpPriorityChunks() {
  * - 或玩家走进没有活跃剧情的新区域且积累了若干未消费事件时，自然唤醒导演演进世界。
  */
 function scheduleReactiveDirector(reason: string, delayMs = 2800) {
-  if (!getLLMConfigFromEnv().apiKey || !compiled.story || directorBusy) return;
+  if (
+    !getLLMConfigFromEnv().apiKey ||
+    !compiled.story ||
+    directorBusy ||
+    worldRuntime.agentsPaused ||
+    worldRuntime.llmError?.fatal ||
+    sseClients.size === 0
+  ) {
+    return;
+  }
   if (reactiveDirectorTimer) clearTimeout(reactiveDirectorTimer);
   const seq = campaignSeq;
   reactiveDirectorTimer = setTimeout(() => {
     reactiveDirectorTimer = null;
-    if (seq !== campaignSeq || directorBusy || !compiled.story) return;
+    if (
+      seq !== campaignSeq ||
+      directorBusy ||
+      !compiled.story ||
+      worldRuntime.agentsPaused ||
+      worldRuntime.llmError?.fatal ||
+      sseClients.size === 0
+    ) {
+      return;
+    }
     void runDirectorTask(reason);
   }, delayMs);
 }
@@ -252,6 +310,7 @@ function initWorldForGame(gameId: string, character: PlayerCharacterId = "reimu"
     mechanics: {},
     panels: {},
     assets: {},
+    encounters: {},
   };
   inFlightChunks.clear();
   inFlightGrowth.clear();
@@ -297,8 +356,14 @@ function worldPayload(changed: string[] = []) {
 /**
  * 串行地把一次提交应用到服务端 `compiled`：只重新求值本次改动过的文件（其余沿用当前编译结果），
  * 同步更新人物去向表与地图优先预热队列，然后广播一次完整的 `world` 事件。
+ * A-8.2: 默认不递归级联调用 `pumpPriorityChunks()`，避免玩家原地不动时后台无限铺开远方区块；
+ * 仅当显式传入 `triggerPrefetch: true`（例如首次上架 map/regions.ts）时才拉起一次有界预热。
  */
-function applyCommit(touched: string[] | undefined, seq = campaignSeq): Promise<void> {
+function applyCommit(
+  touched: string[] | undefined,
+  seq = campaignSeq,
+  opts?: { triggerPrefetch?: boolean },
+): Promise<void> {
   const run = async () => {
     if (seq !== campaignSeq || !touched || touched.length === 0) return;
     const chk = await checkWorkingTree(repo.checkoutWorkingTree(), touched, compiled);
@@ -307,7 +372,9 @@ function applyCommit(touched: string[] | undefined, seq = campaignSeq): Promise<
     worldRuntime.reconcileCastWithCompiled(compiled);
     worldRuntime.seedPrioritiesFromCompiled(compiled);
     broadcast("world", worldPayload(touched));
-    pumpPriorityChunks();
+    if (opts?.triggerPrefetch) {
+      pumpPriorityChunks();
+    }
   };
   const next = applyQueue.then(run, run);
   applyQueue = next.catch(() => undefined);
@@ -318,6 +385,12 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
   const key = chunkKey(cx, cy);
   if (compiled.chunks[key]) {
     return Promise.resolve({ ok: true, chunk: compiled.chunks[key] });
+  }
+  if (worldRuntime.agentsPaused) {
+    return Promise.resolve({ ok: false, chunk: null, error: "后台 Agent 生成已暂停（零兜底）" });
+  }
+  if (worldRuntime.llmError?.fatal) {
+    return Promise.resolve({ ok: false, chunk: null, error: worldRuntime.llmError.message });
   }
   if (!getLLMConfigFromEnv().apiKey) {
     return Promise.resolve({ ok: false, chunk: null, error: "未配置 API Key，无法由 Agent 生成新区块" });
@@ -436,10 +509,12 @@ function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
   });
 }
 
-/** 渐进式续写剧本：当前已解锁的主线目标全部完成（或全部已解锁目标完成）时，自动唤起总导演展开下一幕 */
+/** 渐进式续写剧本：当前已发现并解锁的主线目标全部完成（或全部已发现目标完成）时，自动唤起总导演展开下一幕 */
 function maybeContinueStory() {
+  if (worldRuntime.agentsPaused || worldRuntime.llmError?.fatal || sseClients.size === 0) return;
   const story = compiled.story;
-  const steps = [...(story?.questChain ?? []), ...worldRuntime.dynamicQuests];
+  const discoveredStory = (story?.questChain ?? []).filter((q) => worldRuntime.discoveredQuestIds.has(q.id));
+  const steps = [...worldRuntime.dynamicQuests, ...discoveredStory];
   if (!story || steps.length === 0 || directorBusy) return;
   const done = new Set(worldRuntime.player.flags.length ? worldRuntime.player.flags : playerState.flags);
   const isUnlocked = (q: (typeof steps)[number]) => {
@@ -651,6 +726,47 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === "/api/admin/agents" && req.method === "GET") {
+    sendJson(res, 200, {
+      ok: true,
+      agentsPaused: worldRuntime.agentsPaused,
+      llmError: worldRuntime.llmError,
+      sseClients: sseClients.size,
+      inFlightChunks: inFlightChunks.size,
+      runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/admin/agents" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (typeof body.paused === "boolean") {
+      worldRuntime.agentsPaused = body.paused;
+      if (body.paused && reactiveDirectorTimer) {
+        clearTimeout(reactiveDirectorTimer);
+        reactiveDirectorTimer = null;
+      }
+      pushTrace({
+        id: `admin_agents_${Date.now()}`,
+        ts: Date.now(),
+        agent: "system",
+        action: body.paused ? "agents-paused" : "agents-resumed",
+        detail: body.paused
+          ? "已暂停后台 Agent 生成与预热（零程序化兜底）"
+          : "已恢复后台 Agent 生成与预热",
+        status: "ok",
+      });
+      broadcastRuntimeState();
+    }
+    sendJson(res, 200, {
+      ok: true,
+      agentsPaused: worldRuntime.agentsPaused,
+      llmError: worldRuntime.llmError,
+      runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+    });
+    return;
+  }
+
   if (url.pathname === "/api/repo/restore" && req.method === "POST") {
     const body = await readJsonBody(req);
     if (body.character === "reimu" || body.character === "marisa") {
@@ -667,16 +783,36 @@ const server = http.createServer(async (req, res) => {
       }
       campaignSeq += 1;
       inFlightChunks.clear();
+      if (reactiveDirectorTimer) {
+        clearTimeout(reactiveDirectorTimer);
+        reactiveDirectorTimer = null;
+      }
+      worldRuntime.reset(currentCharacter);
       rotateCampaignSession(currentGameId, currentCharacter);
+      const rawOverlay =
+        (body.runtimeOverlay && typeof body.runtimeOverlay === "object"
+          ? body.runtimeOverlay
+          : body.overlay && typeof body.overlay === "object"
+            ? body.overlay
+            : undefined) as (Partial<import("../shared/world/types").RuntimeWorldOverlay> & { gauges?: Record<string, number> }) | undefined;
+      if (rawOverlay) {
+        worldRuntime.restoreRuntimeOverlay(rawOverlay);
+      }
+      if (body.pauseAgents === true) {
+        worldRuntime.agentsPaused = true;
+      }
       const hero = PLAYER_CHARACTERS[currentCharacter];
       pushTrace({
         id: `restore_${Date.now()}`, ts: Date.now(), agent: "system",
         action: `restore ${repo.head.slice(0, 8)}`,
-        detail: `已从本地持久化存档恢复世界仓库（主角：${hero.name}）与已有内容`, status: "ok",
+        detail: `已从本地持久化存档恢复世界仓库（主角：${hero.name}${worldRuntime.agentsPaused ? "，后台 Agent 已暂停" : ""}）与已有内容`, status: "ok",
       });
+      broadcastRuntimeState();
     }
     sendJson(res, 200, {
-      ok: true, gameId: currentGameId, character: currentCharacter, compiled, commits: repo.log(25),
+      ok: true, gameId: currentGameId, character: currentCharacter, compiled,
+      runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+      commits: repo.log(25),
       head: repo.head, stable: repo.stable, files: repo.listFiles(), llm: getPublicLLMInfo(),
     });
     return;
@@ -741,9 +877,42 @@ const server = http.createServer(async (req, res) => {
       const targetRegion = typeof payload.targetRegion === "string" ? payload.targetRegion : undefined;
       const title = typeof payload.title === "string" ? payload.title : undefined;
       const questId = typeof payload.questId === "string" ? payload.questId : undefined;
+      worldRuntime.pinnedQuestId = questId ?? null;
+      worldRuntime.player.pinnedQuestId = worldRuntime.pinnedQuestId;
       if (tc || targetRegion) {
         worldRuntime.prioritizeTrackedQuest(compiled, { questId, title, regionId: targetRegion, chunk: tc });
         overlayChanged = true;
+      }
+    }
+
+    // C-1 / C-9: 战斗与垂直 STG Boss 战事件处理
+    if (
+      evType === "combat_enemy_defeated" ||
+      evType === "boss_battle_started" ||
+      evType === "boss_battle_victory" ||
+      evType === "boss_battle_defeat"
+    ) {
+      const flagToSet =
+        typeof payload?.victoryFlag === "string"
+          ? payload.victoryFlag
+          : typeof payload?.defeatFlag === "string"
+            ? payload.defeatFlag
+            : undefined;
+      if (flagToSet && !worldRuntime.player.flags.includes(flagToSet)) {
+        const nextFlags = [...worldRuntime.player.flags, flagToSet];
+        worldRuntime.updatePlayerSnapshot({ flags: nextFlags });
+        playerState.flags = nextFlags;
+      }
+      if (evType === "boss_battle_victory") {
+        const bossName = typeof payload?.bossName === "string" ? payload.bossName : "Boss";
+        pushTrace({
+          id: `stg_win_${Date.now()}`,
+          ts: Date.now(),
+          agent: "system",
+          action: `boss-victory (${bossName})`,
+          detail: summary || `击败 Boss「${bossName}」`,
+          status: "ok",
+        });
       }
     }
 
@@ -959,6 +1128,11 @@ const server = http.createServer(async (req, res) => {
     if (typeof body.model === "string" && body.model.trim()) process.env.DEEPSEEK_MODEL = body.model.trim();
     if (body.apiMode === "chat" || body.apiMode === "responses") process.env.LLM_API = body.apiMode;
     refreshPiModels();
+    if (worldRuntime.llmError?.fatal) {
+      worldRuntime.llmError = null;
+      worldRuntime.agentsPaused = false;
+      broadcastRuntimeState();
+    }
     const cfg = getLLMConfigFromEnv();
     if (cfg.apiKey) {
       try {

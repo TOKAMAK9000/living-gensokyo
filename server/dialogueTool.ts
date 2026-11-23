@@ -49,6 +49,10 @@ export interface WireDialogueNodeInput {
   speaker: string;
   title?: string;
   text: string;
+  setFlag?: string;
+  giveItem?: import("../shared/world/types").ItemDef;
+  addClue?: import("../shared/world/types").ClueDef;
+  effects?: WorldEffect[];
   choices?: WireDialogueChoiceInput[];
   nextNode?: number | string | null;
 }
@@ -114,24 +118,34 @@ export function wireDialogueForAgent(
     opts: { regionId?: string; chunk?: [number, number] },
     priority: number,
     source: "quest" | "npc_move" | "dialogue",
-    requireGenerated: boolean,
-  ): [number, number] | null => {
+    requireGeneratedForConcreteChunk: boolean,
+  ): { chunk: [number, number] | null; exists: boolean } => {
+    const hasConcreteChunk = Array.isArray(opts.chunk) && opts.chunk.length === 2;
+    const validRegionIds = new Set((compiled.regions?.regions ?? []).map((r) => r.id));
+    if (opts.regionId && validRegionIds.size > 0 && !validRegionIds.has(opts.regionId)) {
+      const validIds = (compiled.regions?.regions ?? []).map((r) => `${r.id}(${r.name})`).join("、");
+      const msg = `${label} 引用了不存在的区域 regionId="${opts.regionId}"（当前可用区域：${validIds}）`;
+      if (requireGeneratedForConcreteChunk) errors.push(msg);
+      else warnings.push(msg);
+      return { chunk: opts.chunk ?? null, exists: false };
+    }
     const resolved = resolveDestinationChunk(compiled.regions, opts);
     if (!resolved) {
       const validIds = (compiled.regions?.regions ?? []).map((r) => `${r.id}(${r.name})`).join("、") || "尚无区域规划";
       const msg = `${label} 无法解析目的地（regionId=${opts.regionId ?? "无"}）；当前可用区域：${validIds}`;
-      if (requireGenerated) errors.push(msg);
+      if (requireGeneratedForConcreteChunk) errors.push(msg);
       else warnings.push(msg);
-      return opts.chunk ?? null;
+      return { chunk: opts.chunk ?? null, exists: false };
     }
     const [tcx, tcy] = resolved.chunk;
     const k = chunkKey(tcx, tcy);
-    const exists = compiled.chunks[k];
+    const exists = Boolean(compiled.chunks[k]);
     const manhattan = Math.abs(tcx - input.cx) + Math.abs(tcy - input.cy);
     const stones = computeSteppingStones(input.cx, input.cy, tcx, tcy, Math.max(8, manhattan));
     const ungeneratedStones = stones.filter(([sx, sy]) => !compiled.chunks[chunkKey(sx, sy)]);
     if (exists) {
-      mapChecks.push(`✔ ${label} → (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""} 已生成（现有实体：${exists.entities.map((e) => e.name).join("、") || "无"}）`);
+      const existingChunk = compiled.chunks[k];
+      mapChecks.push(`✔ ${label} → (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""} 已生成（现有实体：${existingChunk.entities.map((e) => e.name).join("、") || "无"}）`);
     } else {
       if (runtime) {
         runtime.addPriorityDestination(compiled, {
@@ -150,9 +164,9 @@ export function wireDialogueForAgent(
           `⚡ ${label} → (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""} 尚未生成（距此 ${manhattan} 格，沿途有 ${ungeneratedStones.length} 块待生），已加入优先并发预热路径：${stones.slice(0, 6).map(([x, y]) => `(${x},${y})`).join(" → ") || `(${tcx},${tcy})`}`,
         );
       }
-      if (requireGenerated) {
+      if (requireGeneratedForConcreteChunk && hasConcreteChunk) {
         errors.push(
-          `${label} 指向了尚未生成的区块 (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""}！禁止在对话中把 NPC 下一步去向或任务坐标指向未生成区块（已将该方向加入后台预热队列）。当前已生成区块：${formatGeneratedChunksList()}。请二选一：(1) 改指向上述已生成区块之一（显式填 targetChunk）；(2) 改用 prioritizeDestination 仅在后台预热方向并做自然口语引路，不要派发未生成区块的任务/赴约坐标，也无需亲自连环补写远方区块。`,
+          `${label} 指向了尚未生成的区块 (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""}！禁止在对话中把 NPC 下一步去向或任务的具体坐标 targetChunk 指向未生成区块（已将该方向加入后台预热队列）。当前已生成区块：${formatGeneratedChunksList()}。请二选一：(1) 改指向上述已生成区块之一；(2) 省略 targetChunk 仅填有效的 targetRegion（区域级指引）。`,
         );
       } else if (ungeneratedStones.length > 3) {
         warnings.push(
@@ -160,7 +174,7 @@ export function wireDialogueForAgent(
         );
       }
     }
-    return resolved.chunk;
+    return { chunk: resolved.chunk, exists };
   };
 
   const normalizedDialogue: DialogueNode[] = input.dialogue.map((node, ni) => {
@@ -173,20 +187,21 @@ export function wireDialogueForAgent(
           if (ch.npcGoesTo) {
             if (!setFlag) setFlag = `flag_${input.entityId}_relocated`;
             if (!inferredDisappearFlag) inferredDisappearFlag = setFlag;
-            const dest = checkAndPrioritize(
+            const destRes = checkAndPrioritize(
               `NPC「${ch.npcGoesTo.name ?? input.entityName ?? input.entityId}」前往`,
               { regionId: ch.npcGoesTo.targetRegion, chunk: ch.npcGoesTo.targetChunk },
               90,
               "npc_move",
               true,
             );
+            const includeChunk = Boolean(ch.npcGoesTo.targetChunk || (destRes.exists && destRes.chunk));
             effects.push({
               type: "move_npc",
               actorId: ch.npcGoesTo.actorId ?? input.actorId ?? input.entityId,
               entityId: input.entityId,
               name: ch.npcGoesTo.name ?? input.entityName ?? node.speaker,
               ...(ch.npcGoesTo.targetRegion ? { targetRegion: ch.npcGoesTo.targetRegion } : {}),
-              ...(dest ? { targetChunk: dest } : {}),
+              ...(includeChunk && destRes.chunk ? { targetChunk: destRes.chunk } : {}),
               arrivalNote: ch.npcGoesTo.arrivalNote,
             });
           } else if (ch.entityLeaves) {
@@ -205,14 +220,15 @@ export function wireDialogueForAgent(
           if (ch.createLead) {
             const lead = ch.createLead;
             if (!setFlag) setFlag = `flag_lead_${lead.id}`;
-            const dest = checkAndPrioritize(
+            const destRes = checkAndPrioritize(
               `线索「${lead.title}」`,
               { regionId: lead.targetRegion, chunk: lead.targetChunk },
               (lead.track ?? "main") === "main" ? 92 : 74,
               "quest",
               true,
             );
-            const questObj: QuestStep = {
+            const includeChunk = Boolean(lead.targetChunk || (destRes.exists && destRes.chunk) || !lead.targetRegion);
+            const questObj: Omit<QuestStep, "chapterIndex" | "targetChunk"> & { chapterIndex?: number; targetChunk?: [number, number] } = {
               id: lead.id,
               chapterIndex: 0,
               track: lead.track ?? "side",
@@ -221,7 +237,7 @@ export function wireDialogueForAgent(
               title: lead.title,
               description: lead.description,
               ...(lead.targetRegion ? { targetRegion: lead.targetRegion } : {}),
-              targetChunk: dest ?? lead.targetChunk ?? [input.cx, input.cy],
+              ...(includeChunk ? { targetChunk: destRes.chunk ?? lead.targetChunk ?? [input.cx, input.cy] } : {}),
               ...(lead.targetTile ? { targetTile: lead.targetTile } : {}),
               ...(lead.targetEntityId ? { targetEntityId: lead.targetEntityId } : {}),
               targetName: lead.targetName,
@@ -234,7 +250,7 @@ export function wireDialogueForAgent(
           // 3) prioritizeDestination 仅预热不塞任务标记（适合传闻/风物提示）
           if (ch.prioritizeDestination) {
             const pd = ch.prioritizeDestination;
-            const dest = checkAndPrioritize(
+            const destRes = checkAndPrioritize(
               pd.reason || `对话节点 ${ni} 选项 ${ci} 提及的目的地`,
               { regionId: pd.regionId, chunk: pd.chunk },
               80,
@@ -244,12 +260,12 @@ export function wireDialogueForAgent(
             effects.push({
               type: "prioritize_destination",
               ...(pd.regionId ? { regionId: pd.regionId } : {}),
-              ...(dest ? { chunk: dest } : {}),
+              ...(destRes.chunk ? { chunk: destRes.chunk } : {}),
               ...(pd.reason ? { reason: pd.reason } : {}),
             });
           }
 
-          // 也核查直接写在 effects 里的目的地（move_npc / activate_quest 必须已生成，prioritize_destination 仅预热）
+          // 也核查直接写在 effects 里的目的地（具体 targetChunk 必须已生成，纯 targetRegion 允许区域级预热）
           for (const ef of ch.effects ?? []) {
             if (ef.type === "move_npc") {
               checkAndPrioritize(`NPC「${ef.name}」前往`, { regionId: ef.targetRegion, chunk: ef.targetChunk }, 90, "npc_move", true);
@@ -267,7 +283,7 @@ export function wireDialogueForAgent(
                 if (storyQuest) {
                   checkAndPrioritize(
                     `任务「${storyQuest.title}」`,
-                    { regionId: storyQuest.targetRegion, chunk: storyQuest.targetChunk },
+                    { regionId: storyQuest.targetRegion, chunk: storyQuest.targetRegion ? undefined : storyQuest.targetChunk },
                     (storyQuest.track ?? "main") === "main" ? 92 : 74,
                     "quest",
                     true,
@@ -298,11 +314,31 @@ export function wireDialogueForAgent(
         })
       : undefined;
 
+    for (const ef of node.effects ?? []) {
+      if (ef.type === "move_npc") {
+        checkAndPrioritize(`NPC「${ef.name}」前往`, { regionId: ef.targetRegion, chunk: ef.targetChunk }, 90, "npc_move", true);
+      } else if (ef.type === "activate_quest" && ef.quest) {
+        checkAndPrioritize(
+          `任务「${ef.quest.title ?? ef.quest.id}」`,
+          { regionId: ef.quest.targetRegion, chunk: ef.quest.targetChunk },
+          (ef.quest.track ?? "main") === "main" ? 92 : 74,
+          "quest",
+          true,
+        );
+      } else if (ef.type === "prioritize_destination") {
+        checkAndPrioritize(ef.reason || "对话指向目的地", { regionId: ef.regionId, chunk: ef.chunk }, 80, "dialogue", false);
+      }
+    }
+
     return {
       ...(node.id ? { id: node.id } : {}),
       speaker: node.speaker,
       ...(node.title ? { title: node.title } : {}),
       text: node.text,
+      ...(node.setFlag ? { setFlag: node.setFlag } : {}),
+      ...(node.giveItem ? { giveItem: node.giveItem } : {}),
+      ...(node.addClue ? { addClue: node.addClue } : {}),
+      ...(Array.isArray(node.effects) && node.effects.length > 0 ? { effects: node.effects } : {}),
       ...(outChoices && outChoices.length > 0 ? { choices: outChoices } : {}),
       ...(node.nextNode !== undefined ? { nextNode: node.nextNode } : {}),
     };

@@ -38,7 +38,7 @@ export function resolveSafeWorkspacePath(
 }
 
 /** 世界仓库中所有 Agent 都可以创作/改写的模块目录（角色只代表本次任务的关注点，不再是写入白名单） */
-export const WORLD_WRITABLE_PREFIXES = ["bible/", "features/", "map/", "actors/", "assets/", "mechanics/", "ui/"] as const;
+export const WORLD_WRITABLE_PREFIXES = ["bible/", "features/", "map/", "actors/", "assets/", "mechanics/", "ui/", "encounters/"] as const;
 
 /**
  * 写入权限：
