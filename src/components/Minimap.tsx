@@ -129,6 +129,9 @@ export interface MapLabelInput {
   preferredOffsetY?: number;
   color?: string;
   bgColor?: string;
+  /** 可选分类与区块坐标，用于对同位置同名自定义标记与区域标签去重（R2-8） */
+  kind?: "quest" | "marker" | "region";
+  chunkCoord?: [number, number];
 }
 
 export interface PlacedMapLabel extends MapLabelInput {
@@ -163,16 +166,40 @@ function rectOverlapArea(
 }
 
 /**
- * 大地图标签防重叠布局（A-9）：
- * 按 priority 降序（当前目标 ★ > 自定义标记 > 区域名称）放置标签，
- * 通过垂直偏移与水平错位避让已有边界框，杜绝标签堆叠成一团。
+ * 大地图标签防重叠布局（A-9 / R2-8）：
+ * 1) R2-8：当自定义标记（marker）与区域标签（region）同名且相距 <= 1.5 区块时，去重低优先级区域标签，保持锚点干净；
+ * 2) A-9：按 priority 降序（当前目标 ★ > 自定义标记 > 区域名称）放置标签，
+ *    通过垂直偏移与水平错位避让已有边界框，杜绝标签堆叠成一团。
  */
 export function layoutWorldMapLabels(
   inputs: MapLabelInput[],
-  bounds: { width: number; height: number; pad?: number },
+  bounds: { width: number; height: number; pad?: number; dedupeRadiusPx?: number },
 ): PlacedMapLabel[] {
   const pad = bounds.pad ?? 4;
-  const sorted = [...inputs].sort((a, b) => {
+  const dedupeRadiusPx = bounds.dedupeRadiusPx ?? 64;
+
+  // R2-8：同名 marker 与 region 在 ~1.5 区块内时，保留高优先级 marker，去掉重复 region 标签
+  const isMarkerLike = (l: MapLabelInput) => l.kind === "marker" || (!l.kind && l.priority >= 20 && l.priority < 30);
+  const isRegionLike = (l: MapLabelInput) => l.kind === "region" || (!l.kind && l.priority <= 10);
+  const markers = inputs.filter(isMarkerLike);
+  const filteredInputs = inputs.filter((item) => {
+    if (!isRegionLike(item)) return true;
+    const normRegionText = item.text.trim();
+    if (!normRegionText) return true;
+    for (const mk of markers) {
+      if (mk.text.trim() !== normRegionText) continue;
+      if (item.chunkCoord && mk.chunkCoord) {
+        const distChunks = Math.hypot(item.chunkCoord[0] - mk.chunkCoord[0], item.chunkCoord[1] - mk.chunkCoord[1]);
+        if (distChunks <= 1.55) return false;
+      } else {
+        const distPx = Math.hypot(item.anchorX - mk.anchorX, item.anchorY - mk.anchorY);
+        if (distPx <= dedupeRadiusPx) return false;
+      }
+    }
+    return true;
+  });
+
+  const sorted = [...filteredInputs].sort((a, b) => {
     if (b.priority !== a.priority) return b.priority - a.priority;
     if (a.anchorY !== b.anchorY) return a.anchorY - b.anchorY;
     if (a.anchorX !== b.anchorX) return a.anchorX - b.anchorX;
@@ -468,6 +495,8 @@ function renderMapToCanvas(opts: RenderMapOpts) {
         preferredOffsetY: 0,
         color: "rgba(244, 235, 217, 0.92)",
         bgColor: "rgba(16, 10, 24, 0.80)",
+        kind: "region",
+        chunkCoord: [r.center[0], r.center[1]],
       });
     }
     ctx.restore();
@@ -548,6 +577,8 @@ function renderMapToCanvas(opts: RenderMapOpts) {
           preferredOffsetY: -14,
           color,
           bgColor: "rgba(16, 10, 24, 0.88)",
+          kind: "marker",
+          chunkCoord: [mk.cx, mk.cy],
         });
       }
     }
@@ -598,6 +629,8 @@ function renderMapToCanvas(opts: RenderMapOpts) {
           preferredOffsetY: -16,
           color: "#ffe57f",
           bgColor: "rgba(24, 14, 34, 0.94)",
+          kind: "quest",
+          chunkCoord: [resolvedTarget.chunk[0], resolvedTarget.chunk[1]],
         });
       }
     } else {

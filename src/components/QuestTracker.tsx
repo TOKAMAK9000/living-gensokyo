@@ -62,12 +62,8 @@ export function partitionVisibleQuests(
 
   for (const step of steps) {
     if (discoveredSet) {
-      const isDiscovered =
-        discoveredSet.has(step.id) ||
-        step.discoveredVia === "npc_dialogue" ||
-        step.discoveredVia === "rendezvous" ||
-        isRendezvousQuest(step);
-      if (!isDiscovered) continue;
+      // R2-1：严格仅认运行态 discoveredQuestIds，绝不信任静态写在 story.questChain 上的 discoveredVia
+      if (!discoveredSet.has(step.id)) continue;
     }
 
     const done = Boolean(flags[step.completeFlag]);

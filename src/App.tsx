@@ -91,6 +91,7 @@ interface ActiveBattleState {
   encounter: EncounterDef;
   sourceEntity?: WorldEntity;
   sourceChunk?: ChunkData;
+  postBattleNextNode?: number;
 }
 
 /** A-8.5：支持 ?noPrefetch=1 参数跳过后台 /api/chunk/ensure 预取，便于零 API 回归测试 */
@@ -995,9 +996,15 @@ export function App() {
 
     const deferred: PendingDeparture[] = [];
     if (node.effects && node.effects.length > 0) {
+      const nextAfterNode = resolveNextDialogueNodeIndex(entity.dialogue, nodeIndex);
       executeWorldEffects(
         node.effects,
-        { entity, chunk, sourceLabel: `与「${entity.name}」对话节点 #${nodeIndex}` },
+        {
+          entity,
+          chunk,
+          sourceLabel: `与「${entity.name}」对话节点 #${nodeIndex}`,
+          postBattleNextNode: nextAfterNode >= 0 ? nextAfterNode : undefined,
+        },
         newFlags,
         deferred,
       );
@@ -1522,9 +1529,13 @@ export function App() {
     }
     if (Array.isArray(cp.castRelocations)) setCastRelocations(cp.castRelocations);
     if (Array.isArray(cp.dynamicQuests)) setDynamicQuests(cp.dynamicQuests);
-    if (Array.isArray(cp.discoveredQuestIds)) {
-      discoveredQuestIdsRef.current = new Set(cp.discoveredQuestIds);
-      setDiscoveredQuestIds(cp.discoveredQuestIds);
+    const restoredDiscovered = new Set<string>(Array.isArray(cp.discoveredQuestIds) ? cp.discoveredQuestIds : []);
+    for (const r of cp.castRelocations ?? []) {
+      if (r.status !== "met") restoredDiscovered.add(`rendezvous_${r.actorId}`);
+    }
+    if (restoredDiscovered.size > 0 || Array.isArray(cp.discoveredQuestIds)) {
+      discoveredQuestIdsRef.current = restoredDiscovered;
+      setDiscoveredQuestIds(Array.from(restoredDiscovered));
     }
     if (cp.pinnedQuestId !== undefined) setPinnedQuestId(cp.pinnedQuestId);
     setDialogueLog(Array.isArray(cp.dialogueLog) ? cp.dialogueLog : []);
@@ -1544,14 +1555,15 @@ export function App() {
     return true;
   }
 
-  /** 统一执行对话选项或机制动作附带的 WorldEffect[]（实体离场/迁移、动态线索、背景预热、成长解锁等） */
+  /** 统一执行对话选项或机制动作附带的 WorldEffect[]（实体离场/迁移、动态线索、背景预热、成长解锁、Boss STG 等） */
   function executeWorldEffects(
     effects: WorldEffect[] | undefined,
-    ctx: { entity?: WorldEntity; chunk?: ChunkData; sourceLabel: string },
+    ctx: { entity?: WorldEntity; chunk?: ChunkData; sourceLabel: string; postBattleNextNode?: number },
     collectedFlags: string[],
     deferDepartures?: PendingDeparture[],
-  ) {
-    if (!effects || effects.length === 0) return;
+  ): { battleStarted: boolean } {
+    let battleStarted = false;
+    if (!effects || effects.length === 0) return { battleStarted };
     const eng = engineRef.current;
 
     for (const ef of effects) {
@@ -1582,7 +1594,8 @@ export function App() {
           bannerMessage = ef.message;
         } else {
           const targetReg = ef.targetRegion ? regions?.regions.find((r) => r.id === ef.targetRegion) : undefined;
-          const dest = ef.targetChunk ?? (targetReg ? [Math.round(targetReg.center[0]), Math.round(targetReg.center[1])] : undefined);
+          const dest: [number, number] | undefined = ef.targetChunk
+            ?? (targetReg ? [Math.round(targetReg.center[0]), Math.round(targetReg.center[1])] : undefined);
           if (dest && ctx.chunk) {
             const dx = dest[0] - ctx.chunk.cx;
             const dy = dest[1] - ctx.chunk.cy;
@@ -1590,7 +1603,40 @@ export function App() {
             partingLabel = `→ ${targetReg?.name ?? `(${dest[0]},${dest[1]})`}`;
           }
           const placeName = targetReg?.name ?? (ef.targetChunk ? `(${ef.targetChunk[0]},${ef.targetChunk[1]})` : "远方");
-          bannerMessage = `✦ ${ef.name} 动身前往「${placeName}」（已在手账与舆图标记去向）`;
+          bannerMessage = `✦ ${ef.name} 动身前往「${placeName}」`;
+
+          // R2-1：立即注册人物约定并弹出 BotW 发现横幅（并在未追踪任何任务时自动置顶追踪）
+          const actorId = ef.actorId || ctx.entity?.actorId || ef.entityId || ctx.entity?.id || ef.name;
+          const optimisticReloc: CastRelocation = {
+            id: `reloc_${actorId}_${Date.now()}`,
+            actorId,
+            name: ef.name,
+            fromChunk: ctx.chunk ? [ctx.chunk.cx, ctx.chunk.cy] : [playerCoord.cx, playerCoord.cy],
+            departedEntityId: targetId,
+            targetRegion: ef.targetRegion,
+            targetChunk: dest ?? [playerCoord.cx, playerCoord.cy],
+            arrivalNote: ef.arrivalNote,
+            appearance: ef.appearance ?? ctx.entity?.appearance,
+            status: "pending",
+            ts: Date.now(),
+          };
+          const rendStep: QuestStepWithProvenance = {
+            ...relocationToQuestStep(optimisticReloc, regions),
+            sourceNpcId: targetId,
+            sourceNpcName: ef.name,
+            discoveredVia: "rendezvous",
+          };
+          setCastRelocations((prev) =>
+            prev.some((r) => r.actorId === actorId && r.status !== "met")
+              ? prev
+              : [...prev, optimisticReloc],
+          );
+          registerDiscoveredQuest(rendStep.id, {
+            step: rendStep,
+            sourceNpcId: targetId,
+            sourceNpcName: ef.name,
+            via: "rendezvous",
+          });
         }
 
         // 若对话尚未结束且离场的就是当前交谈对象，把离场动画与消失延迟到对话关闭那一刻，绝不在对话中途飘走！
@@ -1663,10 +1709,19 @@ export function App() {
           }).catch(() => {});
         }
       } else if (ef.type === "start_battle") {
-        // C-6 / C-9：解析 Boss 弹幕战剧本（优先从 compiledEncounters 按 encounterId 查找，也支持内联 phases）
+        // C-6 / C-9 / R2-5：解析 Boss 弹幕战剧本，合并内联覆盖字段；若缺失则提示告警且不冻结对话
         const encId = ef.encounterId ?? ctx.entity?.encounterId;
         const compiledEnc = encId ? snapshotSourceRef.current.compiledEncounters[encId] : undefined;
-        let encounter: EncounterDef | null = compiledEnc ?? null;
+        let encounter: EncounterDef | null = compiledEnc
+          ? {
+              ...compiledEnc,
+              bossName: ef.bossName ?? compiledEnc.bossName,
+              bossTitle: ef.bossTitle ?? compiledEnc.bossTitle,
+              bossAppearance: ef.bossAppearance ?? compiledEnc.bossAppearance,
+              victoryFlag: ef.victoryFlag ?? compiledEnc.victoryFlag,
+              onVictoryBanner: ef.onVictoryBanner ?? compiledEnc.onVictoryBanner,
+            }
+          : null;
         if (!encounter && Array.isArray(ef.phases) && ef.phases.length > 0) {
           encounter = {
             id: encId ?? `inline_${ctx.entity?.id ?? Date.now()}`,
@@ -1679,6 +1734,7 @@ export function App() {
           };
         }
         if (encounter) {
+          battleStarted = true;
           if (snapshotSourceRef.current.activeDialogue) {
             closeDialogue(undefined, { skipLogCurrent: false });
           }
@@ -1688,6 +1744,7 @@ export function App() {
             encounter,
             sourceEntity: ctx.entity,
             sourceChunk: ctx.chunk,
+            postBattleNextNode: ctx.postBattleNextNode,
           });
           postPlayerEvent({
             type: "boss_battle_started",
@@ -1706,20 +1763,23 @@ export function App() {
         showBanner(ef.text);
       }
     }
+    return { battleStarted };
   }
 
-  /** C-9：Boss 弹幕战胜利回调 —— 写入 victoryFlag、发放奖励与线索、上报事件并平滑回到世界 */
+  /** C-9 / R2-5：Boss 弹幕战胜利回调 —— 写入 victoryFlag、发放奖励与线索、上报事件并平滑呈现战后反应 */
   function handleBattleVictory(result: StgBattleResult) {
     const battle = snapshotSourceRef.current.activeBattle;
     stgDebugSnapshotRef.current = null;
     setActiveBattle(null);
     if (!battle) return;
-    const { encounter, sourceEntity, sourceChunk } = battle;
+    const { encounter, sourceEntity, sourceChunk, postBattleNextNode } = battle;
     const newFlags: string[] = [];
     if (encounter.victoryFlag) newFlags.push(encounter.victoryFlag);
     if (sourceEntity?.completedIfFlag && !newFlags.includes(sourceEntity.completedIfFlag)) {
       newFlags.push(sourceEntity.completedIfFlag);
     }
+    const updatedFlags: Record<string, boolean> = { ...snapshotSourceRef.current.flags };
+    for (const f of newFlags) updatedFlags[f] = true;
     if (newFlags.length > 0) {
       setFlags((prev) => {
         const next = { ...prev };
@@ -1727,14 +1787,12 @@ export function App() {
         return next;
       });
     }
+    const nextInv = [...snapshotSourceRef.current.inventory];
     if (encounter.victoryItems?.length) {
-      setInventory((prev) => {
-        const next = [...prev];
-        for (const it of encounter.victoryItems!) {
-          if (!next.some((x) => x.id === it.id)) next.push(it);
-        }
-        return next;
-      });
+      for (const it of encounter.victoryItems) {
+        if (!nextInv.some((x) => x.id === it.id)) nextInv.push(it);
+      }
+      setInventory(nextInv);
     }
     if (encounter.victoryClues?.length) {
       setClues((prev) => {
@@ -1765,6 +1823,45 @@ export function App() {
         spellCardsCaptured: result.spellCardsCaptured,
       },
     });
+
+    // R2-5：若触发战局的 Boss 实体配有战后节点（postBattleNextNode）或 afterDialogue，平滑展开战后对话
+    if (sourceEntity && sourceChunk) {
+      const shouldDepart = Boolean(sourceEntity.disappearIfFlag && updatedFlags[sourceEntity.disappearIfFlag]);
+      if (
+        postBattleNextNode !== undefined &&
+        postBattleNextNode >= 0 &&
+        sourceEntity.dialogue[postBattleNextNode]
+      ) {
+        dialogueSessionSeqRef.current += 1;
+        triggeredDialogueNodesRef.current.clear();
+        setFreeInputText("");
+        setShowDialogueHistory(false);
+        setActiveDialogue({
+          sessionId: dialogueSessionSeqRef.current,
+          entity: sourceEntity,
+          chunk: sourceChunk,
+          nodeIndex: postBattleNextNode,
+          phase: initialPhaseForNode(sourceEntity, postBattleNextNode, updatedFlags, nextInv),
+          pendingDivider: `${sourceChunk.title || "幻想乡"} · ${sourceEntity.name}（战后）`,
+        });
+      } else if (sourceEntity.afterDialogue?.trim()) {
+        dialogueSessionSeqRef.current += 1;
+        triggeredDialogueNodesRef.current.clear();
+        setFreeInputText("");
+        setShowDialogueHistory(false);
+        setActiveDialogue({
+          sessionId: dialogueSessionSeqRef.current,
+          entity: sourceEntity,
+          chunk: sourceChunk,
+          nodeIndex: 0,
+          phase: "speech",
+          pendingDivider: `${sourceChunk.title || "幻想乡"} · ${sourceEntity.name}（战后）`,
+        });
+      } else if (shouldDepart) {
+        setDepartedEntityIds((prev) => (prev.includes(sourceEntity.id) ? prev : [...prev, sourceEntity.id]));
+        engineRef.current?.triggerEntityDeparture(sourceEntity, sourceChunk);
+      }
+    }
   }
 
   /** C-9：Boss 弹幕战撤退/败北返回大地图 */
@@ -1828,9 +1925,14 @@ export function App() {
 
     // 对话还将继续时，暂缓当前交谈对象的视觉离场，直到对话彻底结束那一刻再自然迈步离去
     const deferredDepartures: PendingDeparture[] = [...(dlg?.pendingDepartures ?? [])];
-    executeWorldEffects(
+    const effectResult = executeWorldEffects(
       choice.effects,
-      { entity: dlg?.entity, chunk: dlg?.chunk, sourceLabel: `与「${dlg?.entity.name ?? "?"}」对话选择「${choice.label}」` },
+      {
+        entity: dlg?.entity,
+        chunk: dlg?.chunk,
+        sourceLabel: `与「${dlg?.entity.name ?? "?"}」对话选择「${choice.label}」`,
+        postBattleNextNode: resolvedNext >= 0 ? resolvedNext : undefined,
+      },
       newFlags,
       willContinue ? deferredDepartures : undefined,
     );
@@ -1927,8 +2029,8 @@ export function App() {
     });
     pushDialogueLog(turnsToLog, dlg?.pendingDivider);
 
-    const hasStartBattle = Boolean(choice.effects?.some((ef) => ef.type === "start_battle"));
-    if (hasStartBattle) {
+    // R2-5：仅当 start_battle 成功进入弹幕战时才提前返回；若 encounter 未找到则继续正常推进或关闭对话，绝不卡死在选项页
+    if (effectResult.battleStarted) {
       return;
     }
 
@@ -2235,39 +2337,37 @@ export function App() {
     <div style={{ width: "100%", height: "100%", position: "relative" }}>
       <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
 
-      {bannerMsg && (
-        <div
-          className="pixel-panel"
-          style={{
-            position: "fixed", top: 64, left: "50%", transform: "translateX(-50%)",
-            zIndex: 50, padding: "8px 16px", color: "var(--gold)", fontSize: 13.5, fontWeight: 700,
-          }}
-        >
-          {bannerMsg}
-        </div>
-      )}
-
-      {/* B-3：BotW 风格任务发现横幅（NPC 对话解锁/触发任务或约定） */}
-      {!inTitle && questToasts.length > 0 && (
-        <div className="botw-toast-stack" data-testid="botw-quest-toast-stack">
-          {questToasts.map((t) => (
-            <div
-              key={t.key}
-              className="botw-quest-toast"
-              data-testid="botw-quest-toast"
-              onClick={() => {
-                setQuestToasts((prev) => prev.filter((x) => x.key !== t.key));
-                setJournalTab("story");
-                setDrawer("journal");
-              }}
-            >
-              <div className="botw-toast-kicker">「{t.category}」</div>
-              <div className="botw-toast-title">{t.title}</div>
-              {t.sourceNpcName && (
-                <div className="botw-toast-source">来自 {t.sourceNpcName}</div>
-              )}
+      {/* R2-7：统一顶部通知栈（BotW 任务发现横幅与系统提示条纵向弹性排列，绝不重叠） */}
+      {(bannerMsg || (!inTitle && questToasts.length > 0)) && (
+        <div className="top-notice-stack" data-testid="top-notice-stack">
+          {!inTitle && questToasts.length > 0 && (
+            <div data-testid="botw-quest-toast-stack" style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, width: "100%" }}>
+              {questToasts.map((t) => (
+                <div
+                  key={t.key}
+                  className="botw-quest-toast"
+                  data-testid="botw-quest-toast"
+                  onClick={() => {
+                    setQuestToasts((prev) => prev.filter((x) => x.key !== t.key));
+                    setJournalTab("story");
+                    setDrawer("journal");
+                  }}
+                >
+                  <div className="botw-toast-kicker">「{t.category}」</div>
+                  <div className="botw-toast-title">{t.title}</div>
+                  {t.sourceNpcName && (
+                    <div className="botw-toast-source">来自 {t.sourceNpcName}</div>
+                  )}
+                </div>
+              ))}
             </div>
-          ))}
+          )}
+
+          {bannerMsg && (
+            <div className="pixel-panel top-banner-pill" data-testid="top-banner-msg">
+              {bannerMsg}
+            </div>
+          )}
         </div>
       )}
 
