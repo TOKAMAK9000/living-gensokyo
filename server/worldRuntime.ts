@@ -4,13 +4,15 @@
  */
 
 import { CompiledWorld } from "./compiler";
-import { isTilePassableInChunk } from "../shared/world/validator";
+import { clampCombatRuleModifiers, isTilePassableInChunk } from "../shared/world/validator";
 import {
   CHUNK_SIZE,
   CastRelocation,
   ChunkData,
+  CombatRuleModifiers,
   Dir,
   LlmErrorNotice,
+  MechanicPatchResult,
   PlayerCharacterId,
   PlayerSnapshot,
   PriorityDestination,
@@ -68,15 +70,179 @@ export function resolveDestinationChunk(
   return null;
 }
 
+export type OpeningResumeStep =
+  | "plan_world"
+  | "bootstrap_first_chunk"
+  | "populate_origin"
+  | "ready";
+
+/**
+ * 判定当前已编译世界处于开局三段式编排的哪个待续阶段（纯函数，便于恢复中断开局与 0-API 测试）：
+ * - 缺 regions 或 story -> "plan_world"（需执行 Phase 1 -> 2 -> 3）
+ * - regions+story 已落盘、起始神社 (0,0) 尚无实体、且尚无外围首站邻块 -> "bootstrap_first_chunk"（跳过 Phase 1，执行 Phase 2 -> 3）
+ * - regions+story 与首站邻块均已落盘，但起始神社 (0,0) 仍无实体 -> "populate_origin"（跳过 Phase 1&2，仅执行 Phase 3）
+ * - 否则 -> "ready"
+ */
+export function resolveOpeningResumeStep(compiled: CompiledWorld): OpeningResumeStep {
+  if (!compiled.regions || !compiled.story) return "plan_world";
+  const originEntities = compiled.chunks["0,0"]?.entities?.length ?? 0;
+  if (originEntities > 0) return "ready";
+  if (Object.keys(compiled.chunks).length <= 1) return "bootstrap_first_chunk";
+  return "populate_origin";
+}
+
+/**
+ * 判断在从本地存档恢复后，是否需要继续完成被中断的开局阶段。
+ * 无 API Key、后台 Agent 已暂停（如 ?noPrefetch=1）或存在致命 LLM 错误时严格返回 false（零开销保护）。
+ */
+export function shouldResumeOpeningOnRestore(
+  compiled: CompiledWorld,
+  opts: { hasApiKey: boolean; agentsPaused: boolean; hasFatalLlmError: boolean },
+): boolean {
+  if (!opts.hasApiKey || opts.agentsPaused || opts.hasFatalLlmError) return false;
+  return resolveOpeningResumeStep(compiled) !== "ready";
+}
+
 /**
  * R2-3 / R3-5: 判断总导演是否已完成开局初始化（开局 directorPromise 已收敛，且 map/regions.ts + bible/story.ts + 起始神社 c_0_0.chunk.ts 实体均已就绪）。
- * 在开局三件套就绪且导演首轮彻底收尾前，禁止任何外围非 (0,0) Builder 抢跑，彻底消除角色重复/建筑撞车与浪费 API 轮次。
+ * 与前端 isClientDirectorInitReady 严格对齐：即使首站外围区块已落地，只要起始神社 (0,0) 仍无实体，即视为未完成开局。
  */
 export function isDirectorInitReady(compiled: CompiledWorld, directorInitPending = false): boolean {
   if (directorInitPending) return false;
   if (!compiled.regions || !compiled.story) return false;
-  const originEntities = compiled.chunks["0,0"]?.entities?.length ?? 0;
-  return originEntities > 0 || Object.keys(compiled.chunks).length > 1;
+  return (compiled.chunks["0,0"]?.entities?.length ?? 0) > 0;
+}
+
+export interface OpeningSequenceRunnerDeps {
+  getCompiled: () => CompiledWorld;
+  isAborted: () => boolean;
+  isPausedOrFatal: () => boolean;
+  runPlanWorld: () => Promise<{ ok: boolean; touched?: string[] }>;
+  runBootstrapChunk: (cx: number, cy: number) => Promise<{ ok: boolean; touched?: string[] }>;
+  runPopulateOrigin: () => Promise<{ ok: boolean; touched?: string[] }>;
+  runOriginFallbackBuilder: () => Promise<{ ok: boolean; touched?: string[] }>;
+  applyCommit: (touched: string[] | undefined) => Promise<void>;
+  onBootstrapChunkStart?: (cx: number, cy: number) => void;
+}
+
+export interface OpeningSequenceResult {
+  initialStep: OpeningResumeStep;
+  finalStep: OpeningResumeStep;
+  ranSteps: ("plan_world" | "bootstrap_first_chunk" | "populate_origin" | "origin_fallback")[];
+}
+
+/**
+ * 阶段幂等的开局三段式执行器（供服务端 kickOffDirectorAndShrineEntities 与 0-API 单元测试共用）。
+ * 根据 resolveOpeningResumeStep 自动跳过已完成阶段，只补跑剩余未完成阶段。
+ */
+export async function runOpeningSequence(deps: OpeningSequenceRunnerDeps): Promise<OpeningSequenceResult> {
+  const ranSteps: OpeningSequenceResult["ranSteps"] = [];
+  const initialStep = resolveOpeningResumeStep(deps.getCompiled());
+  if (initialStep === "ready") {
+    return { initialStep, finalStep: "ready", ranSteps };
+  }
+
+  // Phase 1: 宏观区域与剧本
+  if (initialStep === "plan_world") {
+    if (deps.isAborted() || deps.isPausedOrFatal()) {
+      return { initialStep, finalStep: resolveOpeningResumeStep(deps.getCompiled()), ranSteps };
+    }
+    ranSteps.push("plan_world");
+    const planRes = await deps.runPlanWorld();
+    if (planRes.ok && !deps.isAborted()) {
+      await deps.applyCommit(planRes.touched);
+    }
+    const afterPlan = deps.getCompiled();
+    if (deps.isAborted() || !afterPlan.regions || !afterPlan.story) {
+      return { initialStep, finalStep: resolveOpeningResumeStep(afterPlan), ranSteps };
+    }
+  }
+
+  // Phase 2: 定向快速落地紧邻 (0,0) 的唯一首站邻块
+  if (resolveOpeningResumeStep(deps.getCompiled()) === "bootstrap_first_chunk") {
+    if (!deps.isAborted() && !deps.isPausedOrFatal()) {
+      const [fcx, fcy] = pickBootstrapAdjacentChunk(deps.getCompiled());
+      const fKey = chunkKey(fcx, fcy);
+      if (!deps.getCompiled().chunks[fKey]) {
+        deps.onBootstrapChunkStart?.(fcx, fcy);
+        ranSteps.push("bootstrap_first_chunk");
+        const firstRes = await deps.runBootstrapChunk(fcx, fcy);
+        if (firstRes.ok && !deps.isAborted()) {
+          await deps.applyCommit(firstRes.touched);
+        }
+      }
+    }
+    if (deps.isAborted()) {
+      return { initialStep, finalStep: resolveOpeningResumeStep(deps.getCompiled()), ranSteps };
+    }
+  }
+
+  // Phase 3: 布置 (0,0) 起始神社开场人物
+  if ((deps.getCompiled().chunks["0,0"]?.entities?.length ?? 0) === 0 && !deps.isAborted() && !deps.isPausedOrFatal()) {
+    ranSteps.push("populate_origin");
+    const originRes = await deps.runPopulateOrigin();
+    if (originRes.ok && !deps.isAborted()) {
+      await deps.applyCommit(originRes.touched);
+    }
+  }
+  if (deps.isAborted()) {
+    return { initialStep, finalStep: resolveOpeningResumeStep(deps.getCompiled()), ranSteps };
+  }
+
+  // 若 Director 尚未在 (0,0) 放置开场实体，在释放外围 Builder 门禁前先由 (0,0) 补位
+  if ((deps.getCompiled().chunks["0,0"]?.entities?.length ?? 0) === 0 && !deps.isPausedOrFatal()) {
+    for (let attempt = 0; attempt < 2 && !deps.isAborted() && !deps.isPausedOrFatal(); attempt++) {
+      ranSteps.push("origin_fallback");
+      const r0 = await deps.runOriginFallbackBuilder();
+      if (r0.ok && !deps.isAborted()) {
+        await deps.applyCommit(r0.touched);
+        if ((deps.getCompiled().chunks["0,0"]?.entities?.length ?? 0) > 0) break;
+      }
+    }
+  }
+
+  return { initialStep, finalStep: resolveOpeningResumeStep(deps.getCompiled()), ranSteps };
+}
+
+/**
+ * 开局首站邻块选择器：根据导演刚落盘的 `bible/story.ts` 与 `map/regions.ts`，
+ * 挑出唯一 1 块与起始神社 `(0,0)` 直接四向相邻（曼哈顿距离 = 1）且最贴近首幕第一站的前沿区块。
+ * 让首站地图先于开场 NPC 落盘，彻底消灭“开局走出神社撞黑墙”的时空错位，也不浪费 API 去画无关方向。
+ */
+export function pickBootstrapAdjacentChunk(compiled: CompiledWorld): [number, number] {
+  const stepToward = (tcx: number, tcy: number): [number, number] | null => {
+    if (tcx === 0 && tcy === 0) return null;
+    if (Math.abs(tcy) >= Math.abs(tcx)) return [0, Math.sign(tcy)];
+    return [Math.sign(tcx), 0];
+  };
+
+  // 1) 优先看首幕（chapterIndex === 0）主线钩子指向的第一个非 (0,0) 目标
+  const ch0Main = (compiled.story?.questChain ?? []).filter(
+    (q) => (q.chapterIndex ?? 0) === 0 && (q.track ?? "main") === "main",
+  );
+  for (const q of ch0Main) {
+    const step = stepToward(q.targetChunk[0], q.targetChunk[1]);
+    if (step) return step;
+  }
+
+  // 2) 其次看首幕任意非 (0,0) 钩子
+  for (const q of compiled.story?.questChain ?? []) {
+    const step = stepToward(q.targetChunk[0], q.targetChunk[1]);
+    if (step) return step;
+  }
+
+  // 3) 再次看 map/regions.ts 中距离 (0,0) 最近的非神社区域
+  const nonOriginRegions = (compiled.regions?.regions ?? [])
+    .filter((r) => Math.round(r.center[0]) !== 0 || Math.round(r.center[1]) !== 0)
+    .sort((a, b) => (Math.abs(a.center[0]) + Math.abs(a.center[1])) - (Math.abs(b.center[0]) + Math.abs(b.center[1])));
+  if (nonOriginRegions.length > 0) {
+    const r0 = nonOriginRegions[0];
+    const step = stepToward(Math.round(r0.center[0]), Math.round(r0.center[1]));
+    if (step) return step;
+  }
+
+  // 默认沿博丽神社正南鸟居主参道走出至 (0,1)
+  return [0, 1];
 }
 
 /** 判断 (cx, cy) 是否与 chunks 中至少一个已生成区块四向（N/S/W/E）直接邻接 */
@@ -248,6 +414,10 @@ export class WorldRuntimeState {
   public agentsPaused = false;
   /** 高优先级预热目的地（任务目标、NPC 约定地、对话指向地、Agent 显式指定） */
   public priorityDestinations: PriorityDestination[] = [];
+  /** Agent 自定义机制/UI 持久状态（按 mechanicId / panelId 命名空间隔离） */
+  public customState: Record<string, Record<string, unknown>> = {};
+  /** Agent 机制在 QuickJS-WASM 中实时计算的战斗/移动规则修正 */
+  public combatModifiers: CombatRuleModifiers | null = null;
 
   constructor(character: PlayerCharacterId = "reimu") {
     this.player = createDefaultPlayerSnapshot(character);
@@ -266,6 +436,8 @@ export class WorldRuntimeState {
     this.llmError = null;
     this.agentsPaused = false;
     this.priorityDestinations = [];
+    this.customState = {};
+    this.combatModifiers = null;
   }
 
   public updatePlayerSnapshot(patch: Partial<PlayerSnapshot>): void {
@@ -277,14 +449,200 @@ export class WorldRuntimeState {
     if (patch.pinnedQuestId !== undefined) {
       this.pinnedQuestId = patch.pinnedQuestId ?? null;
     }
+    if (patch.customState && typeof patch.customState === "object") {
+      for (const [ns, val] of Object.entries(patch.customState)) {
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          this.customState[ns] = { ...(this.customState[ns] ?? {}), ...val };
+        }
+      }
+    }
+    if (patch.combatModifiers !== undefined) {
+      this.combatModifiers = clampCombatRuleModifiers(patch.combatModifiers) ?? null;
+    }
     this.player = {
       ...this.player,
       ...patch,
       discoveredQuestIds: [...this.discoveredQuestIds],
       pinnedQuestId: this.pinnedQuestId,
+      customState: this.cloneCustomState(),
+      ...(this.combatModifiers ? { combatModifiers: { ...this.combatModifiers } } : { combatModifiers: undefined }),
       position: patch.position ? { ...this.player.position, ...patch.position } : this.player.position,
       updatedAt: Date.now(),
     };
+  }
+
+  private cloneCustomState(): Record<string, Record<string, unknown>> {
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of Object.entries(this.customState)) {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        out[k] = { ...v };
+      }
+    }
+    return out;
+  }
+
+  /** 读取某个机制或面板的合并持久状态（自动以 compiled.mechanics[id].initialState 兜底） */
+  public getMechanicState(namespaceId: string, compiled?: CompiledWorld): Record<string, unknown> {
+    const init = compiled?.mechanics?.[namespaceId]?.initialState;
+    return {
+      ...(init && typeof init === "object" && !Array.isArray(init) ? init : {}),
+      ...(this.customState[namespaceId] ?? {}),
+    };
+  }
+
+  /** 将 QuickJS-WASM 沙箱返回的 MechanicPatchResult 应用到世界运行态 */
+  public applyMechanicPatch(
+    compiled: CompiledWorld,
+    namespaceId: string,
+    patch: MechanicPatchResult,
+    context?: { entityId?: string; entityName?: string; chunk?: [number, number] },
+  ): { overlayChanged: boolean; wakeDirector: boolean; wakeReason?: string } {
+    let overlayChanged = false;
+    let wakeDirector = false;
+    let wakeReason: string | undefined;
+    if (!patch || typeof patch !== "object") {
+      return { overlayChanged, wakeDirector };
+    }
+
+    if (patch.state && typeof patch.state === "object" && !Array.isArray(patch.state)) {
+      const base = this.getMechanicState(namespaceId, compiled);
+      this.customState[namespaceId] = { ...base, ...patch.state };
+      this.player.customState = this.cloneCustomState();
+      overlayChanged = true;
+    }
+
+    // 查表获取已知仪表盘的上下限（若有声明）
+    const gaugeBounds = new Map<string, { min: number; max: number; initial: number }>();
+    for (const m of Object.values(compiled.mechanics ?? {})) {
+      for (const g of m.gauges ?? []) {
+        gaugeBounds.set(g.id, { min: g.min, max: g.max, initial: g.initial });
+      }
+    }
+    const clampGauge = (id: string, val: number) => {
+      const b = gaugeBounds.get(id);
+      return b ? Math.max(b.min, Math.min(b.max, val)) : val;
+    };
+
+    if (patch.gaugeDelta && typeof patch.gaugeDelta === "object") {
+      for (const [k, delta] of Object.entries(patch.gaugeDelta)) {
+        if (typeof delta !== "number" || !Number.isFinite(delta)) continue;
+        const cur = typeof this.player.gauges[k] === "number"
+          ? this.player.gauges[k]
+          : (gaugeBounds.get(k)?.initial ?? 0);
+        this.player.gauges[k] = clampGauge(k, cur + delta);
+        overlayChanged = true;
+      }
+    }
+
+    if (patch.gaugeSet && typeof patch.gaugeSet === "object") {
+      for (const [k, val] of Object.entries(patch.gaugeSet)) {
+        if (typeof val !== "number" || !Number.isFinite(val)) continue;
+        this.player.gauges[k] = clampGauge(k, val);
+        overlayChanged = true;
+      }
+    }
+
+    if (patch.flags && typeof patch.flags === "object") {
+      const flagSet = new Set(this.player.flags);
+      for (const [flag, enabled] of Object.entries(patch.flags)) {
+        if (!flag) continue;
+        if (enabled) flagSet.add(flag);
+        else flagSet.delete(flag);
+        overlayChanged = true;
+      }
+      this.player.flags = [...flagSet];
+    }
+
+    if (Array.isArray(patch.giveItems) && patch.giveItems.length > 0) {
+      for (const item of patch.giveItems) {
+        if (!item?.id) continue;
+        if (!this.player.inventory.some((i) => i.id === item.id)) {
+          this.player.inventory.push({
+            id: item.id,
+            name: item.name,
+            kind: item.kind,
+            desc: item.desc,
+          });
+          overlayChanged = true;
+        }
+      }
+    }
+
+    if (Array.isArray(patch.consumeItemIds) && patch.consumeItemIds.length > 0) {
+      for (const cid of patch.consumeItemIds) {
+        const idx = this.player.inventory.findIndex((i) => i.id === cid);
+        if (idx >= 0) {
+          this.player.inventory.splice(idx, 1);
+          overlayChanged = true;
+        }
+      }
+    }
+
+    if (Array.isArray(patch.addClues) && patch.addClues.length > 0) {
+      for (const clue of patch.addClues) {
+        if (!clue?.id) continue;
+        if (!this.player.clues.some((c) => c.id === clue.id)) {
+          this.player.clues.push({
+            id: clue.id,
+            title: clue.title,
+            region: clue.region,
+            summary: clue.summary,
+          });
+          overlayChanged = true;
+        }
+      }
+    }
+
+    if (patch.combatModifiers && typeof patch.combatModifiers === "object") {
+      const clamped = clampCombatRuleModifiers(patch.combatModifiers);
+      if (clamped) {
+        const nextMods =
+          clampCombatRuleModifiers({
+            ...(this.combatModifiers ?? {}),
+            ...clamped,
+          }) ?? clamped;
+        const prevMods = this.combatModifiers;
+        const changed =
+          !prevMods ||
+          prevMods.playerDamageMultiplier !== nextMods.playerDamageMultiplier ||
+          prevMods.playerSpeedMultiplier !== nextMods.playerSpeedMultiplier ||
+          prevMods.playerDefenseMultiplier !== nextMods.playerDefenseMultiplier ||
+          prevMods.spiritRegenMultiplier !== nextMods.spiritRegenMultiplier ||
+          prevMods.dodgeCooldownMultiplier !== nextMods.dodgeCooldownMultiplier ||
+          prevMods.enemyBulletSpeedMultiplier !== nextMods.enemyBulletSpeedMultiplier ||
+          prevMods.label !== nextMods.label;
+        if (changed) {
+          this.combatModifiers = nextMods;
+          this.player.combatModifiers = { ...nextMods };
+          overlayChanged = true;
+        }
+      }
+    }
+
+    if (Array.isArray(patch.effects) && patch.effects.length > 0) {
+      const efRes = this.applyEffects(compiled, patch.effects, {
+        entityId: context?.entityId,
+        entityName: context?.entityName,
+        chunk: context?.chunk ?? [this.player.position.cx, this.player.position.cy],
+      });
+      if (efRes.overlayChanged) overlayChanged = true;
+      if (efRes.wakeDirector) {
+        wakeDirector = true;
+        wakeReason = efRes.wakeReason;
+      }
+    }
+
+    if (typeof patch.logMessage === "string" && patch.logMessage.trim()) {
+      this.pushEvent({
+        type: "mechanic_action",
+        importance: "normal",
+        summary: `[${namespaceId}] ${patch.logMessage.trim()}`,
+        payload: { namespaceId, logMessage: patch.logMessage.trim() },
+      });
+    }
+
+    this.player.updatedAt = Date.now();
+    return { overlayChanged, wakeDirector, wakeReason };
   }
 
   /** 从本地存档恢复完整的运行态世界覆盖层（A-5） */
@@ -313,8 +671,21 @@ export class WorldRuntimeState {
     if (overlay.gauges && typeof overlay.gauges === "object") {
       this.player.gauges = { ...overlay.gauges };
     }
+    if (overlay.customState && typeof overlay.customState === "object") {
+      this.customState = {};
+      for (const [ns, val] of Object.entries(overlay.customState)) {
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          this.customState[ns] = { ...val };
+        }
+      }
+    }
+    if (overlay.combatModifiers !== undefined) {
+      this.combatModifiers = clampCombatRuleModifiers(overlay.combatModifiers) ?? null;
+    }
     this.player.discoveredQuestIds = [...this.discoveredQuestIds];
     this.player.pinnedQuestId = this.pinnedQuestId;
+    this.player.customState = this.cloneCustomState();
+    this.player.combatModifiers = this.combatModifiers ? { ...this.combatModifiers } : undefined;
   }
 
   public pushEvent(input: {
@@ -718,7 +1089,7 @@ export class WorldRuntimeState {
       }
     }
 
-    // 也扫描当前区块实体的 dialogue effects，提前获知对话即将指向的目的地（温和预热）
+    // 也扫描当前区块实体的 dialogue effects，提前把对话指向的目的地抬到高于“随机面朝方向”(P=86) 的高优先级，防止后台跑偏生无关区块
     const curChunk = compiled.chunks[chunkKey(pCx, pCy)];
     if (curChunk) {
       const scanEffects = (effects: WorldEffect[] | undefined) => {
@@ -728,15 +1099,36 @@ export class WorldRuntimeState {
               regionId: ef.targetRegion,
               chunk: ef.targetChunk,
               reason: `对话中「${ef.name}」即将前往此处`,
-              priority: 78,
+              priority: 90,
               source: "dialogue",
             });
+          } else if (ef.type === "activate_quest") {
+            if (ef.quest) {
+              this.addPriorityDestination(compiled, {
+                regionId: ef.quest.targetRegion,
+                chunk: ef.quest.targetChunk,
+                reason: `对话线索「${ef.quest.title ?? ef.quest.id}」指向此处`,
+                priority: 90,
+                source: "dialogue",
+              });
+            } else if (ef.questId) {
+              const foundQ = compiled.story?.questChain?.find((q) => q.id === ef.questId);
+              if (foundQ) {
+                this.addPriorityDestination(compiled, {
+                  regionId: foundQ.targetRegion,
+                  chunk: foundQ.targetChunk,
+                  reason: `对话线索「${foundQ.title}」指向此处`,
+                  priority: 90,
+                  source: "dialogue",
+                });
+              }
+            }
           } else if (ef.type === "prioritize_destination") {
             this.addPriorityDestination(compiled, {
               regionId: ef.regionId,
               chunk: ef.chunk,
               reason: ef.reason || "开场对话指向此方向",
-              priority: 76,
+              priority: 89,
               source: "dialogue",
             });
           }
@@ -914,8 +1306,9 @@ export class WorldRuntimeState {
       pickForDest(dest, dest.priority >= 92 ? 2 : 1);
     }
 
-    // 2) 其次确保玩家当前所在区块的四向紧邻空位不被远方低优传闻饿死（优先玩家面朝方向）
-    if (chosen.length < maxCount && compiled.chunks[chunkKey(pCx, pCy)]) {
+    // 2) 若当前没有高优剧情/对话方向在推进，仅在玩家面朝方向补 1 块紧邻前沿（不再把全部 4 个方向都塞满浪费 API 预算）
+    const hasHighPriorityQueued = chosen.length > 0;
+    if (!hasHighPriorityQueued && chosen.length < maxCount && compiled.chunks[chunkKey(pCx, pCy)]) {
       const faceDir = this.player.position.dir;
       const orderedAdj: [number, number, Dir][] = [
         [0, -1, "n"],
@@ -946,6 +1339,7 @@ export class WorldRuntimeState {
           reason: `玩家当前位置 (${pCx},${pCy}) 紧邻前沿`,
           priority: 86,
         });
+        break;
       }
     }
 
@@ -959,11 +1353,41 @@ export class WorldRuntimeState {
     return chosen;
   }
 
+  /** 判断当前是否存在仍未生成且在玩家近距离上限内的高优目标（P >= 90），用于踏脚石落地后精准接力下一块 */
+  public hasUrgentUngeneratedDestination(
+    compiled: CompiledWorld,
+    inFlightKeys: Set<string>,
+    maxPlayerDist = 2,
+  ): boolean {
+    if (this.agentsPaused || this.llmError?.fatal) return false;
+    const pCx = this.player.position.cx;
+    const pCy = this.player.position.cy;
+    for (const dest of this.priorityDestinations) {
+      if (dest.priority < 90) continue;
+      const tk = chunkKey(dest.targetChunk[0], dest.targetChunk[1]);
+      if (compiled.chunks[tk]) continue;
+      const next = findNextConnectedFrontierToward(
+        compiled.chunks,
+        dest.targetChunk[0],
+        dest.targetChunk[1],
+        pCx,
+        pCy,
+        inFlightKeys,
+        compiled.assets,
+      );
+      if (!next) continue;
+      const distToPlayer = Math.abs(next[0] - pCx) + Math.abs(next[1] - pCy);
+      if (distToPlayer <= maxPlayerDist + 1) return true;
+    }
+    return false;
+  }
+
   public getRuntimeOverlay(): RuntimeWorldOverlay {
     const sortedTargets = [...this.priorityDestinations]
       .sort((a, b) => b.priority - a.priority)
       .slice(0, 6)
       .map((d) => d.targetChunk);
+    const customState = this.cloneCustomState();
     return {
       departedEntityIds: [...this.departedEntityIds],
       castRelocations: this.castRelocations.slice(),
@@ -973,6 +1397,8 @@ export class WorldRuntimeState {
       pinnedQuestId: this.pinnedQuestId,
       llmError: this.llmError,
       agentsPaused: this.agentsPaused,
+      ...(Object.keys(customState).length > 0 ? { customState } : {}),
+      ...(this.combatModifiers ? { combatModifiers: { ...this.combatModifiers } } : {}),
     };
   }
 

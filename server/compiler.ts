@@ -10,10 +10,16 @@
  * 6. ui/*.ui.ts             -> 动态像素交互面板定义（UIPanelDef）
  */
 
-import { evalWorldModule } from "./sandbox";
+import {
+  evalWorldModule,
+  evalWorldModuleWithMeta,
+  invokeMechanicHookInSandbox,
+  renderUIInSandbox,
+} from "./sandbox";
 import { WorkingTree } from "./repo";
 import { resolveDestinationChunk } from "./worldRuntime";
 import {
+  AgentRuntimeContext,
   CHUNK_SIZE, ChunkData, CustomAssetDef, Diagnostic, Dir, DIR_DELTA, DIR_NAME, EncounterDef, MechanicDef,
   RegionsData, StoryData, UIPanelDef, chunkKey, formatDiagnostic,
 } from "../shared/world/types";
@@ -187,16 +193,106 @@ export async function checkWorkingTree(
     if (v.data) assets[v.data.id] = v.data;
   }
 
+function createSmokeTestContext(
+  regions: RegionsData | null,
+  story: StoryData | null,
+  chunks: Record<string, ChunkData>,
+  mechanics: Record<string, MechanicDef>,
+  initialGauges?: Record<string, number>,
+  initialState?: Record<string, unknown>,
+): AgentRuntimeContext {
+  const gauges: Record<string, number> = { ...(initialGauges ?? {}) };
+  for (const m of Object.values(mechanics)) {
+    for (const g of m.gauges ?? []) {
+      if (!(g.id in gauges)) gauges[g.id] = g.initial;
+    }
+  }
+  return {
+    player: {
+      character: "reimu",
+      cx: 0,
+      cy: 0,
+      tx: 7,
+      ty: 9,
+      hp: 6,
+      maxHp: 6,
+      spirit: 100,
+      maxSpirit: 100,
+      regionId: regions?.regions[0]?.id ?? "hakurei_shrine",
+      regionName: regions?.regions[0]?.name ?? "博丽神社",
+      chunkTitle: chunks["0,0"]?.title ?? "博丽神社",
+    },
+    flags: {},
+    gauges,
+    inventory: [],
+    clues: [],
+    state: initialState ? { ...initialState } : {},
+    allCustomState: {},
+    world: {
+      regions: (regions?.regions ?? []).map((r) => ({
+        id: r.id,
+        name: r.name,
+        biome: r.biome,
+        center: r.center,
+        radius: r.radius,
+      })),
+      chunks: Object.values(chunks).map((c) => ({
+        cx: c.cx,
+        cy: c.cy,
+        biome: c.biome,
+        region: c.region,
+        title: c.title,
+        entityCount: c.entities.length,
+        explored: true,
+      })),
+      activeQuests: [],
+      nearbyEntities: [],
+      mechanics: Object.values(mechanics).map((m) => ({
+        id: m.id,
+        title: m.title,
+        gauges: m.gauges,
+        actions: (m.actions ?? []).map((a) => ({ id: a.id, name: a.name, desc: a.desc })),
+      })),
+      storyTitle: story?.title,
+      storyPremise: story?.premise,
+      dialogue: null,
+      combat: { activeEnemies: 0, bossActive: false, hp: 6, maxHp: 6, spirit: 100, maxSpirit: 100 },
+    },
+    now: Date.now(),
+  };
+}
+
   // 4) mechanics/*.ts（先于区块编译，便于区块里 blocksPassageUntilFlag 核对关联机制能否设置解除标记）
   const mechFiles = wt.list("mechanics").filter((f) => f.endsWith(".ts") && shouldCheck(f));
   for (const file of mechFiles) {
     markChecked(file);
-    const ev = await evalWorldModule(file, wt.read(file)!);
+    const srcCode = wt.read(file)!;
+    const ev = await evalWorldModuleWithMeta(file, srcCode);
     diagnostics.push(...ev.diagnostics);
     if (!ev.value) continue;
-    const v = validateMechanic(file, ev.value, "agent");
+    const v = validateMechanic(file, ev.value, "agent", {
+      sourcePath: file,
+      executableActions: ev.meta.executableActions,
+      hooks: ev.meta.hooks,
+      hasOnAction: ev.meta.hasOnAction,
+    });
     diagnostics.push(...v.diagnostics);
-    if (v.data) mechanics[v.data.id] = v.data;
+    if (!v.data) continue;
+    if (ev.meta.hooks.includes("onCombatModifier")) {
+      const initGauges: Record<string, number> = {};
+      for (const g of v.data.gauges ?? []) initGauges[g.id] = g.initial;
+      const mockCtx = createSmokeTestContext(regions, story, chunks, mechanics, initGauges, v.data.initialState);
+      const smoke = await invokeMechanicHookInSandbox(file, srcCode, "onCombatModifier", mockCtx);
+      if (!smoke.ok) {
+        diagnostics.push({
+          severity: "error",
+          file,
+          message: `hooks.onCombatModifier 试运行失败: ${smoke.error ?? "未知错误"}`,
+        });
+        continue;
+      }
+    }
+    mechanics[v.data.id] = v.data;
   }
 
   // 4.5) encounters/*.ts（Boss 垂直 STG 弹幕战剧本定义）
@@ -431,11 +527,10 @@ export async function checkWorkingTree(
       }
     }
 
-    // 5.7) 对话目的地已生成硬闸门（A-6 v1.1）：
-    // - 若 move_npc 或 activate_quest 显式指定了具体的 targetChunk: [cx, cy]，该区块必须已经生成且可从 (0,0) 步行抵达（硬拦截）；
-    // - 若仅指定了 map/regions.ts 中的有效 targetRegion（或引用含有效 targetRegion 的 questId，不指定未生成的具体 targetChunk），
-    //   则允许作为区域级引导放行（引擎会自动入队后台连通预热，落地后由 resolveQuestTarget/reconcileCast 自动吸附）；
-    // - 未知/无效的 targetRegion 或已生成但不可步行抵达的目标一律硬拦截。
+    // 5.7) 对话目的地已生成硬闸门（严格零后门）：
+    // - 任何对话中的 move_npc 或 activate_quest（无论显式填 targetChunk、仅填 targetRegion 还是引用 story.questChain 的 questId），
+    //   其解析出的目标区块都必须**已经生成且可从起始神社 (0,0) 步行抵达**；绝不允许提前给未生成区块画大饼或发导航任务！
+    // - 若仅想静默通知后台优先生成某远方区域（不挂任务、不催玩家立刻去），请使用 prioritize_destination。
     const availableChunkList = Object.values(chunks)
       .filter((c) => !walkableChunks || walkableChunks.has(chunkKey(c.cx, c.cy)))
       .sort((a, b) => (Math.abs(a.cx) + Math.abs(a.cy)) - (Math.abs(b.cx) + Math.abs(b.cy)))
@@ -443,8 +538,6 @@ export async function checkWorkingTree(
       .map((c) => `(${c.cx},${c.cy})${c.title ? `「${c.title}」` : ""}`)
       .join("、") || "(0,0)";
     const validRegionIds = new Set((regions?.regions ?? []).map((r) => r.id));
-    const hasConcreteChunk = (c: unknown): c is [number, number] =>
-      Array.isArray(c) && c.length === 2 && Number.isFinite(c[0]) && Number.isFinite(c[1]);
 
     for (const item of checkedChunkCoords) {
       const ck = chunkKey(item.cx, item.cy);
@@ -468,7 +561,6 @@ export async function checkWorkingTree(
             for (const ef of bucket.effects ?? []) {
               if (!ef || typeof ef !== "object") continue;
               if (ef.type === "move_npc") {
-                const concrete = hasConcreteChunk(ef.targetChunk);
                 const hasValidRegion = Boolean(ef.targetRegion && validRegionIds.has(ef.targetRegion));
                 if (ef.targetRegion && validRegionIds.size > 0 && !hasValidRegion) {
                   diagnostics.push({
@@ -490,13 +582,11 @@ export async function checkWorkingTree(
                 const [tcx, tcy] = dest.chunk;
                 const tk = chunkKey(tcx, tcy);
                 if (!existingCoords.has(tk)) {
-                  if (concrete) {
-                    diagnostics.push({
-                      severity: "error",
-                      file: item.file,
-                      message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 move_npc 指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里把 NPC 下一步赴约的具体坐标 targetChunk 指向未生成区块。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一；(2) 省略 targetChunk 仅填有效的 targetRegion（区域级赴约，交由后台并行预热）。`,
-                    });
-                  }
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 move_npc 指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！严禁在对话里把 NPC 赴约指向尚未生成的区块或区域。当前已生成且可步行抵达的区块：${availableChunkList}。请改指向上述已生成区块之一，或仅使用 prioritize_destination 静默预热远方方向。`,
+                  });
                 } else if (walkableChunks && chunks[tk] && !walkableChunks.has(tk)) {
                   diagnostics.push({
                     severity: "error",
@@ -506,11 +596,9 @@ export async function checkWorkingTree(
                 }
               } else if (ef.type === "activate_quest") {
                 let questTitle = ef.quest?.title ?? ef.quest?.id ?? ef.questId ?? "未命名任务";
-                let concrete = false;
                 let regionId: string | undefined;
                 let dest: ReturnType<typeof resolveDestinationChunk> = null;
                 if (ef.quest) {
-                  concrete = hasConcreteChunk(ef.quest.targetChunk);
                   regionId = ef.quest.targetRegion;
                   if (regionId && validRegionIds.size > 0 && !validRegionIds.has(regionId)) {
                     diagnostics.push({
@@ -529,8 +617,6 @@ export async function checkWorkingTree(
                   if (foundQ) {
                     questTitle = foundQ.title;
                     regionId = foundQ.targetRegion;
-                    // 引用 story.questChain 时，若带有有效 targetRegion 则视为区域级目标；否则校验其具体 targetChunk
-                    concrete = !(regionId && validRegionIds.has(regionId));
                     dest = resolveDestinationChunk(regions, {
                       regionId: foundQ.targetRegion,
                       chunk: foundQ.targetChunk,
@@ -548,13 +634,11 @@ export async function checkWorkingTree(
                 const [tcx, tcy] = dest.chunk;
                 const tk = chunkKey(tcx, tcy);
                 if (!existingCoords.has(tk)) {
-                  if (concrete) {
-                    diagnostics.push({
-                      severity: "error",
-                      file: item.file,
-                      message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 activate_quest（「${questTitle}」）指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！禁止在对话里派发指向未生成区块的具体坐标 targetChunk。当前已生成且可步行抵达的区块：${availableChunkList}。请二选一：(1) 改指向上述已生成区块之一；(2) 省略 targetChunk 仅填有效的 targetRegion（区域级线索，交由后台并行预热）。`,
-                    });
-                  }
+                  diagnostics.push({
+                    severity: "error",
+                    file: item.file,
+                    message: `entities[${ei}] ("${ent.id}" / ${ent.name}) 对话中的 activate_quest（「${questTitle}」）指向了尚未生成的区块 (${tcx},${tcy})${dest.regionName ? `「${dest.regionName}」` : ""}！严禁在对话里激活指向未生成区块的任务（包括通过 questId 或 targetRegion 间接指向）。当前已生成且可步行抵达的区块：${availableChunkList}。请改指向上述已生成区块之一，或仅使用 prioritize_destination 静默预热远方方向。`,
+                  });
                 } else if (walkableChunks && chunks[tk] && !walkableChunks.has(tk)) {
                   diagnostics.push({
                     severity: "error",
@@ -574,12 +658,31 @@ export async function checkWorkingTree(
   const uiFiles = wt.list("ui").filter((f) => (f.endsWith(".ui.ts") || f.endsWith(".ts")) && shouldCheck(f));
   for (const file of uiFiles) {
     markChecked(file);
-    const ev = await evalWorldModule(file, wt.read(file)!);
+    const srcCode = wt.read(file)!;
+    const ev = await evalWorldModuleWithMeta(file, srcCode);
     diagnostics.push(...ev.diagnostics);
     if (!ev.value) continue;
-    const v = validateUIPanel(file, ev.value, "agent");
+    const v = validateUIPanel(file, ev.value, "agent", {
+      sourcePath: file,
+      hasRender: ev.meta.hasRender,
+      hasEventHandler: ev.meta.hasEventHandler,
+    });
     diagnostics.push(...v.diagnostics);
-    if (v.data) panels[v.data.id] = v.data;
+    if (!v.data) continue;
+    if (ev.meta.hasRender) {
+      const linkedMech = v.data.mechanicId ? mechanics[v.data.mechanicId] : undefined;
+      const mockCtx = createSmokeTestContext(regions, story, chunks, mechanics, undefined, linkedMech?.initialState);
+      const smoke = await renderUIInSandbox(file, srcCode, mockCtx);
+      if (!smoke.ok) {
+        diagnostics.push({
+          severity: "error",
+          file,
+          message: `UI render(ctx) 试运行失败: ${smoke.error ?? "未知错误"}`,
+        });
+        continue;
+      }
+    }
+    panels[v.data.id] = v.data;
   }
 
   // 若显式指定了某个已存在（或非标准路径）的校验目标但未命中任何已知世界模块，明确警告而非静默返回 0 errors；

@@ -11,7 +11,14 @@
 
 import { transform } from "esbuild";
 import { getQuickJS, QuickJSWASMModule } from "quickjs-emscripten";
-import { Diagnostic } from "../shared/world/types";
+import {
+  AgentRuntimeContext,
+  AgentUINode,
+  Diagnostic,
+  MechanicHookName,
+  MechanicPatchResult,
+} from "../shared/world/types";
+import { sanitizeMechanicPatch, validateAgentUINode } from "../shared/world/validator";
 
 let qjsPromise: Promise<QuickJSWASMModule> | null = null;
 function qjs(): Promise<QuickJSWASMModule> {
@@ -212,8 +219,26 @@ const __sdk = {
   defineRegions: (x) => x,
   defineStory: (x) => x,
   defineActor: (x) => x,
-  defineMechanic: (c, f) => (typeof c === "object" && c ? c : { id: String(c) }),
-  defineUI: (a, b) => (typeof a === "object" && a ? a : typeof b === "object" && b ? { id: String(a), ...b } : { id: String(a) }),
+  defineMechanic: (c, f) => {
+    if (typeof c === "object" && c) {
+      if (typeof f === "function") return Object.assign({}, c, { onAction: c.onAction || f });
+      if (typeof f === "object" && f) return Object.assign({}, c, f);
+      return c;
+    }
+    if (typeof f === "function") return { id: String(c), onAction: f };
+    if (typeof f === "object" && f) return Object.assign({ id: String(c) }, f);
+    return { id: String(c) };
+  },
+  defineUI: (a, b) => {
+    if (typeof a === "object" && a) {
+      if (typeof b === "function") return Object.assign({}, a, { render: a.render || b });
+      if (typeof b === "object" && b) return Object.assign({}, a, b);
+      return a;
+    }
+    if (typeof b === "function") return { id: String(a), render: b };
+    if (typeof b === "object" && b) return Object.assign({ id: String(a) }, b);
+    return { id: String(a) };
+  },
   defineAsset: (x) => x,
   defineEncounter: (x) => x,
   createChunkLayout: __createChunkLayout,
@@ -233,30 +258,62 @@ const module = { exports: {} };
 const exports = module.exports;
 `;
 
-export async function evalWorldModule<T = unknown>(
+export interface WorldModuleMeta {
+  executableActions: string[];
+  hasOnAction: boolean;
+  hooks: MechanicHookName[];
+  hasRender: boolean;
+  hasEventHandler: boolean;
+}
+
+const EMPTY_META: WorldModuleMeta = {
+  executableActions: [],
+  hasOnAction: false,
+  hooks: [],
+  hasRender: false,
+  hasEventHandler: false,
+};
+
+export async function transpileWorldModule(
   file: string,
   tsSource: string,
-): Promise<{ value: T | null; diagnostics: Diagnostic[] }> {
+): Promise<{ jsCode: string | null; diagnostics: Diagnostic[] }> {
   const diagnostics: Diagnostic[] = [];
 
-  // 检查并剥离 import 语句（兼容单行与多行 import）：只允许从 sdk 导入
-  const strippedSource = tsSource.replace(
-    /^[ \t]*import[\s\S]*?\bfrom\s+["']([^"']+)["']\s*;?[ \t]*$/gm,
+  // 检查并剥离 import 语句（兼容单行、多行及同行后接代码）：只允许从 sdk 导入
+  let strippedSource = tsSource.replace(
+    /^[ \t]*import\s+[\s\S]*?\bfrom\s+["']([^"']+)["']\s*;?/gm,
     (match, spec: string, offset: number) => {
       if (!spec.includes("sdk")) {
         const line = tsSource.slice(0, offset).split("\n").length;
         diagnostics.push({
-          severity: "error", file, line,
+          severity: "error",
+          file,
+          line,
           message: `不允许导入 "${spec}"（世界模块只能导入 sdk 定义的辅助函数）`,
         });
       }
-      // 保留相同换行数，维持报错行号准确
       return match.replace(/[^\n]/g, "");
     },
   );
-  if (diagnostics.length) return { value: null, diagnostics };
+  // 同样拦截无 from 的副作用导入（如 import "node:fs";）
+  strippedSource = strippedSource.replace(
+    /^[ \t]*import\s+["']([^"']+)["']\s*;?/gm,
+    (match, spec: string, offset: number) => {
+      if (!spec.includes("sdk")) {
+        const line = tsSource.slice(0, offset).split("\n").length;
+        diagnostics.push({
+          severity: "error",
+          file,
+          line,
+          message: `不允许导入 "${spec}"（世界模块只能导入 sdk 定义的辅助函数）`,
+        });
+      }
+      return match.replace(/[^\n]/g, "");
+    },
+  );
+  if (diagnostics.length) return { jsCode: null, diagnostics };
 
-  let jsCode: string;
   try {
     const res = await transform(strippedSource, {
       loader: "ts",
@@ -264,7 +321,7 @@ export async function evalWorldModule<T = unknown>(
       target: "es2020",
       sourcefile: file,
     });
-    jsCode = res.code;
+    return { jsCode: res.code, diagnostics };
   } catch (e: unknown) {
     const anyErr = e as { errors?: { text: string; location?: { line: number } }[]; message?: string };
     if (anyErr.errors?.length) {
@@ -274,38 +331,357 @@ export async function evalWorldModule<T = unknown>(
     } else {
       diagnostics.push({ severity: "error", file, message: anyErr.message ?? String(e) });
     }
-    return { value: null, diagnostics };
+    return { jsCode: null, diagnostics };
   }
+}
 
+async function runInQuickJSSandbox(
+  file: string,
+  wrappedCode: string,
+  inputJson: string | null,
+  maxCycles: number,
+): Promise<{ ok: true; json: string } | { ok: false; error: string }> {
   const QuickJS = await qjs();
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(16 * 1024 * 1024);
   runtime.setMaxStackSize(512 * 1024);
   let cycles = 0;
-  runtime.setInterruptHandler(() => ++cycles > 50_000);
+  runtime.setInterruptHandler(() => ++cycles > maxCycles);
 
   const ctx = runtime.newContext();
   try {
-    const wrapped = `${SDK_PRELUDE}\n${jsCode}\n;JSON.stringify(module.exports.default ?? module.exports);`;
-    const result = ctx.evalCode(wrapped, file);
+    if (inputJson !== null) {
+      const h = ctx.newString(inputJson);
+      ctx.setProp(ctx.global, "__gskInputJson", h);
+      h.dispose();
+    }
+    const result = ctx.evalCode(wrappedCode, file);
     if (result.error) {
       const errObj = ctx.dump(result.error);
       result.error.dispose();
-      const msg = typeof errObj === "object" && errObj && "message" in errObj
-        ? `${(errObj as { name?: string; message?: string }).name ?? "Error"}: ${(errObj as { message?: string }).message}`
-        : String(errObj);
-      diagnostics.push({ severity: "error", file, message: `沙箱执行错误: ${msg}` });
-      return { value: null, diagnostics };
+      const msg =
+        typeof errObj === "object" && errObj && "message" in errObj
+          ? `${(errObj as { name?: string; message?: string }).name ?? "Error"}: ${(errObj as { message?: string }).message}`
+          : String(errObj);
+      return { ok: false, error: msg };
     }
     const jsonStr = ctx.getString(result.value);
     result.value.dispose();
-    if (!jsonStr || jsonStr === "undefined") {
-      diagnostics.push({ severity: "error", file, line: 1, message: "模块没有 export default" });
-      return { value: null, diagnostics };
-    }
-    return { value: JSON.parse(jsonStr) as T, diagnostics };
+    return { ok: true, json: jsonStr };
   } finally {
     ctx.dispose();
     runtime.dispose();
   }
+}
+
+export async function evalWorldModuleWithMeta<T = unknown>(
+  file: string,
+  tsSource: string,
+): Promise<{ value: T | null; meta: WorldModuleMeta; jsCode: string | null; diagnostics: Diagnostic[] }> {
+  const { jsCode, diagnostics } = await transpileWorldModule(file, tsSource);
+  if (!jsCode || diagnostics.length) {
+    return { value: null, meta: { ...EMPTY_META }, jsCode: null, diagnostics };
+  }
+
+  const trailer = `
+;(() => {
+  const __hasDefault = Object.prototype.hasOwnProperty.call(module.exports, "default");
+  const __exp = __hasDefault ? module.exports.default : (Object.keys(module.exports).length > 0 ? module.exports : undefined);
+  if (__exp === undefined) return "__GSK_NO_DEFAULT__";
+  const __meta = { executableActions: [], hasOnAction: false, hooks: [], hasRender: false, hasEventHandler: false };
+  if (__exp && typeof __exp === "object") {
+    if (Array.isArray(__exp.actions)) {
+      for (const a of __exp.actions) {
+        if (a && typeof a === "object" && typeof a.id === "string" && typeof a.run === "function") {
+          __meta.executableActions.push(a.id);
+        }
+      }
+    }
+    __meta.hasOnAction = typeof __exp.onAction === "function";
+    const __hookNames = ["onEvent", "onDialogue", "onChunkEnter", "onCombatModifier"];
+    for (const h of __hookNames) {
+      if ((__exp.hooks && typeof __exp.hooks[h] === "function") || typeof __exp[h] === "function") {
+        __meta.hooks.push(h);
+      }
+    }
+    __meta.hasRender = typeof __exp.render === "function";
+    __meta.hasEventHandler = typeof __exp.onEvent === "function";
+  } else if (typeof __exp === "function") {
+    __meta.hasRender = true;
+  }
+  return JSON.stringify({ value: __exp, meta: __meta });
+})();`;
+
+  const run = await runInQuickJSSandbox(file, `${SDK_PRELUDE}\n${jsCode}\n${trailer}`, null, 50_000);
+  if (!run.ok) {
+    diagnostics.push({ severity: "error", file, message: `沙箱执行错误: ${run.error}` });
+    return { value: null, meta: { ...EMPTY_META }, jsCode, diagnostics };
+  }
+  if (!run.json || run.json === "undefined" || run.json === "__GSK_NO_DEFAULT__") {
+    diagnostics.push({ severity: "error", file, line: 1, message: "模块没有 export default" });
+    return { value: null, meta: { ...EMPTY_META }, jsCode, diagnostics };
+  }
+  const parsed = JSON.parse(run.json) as { value: T; meta: WorldModuleMeta };
+  return { value: parsed.value, meta: parsed.meta ?? { ...EMPTY_META }, jsCode, diagnostics };
+}
+
+export async function evalWorldModule<T = unknown>(
+  file: string,
+  tsSource: string,
+): Promise<{ value: T | null; diagnostics: Diagnostic[] }> {
+  const res = await evalWorldModuleWithMeta<T>(file, tsSource);
+  return { value: res.value, diagnostics: res.diagnostics };
+}
+
+
+const RUNTIME_MAX_CYCLES = 100_000;
+
+const COMBAT_MOD_KEYS = [
+  "playerDamageMultiplier",
+  "playerSpeedMultiplier",
+  "playerDefenseMultiplier",
+  "spiritRegenMultiplier",
+  "dodgeCooldownMultiplier",
+  "enemyBulletSpeedMultiplier",
+];
+
+function wrapCombatModifierReturn(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const r = raw as Record<string, unknown>;
+  if ("combatModifiers" in r) return raw;
+  if (COMBAT_MOD_KEYS.some((k) => k in r)) {
+    return { combatModifiers: r };
+  }
+  return raw;
+}
+
+export async function invokeMechanicActionInSandbox(
+  file: string,
+  tsSource: string,
+  actionId: string,
+  ctx: AgentRuntimeContext,
+  payload?: Record<string, unknown>,
+): Promise<{ ok: boolean; patch?: MechanicPatchResult; executedCode: boolean; error?: string }> {
+  const { jsCode, diagnostics } = await transpileWorldModule(file, tsSource);
+  if (!jsCode || diagnostics.length) {
+    return { ok: false, executedCode: false, error: diagnostics.map((d) => d.message).join("; ") };
+  }
+
+  const trailer = `
+;(() => {
+  const __in = JSON.parse(globalThis.__gskInputJson);
+  const __exp = module.exports.default ?? module.exports;
+  if (!__exp || typeof __exp !== "object") return JSON.stringify({ executedCode: false });
+  const __act = Array.isArray(__exp.actions)
+    ? __exp.actions.find((a) => a && typeof a === "object" && a.id === __in.actionId)
+    : null;
+  let __res;
+  if (__act && typeof __act.run === "function") {
+    __res = __act.run(__in.ctx, __in.payload ?? {});
+  } else if (typeof __exp.onAction === "function") {
+    __res = __exp.onAction(__in.actionId, __in.ctx, __in.payload ?? {});
+  } else {
+    return JSON.stringify({ executedCode: false });
+  }
+  return JSON.stringify({ executedCode: true, rawPatch: __res ?? {} });
+})();`;
+
+  const run = await runInQuickJSSandbox(
+    file,
+    `${SDK_PRELUDE}\n${jsCode}\n${trailer}`,
+    JSON.stringify({ actionId, ctx, payload: payload ?? {} }),
+    RUNTIME_MAX_CYCLES,
+  );
+  if (!run.ok) {
+    return { ok: false, executedCode: true, error: `沙箱执行错误: ${run.error}` };
+  }
+  const parsed = JSON.parse(run.json) as { executedCode: boolean; rawPatch?: unknown };
+  if (!parsed.executedCode) {
+    return { ok: true, executedCode: false };
+  }
+  const patch = sanitizeMechanicPatch(parsed.rawPatch);
+  return {
+    ok: patch.ok !== false,
+    patch,
+    executedCode: true,
+    ...(patch.error ? { error: patch.error } : {}),
+  };
+}
+
+export async function invokeMechanicHookInSandbox(
+  file: string,
+  tsSource: string,
+  hookName: MechanicHookName,
+  ctx: AgentRuntimeContext,
+): Promise<{ ok: boolean; patch?: MechanicPatchResult; executedCode: boolean; error?: string }> {
+  const { jsCode, diagnostics } = await transpileWorldModule(file, tsSource);
+  if (!jsCode || diagnostics.length) {
+    return { ok: false, executedCode: false, error: diagnostics.map((d) => d.message).join("; ") };
+  }
+
+  const trailer = `
+;(() => {
+  const __in = JSON.parse(globalThis.__gskInputJson);
+  const __exp = module.exports.default ?? module.exports;
+  if (!__exp || typeof __exp !== "object") return JSON.stringify({ executedCode: false });
+  const __fn = (__exp.hooks && typeof __exp.hooks[__in.hookName] === "function")
+    ? __exp.hooks[__in.hookName]
+    : (typeof __exp[__in.hookName] === "function" ? __exp[__in.hookName] : null);
+  if (!__fn) return JSON.stringify({ executedCode: false });
+  const __res = __fn(__in.ctx);
+  return JSON.stringify({ executedCode: true, rawPatch: __res ?? null });
+})();`;
+
+  const run = await runInQuickJSSandbox(
+    file,
+    `${SDK_PRELUDE}\n${jsCode}\n${trailer}`,
+    JSON.stringify({ hookName, ctx }),
+    RUNTIME_MAX_CYCLES,
+  );
+  if (!run.ok) {
+    return { ok: false, executedCode: true, error: `沙箱执行错误: ${run.error}` };
+  }
+  const parsed = JSON.parse(run.json) as { executedCode: boolean; rawPatch?: unknown };
+  if (!parsed.executedCode) {
+    return { ok: true, executedCode: false };
+  }
+  if (parsed.rawPatch == null) {
+    return { ok: true, patch: {}, executedCode: true };
+  }
+  const normalized = hookName === "onCombatModifier" ? wrapCombatModifierReturn(parsed.rawPatch) : parsed.rawPatch;
+  const patch = sanitizeMechanicPatch(normalized);
+  return {
+    ok: patch.ok !== false,
+    patch,
+    executedCode: true,
+    ...(patch.error ? { error: patch.error } : {}),
+  };
+}
+
+export async function renderUIInSandbox(
+  file: string,
+  tsSource: string,
+  ctx: AgentRuntimeContext,
+): Promise<{ ok: boolean; tree?: AgentUINode; error?: string }> {
+  const { jsCode, diagnostics } = await transpileWorldModule(file, tsSource);
+  if (!jsCode || diagnostics.length) {
+    return { ok: false, error: diagnostics.map((d) => d.message).join("; ") };
+  }
+
+  const trailer = `
+;(() => {
+  const __in = JSON.parse(globalThis.__gskInputJson);
+  const __exp = module.exports.default ?? module.exports;
+  const __fn = typeof __exp === "function"
+    ? __exp
+    : (__exp && typeof __exp === "object" && typeof __exp.render === "function" ? __exp.render : null);
+  if (!__fn) return JSON.stringify({ hasRender: false });
+  const __tree = __fn(__in.ctx);
+  return JSON.stringify({ hasRender: true, rawTree: __tree ?? null });
+})();`;
+
+  const run = await runInQuickJSSandbox(
+    file,
+    `${SDK_PRELUDE}\n${jsCode}\n${trailer}`,
+    JSON.stringify({ ctx }),
+    RUNTIME_MAX_CYCLES,
+  );
+  if (!run.ok) {
+    return { ok: false, error: `沙箱执行错误: ${run.error}` };
+  }
+  const parsed = JSON.parse(run.json) as { hasRender: boolean; rawTree?: unknown };
+  if (!parsed.hasRender) {
+    return { ok: false, error: "UI 模块未定义 render(ctx) 函数" };
+  }
+  const validated = validateAgentUINode(parsed.rawTree);
+  if (!validated.node) {
+    return { ok: false, error: validated.errors.join("; ") || "render(ctx) 返回值不是合法的 AgentUINode" };
+  }
+  return { ok: true, tree: validated.node };
+}
+
+export async function invokeUIEventInSandbox(
+  file: string,
+  tsSource: string,
+  event: { action: string; payload?: Record<string, unknown> },
+  ctx: AgentRuntimeContext,
+): Promise<{ ok: boolean; patch?: MechanicPatchResult; tree?: AgentUINode; error?: string }> {
+  const { jsCode, diagnostics } = await transpileWorldModule(file, tsSource);
+  if (!jsCode || diagnostics.length) {
+    return { ok: false, error: diagnostics.map((d) => d.message).join("; ") };
+  }
+
+  const trailer = `
+;(() => {
+  const __in = JSON.parse(globalThis.__gskInputJson);
+  const __exp = module.exports.default ?? module.exports;
+  if (!__exp || typeof __exp !== "object" || typeof __exp.onEvent !== "function") {
+    return JSON.stringify({ hasEventHandler: false });
+  }
+  const __ctx = __in.ctx;
+  __ctx.uiEvent = __in.event;
+  const __rawPatch = __exp.onEvent(__in.event, __ctx) ?? {};
+  const __nextCtx = JSON.parse(JSON.stringify(__ctx));
+  if (__rawPatch && typeof __rawPatch === "object") {
+    if (__rawPatch.state && typeof __rawPatch.state === "object" && !Array.isArray(__rawPatch.state)) {
+      __nextCtx.state = Object.assign({}, __nextCtx.state || {}, __rawPatch.state);
+    }
+    if (__rawPatch.gaugeDelta && typeof __rawPatch.gaugeDelta === "object") {
+      __nextCtx.gauges = Object.assign({}, __nextCtx.gauges || {});
+      for (const [k, d] of Object.entries(__rawPatch.gaugeDelta)) {
+        if (typeof d === "number" && Number.isFinite(d)) {
+          __nextCtx.gauges[k] = (typeof __nextCtx.gauges[k] === "number" ? __nextCtx.gauges[k] : 0) + d;
+        }
+      }
+    }
+    if (__rawPatch.gaugeSet && typeof __rawPatch.gaugeSet === "object") {
+      __nextCtx.gauges = Object.assign({}, __nextCtx.gauges || {});
+      for (const [k, v] of Object.entries(__rawPatch.gaugeSet)) {
+        if (typeof v === "number" && Number.isFinite(v)) __nextCtx.gauges[k] = v;
+      }
+    }
+    if (__rawPatch.flags && typeof __rawPatch.flags === "object") {
+      __nextCtx.flags = Object.assign({}, __nextCtx.flags || {});
+      for (const [k, v] of Object.entries(__rawPatch.flags)) __nextCtx.flags[k] = Boolean(v);
+    }
+  }
+  let __rawTree = undefined;
+  if (typeof __exp.render === "function") {
+    __rawTree = __exp.render(__nextCtx);
+  }
+  return JSON.stringify({ hasEventHandler: true, rawPatch: __rawPatch, rawTree: __rawTree });
+})();`;
+
+  const run = await runInQuickJSSandbox(
+    file,
+    `${SDK_PRELUDE}\n${jsCode}\n${trailer}`,
+    JSON.stringify({ event, ctx }),
+    RUNTIME_MAX_CYCLES,
+  );
+  if (!run.ok) {
+    return { ok: false, error: `沙箱执行错误: ${run.error}` };
+  }
+  const parsed = JSON.parse(run.json) as { hasEventHandler: boolean; rawPatch?: unknown; rawTree?: unknown };
+  if (!parsed.hasEventHandler) {
+    return { ok: false, error: "UI 模块未定义 onEvent(ev, ctx) 函数" };
+  }
+  const patch = sanitizeMechanicPatch(parsed.rawPatch);
+  let tree: AgentUINode | undefined;
+  if (parsed.rawTree !== undefined) {
+    const validated = validateAgentUINode(parsed.rawTree);
+    if (!validated.node) {
+      return {
+        ok: false,
+        patch,
+        error: validated.errors.join("; ") || "onEvent 后重渲染返回值不是合法的 AgentUINode",
+      };
+    }
+    tree = validated.node;
+  }
+  return {
+    ok: patch.ok !== false,
+    patch,
+    ...(tree ? { tree } : {}),
+    ...(patch.error ? { error: patch.error } : {}),
+  };
 }

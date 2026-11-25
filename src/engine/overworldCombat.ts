@@ -11,11 +11,13 @@
 import {
   CHUNK_SIZE,
   ChunkData,
+  CombatRuleModifiers,
   OverworldEnemyCombatDef,
   OverworldEnemyPattern,
   WorldEntity,
   chunkKey,
 } from "../../shared/world/types";
+import { clampCombatRuleModifiers } from "../../shared/world/validator";
 
 export type { OverworldEnemyCombatDef, OverworldEnemyPattern };
 export type OverworldEnemyConfig = Partial<OverworldEnemyCombatDef>;
@@ -204,6 +206,20 @@ export class OverworldCombatEngine {
   private lastAfterimageAt = 0;
   private lastPlayerWx = 7.5 * 16;
   private lastPlayerWy = 9.5 * 16;
+  private ruleModifiers: CombatRuleModifiers = {};
+  private lastDodgeCooldownMs = 620;
+
+  public setRuleModifiers(mods?: CombatRuleModifiers | null): void {
+    this.ruleModifiers = clampCombatRuleModifiers(mods) ?? {};
+  }
+
+  public getRuleModifiers(): CombatRuleModifiers {
+    return { ...this.ruleModifiers };
+  }
+
+  private getDodgeCooldownMs(): number {
+    return Math.max(120, Math.round(620 * (this.ruleModifiers.dodgeCooldownMultiplier ?? 1)));
+  }
 
   public resetPlayer(): void {
     this.hp = this.maxHp;
@@ -321,9 +337,11 @@ export class OverworldCombatEngine {
     const muzzleX = playerWx + Math.cos(aimAngle) * 7;
     const muzzleY = playerWy - 5 + Math.sin(aimAngle) * 7;
 
+    const dmgMult = this.ruleModifiers.playerDamageMultiplier ?? 1;
     if (character === "reimu") {
       this.fireCooldownUntil = now + 175;
       const spreadOffsets = [-0.14, 0.14];
+      const shotDamage = Math.max(1, Math.round(14 * dmgMult * 10) / 10);
       for (const off of spreadOffsets) {
         const ang = aimAngle + off;
         const speed = 195;
@@ -336,7 +354,7 @@ export class OverworldCombatEngine {
           vx: Math.cos(ang) * speed,
           vy: Math.sin(ang) * speed,
           radius: 4.5,
-          damage: 14,
+          damage: shotDamage,
           color: "#f7efe4",
           accent: "#d93640",
           homing: true,
@@ -348,6 +366,7 @@ export class OverworldCombatEngine {
     } else {
       this.fireCooldownUntil = now + 150;
       const spreadOffsets = [-0.16, 0, 0.16];
+      const shotDamage = Math.max(1, Math.round(10 * dmgMult * 10) / 10);
       for (const off of spreadOffsets) {
         const ang = aimAngle + off;
         const speed = 260;
@@ -360,7 +379,7 @@ export class OverworldCombatEngine {
           vx: Math.cos(ang) * speed,
           vy: Math.sin(ang) * speed,
           radius: 4.2,
-          damage: 10,
+          damage: shotDamage,
           color: "#ffe36e",
           accent: "#72e8ff",
           homing: false,
@@ -448,7 +467,9 @@ export class OverworldCombatEngine {
         enemy.knockbackVx = Math.cos(pushAng) * 145;
         enemy.knockbackVy = Math.sin(pushAng) * 145;
         enemy.knockbackUntil = now + 170;
-        this.damageEnemy(enemy, 24, now, callbacks);
+        const dmgMult = this.ruleModifiers.playerDamageMultiplier ?? 1;
+        const meleeDamage = Math.max(1, Math.round(24 * dmgMult * 10) / 10);
+        this.damageEnemy(enemy, meleeDamage, now, callbacks);
       }
     }
 
@@ -470,9 +491,8 @@ export class OverworldCombatEngine {
     let dy = moveDy;
     const len = Math.hypot(dx, dy);
     if (len < 0.01) {
-      const ang = dirToAngle(facingDir);
-      dx = Math.cos(ang);
-      dy = Math.sin(ang);
+      dx = facingDir === "left" ? -1 : facingDir === "right" ? 1 : 0;
+      dy = facingDir === "up" ? -1 : facingDir === "down" ? 1 : 0;
     } else {
       dx /= len;
       dy /= len;
@@ -483,7 +503,9 @@ export class OverworldCombatEngine {
     this.dodgeVy = dy * dashSpeed;
     this.dodgeActiveUntil = now + 185;
     this.invulnUntil = Math.max(this.invulnUntil, now + 310);
-    this.dodgeCooldownUntil = now + 620;
+    const dodgeCdMs = this.getDodgeCooldownMs();
+    this.lastDodgeCooldownMs = dodgeCdMs;
+    this.dodgeCooldownUntil = now + dodgeCdMs;
     this.lastAfterimageAt = now;
 
     this.afterimages.push({
@@ -545,7 +567,7 @@ export class OverworldCombatEngine {
     const ox = enemy.wx;
     const oy = enemy.wy - 6;
     const baseAngle = Math.atan2(playerWy - 4 - oy, playerWx - ox);
-    const spd = enemy.bulletSpeed;
+    const spd = enemy.bulletSpeed * (this.ruleModifiers.enemyBulletSpeedMultiplier ?? 1);
     const col = enemy.bulletColor;
 
     const pushEnemyBullet = (ang: number, speedMul = 1, radius = 3.5) => {
@@ -863,10 +885,15 @@ export class OverworldCombatEngine {
     }
     this.particles = nextParticles;
 
-    // 7) 神社/脱战温和回复
+    // 7) 神社/脱战温和回复 + 灵力被动自然回复（受 spiritRegenMultiplier 动态调节）
     if (this.hp < this.maxHp && (playerState.inShrine || (!anyAggro && now - this.lastDamagedAt > 4000))) {
       const rate = playerState.inShrine ? 9 : 3.5;
       this.hp = Math.min(this.maxHp, this.hp + rate * dt);
+    }
+    if (this.spirit < this.maxSpirit) {
+      const spiritRegenMult = this.ruleModifiers.spiritRegenMultiplier ?? 1;
+      const baseSpiritRate = playerState.inShrine ? 6 : 2.5;
+      this.spirit = Math.min(this.maxSpirit, this.spirit + baseSpiritRate * spiritRegenMult * dt);
     }
 
     return { playerDeltaX, playerDeltaY };
@@ -879,12 +906,14 @@ export class OverworldCombatEngine {
     now: number,
     callbacks: OverworldCombatCallbacks,
   ): void {
-    this.hp = Math.max(0, this.hp - amount);
+    const defenseMult = this.ruleModifiers.playerDefenseMultiplier ?? 1;
+    const effectiveDamage = Math.max(1, Math.round((amount / defenseMult) * 10) / 10);
+    this.hp = Math.max(0, this.hp - effectiveDamage);
     this.invulnUntil = now + 850;
     this.lastDamagedAt = now;
     this.hitFlashUntil = now + 180;
     this.spawnParticles(playerWx, playerWy - 5, "#ff5b6e", 10, 85, now, 320);
-    callbacks.onPlayerDamaged?.(amount, this.hp);
+    callbacks.onPlayerDamaged?.(effectiveDamage, this.hp);
 
     if (this.hp <= 0) {
       // 0 HP 安全恢复：无损回撤并清理周围敌弹，绝不损坏存档
@@ -970,7 +999,7 @@ export class OverworldCombatEngine {
       isInvulnerable: now < this.invulnUntil,
       meleeActive: this.meleeSwings.length > 0,
       meleeCooldownRatio: Math.min(1, meleeLeft / 360),
-      dodgeCooldownRatio: Math.min(1, dodgeLeft / 620),
+      dodgeCooldownRatio: Math.min(1, dodgeLeft / Math.max(1, this.lastDodgeCooldownMs)),
       activeEnemyCount: this.enemies.size,
       localEnemyCount,
       playerBulletCount,

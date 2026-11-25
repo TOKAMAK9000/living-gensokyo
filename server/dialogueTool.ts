@@ -118,14 +118,13 @@ export function wireDialogueForAgent(
     opts: { regionId?: string; chunk?: [number, number] },
     priority: number,
     source: "quest" | "npc_move" | "dialogue",
-    requireGeneratedForConcreteChunk: boolean,
+    requireGenerated: boolean,
   ): { chunk: [number, number] | null; exists: boolean } => {
-    const hasConcreteChunk = Array.isArray(opts.chunk) && opts.chunk.length === 2;
     const validRegionIds = new Set((compiled.regions?.regions ?? []).map((r) => r.id));
     if (opts.regionId && validRegionIds.size > 0 && !validRegionIds.has(opts.regionId)) {
       const validIds = (compiled.regions?.regions ?? []).map((r) => `${r.id}(${r.name})`).join("、");
       const msg = `${label} 引用了不存在的区域 regionId="${opts.regionId}"（当前可用区域：${validIds}）`;
-      if (requireGeneratedForConcreteChunk) errors.push(msg);
+      if (requireGenerated) errors.push(msg);
       else warnings.push(msg);
       return { chunk: opts.chunk ?? null, exists: false };
     }
@@ -133,7 +132,7 @@ export function wireDialogueForAgent(
     if (!resolved) {
       const validIds = (compiled.regions?.regions ?? []).map((r) => `${r.id}(${r.name})`).join("、") || "尚无区域规划";
       const msg = `${label} 无法解析目的地（regionId=${opts.regionId ?? "无"}）；当前可用区域：${validIds}`;
-      if (requireGeneratedForConcreteChunk) errors.push(msg);
+      if (requireGenerated) errors.push(msg);
       else warnings.push(msg);
       return { chunk: opts.chunk ?? null, exists: false };
     }
@@ -164,13 +163,13 @@ export function wireDialogueForAgent(
           `⚡ ${label} → (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""} 尚未生成（距此 ${manhattan} 格，沿途有 ${ungeneratedStones.length} 块待生），已加入优先并发预热路径：${stones.slice(0, 6).map(([x, y]) => `(${x},${y})`).join(" → ") || `(${tcx},${tcy})`}`,
         );
       }
-      if (requireGeneratedForConcreteChunk && hasConcreteChunk) {
+      if (requireGenerated) {
         errors.push(
-          `${label} 指向了尚未生成的区块 (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""}！禁止在对话中把 NPC 下一步去向或任务的具体坐标 targetChunk 指向未生成区块（已将该方向加入后台预热队列）。当前已生成区块：${formatGeneratedChunksList()}。请二选一：(1) 改指向上述已生成区块之一；(2) 省略 targetChunk 仅填有效的 targetRegion（区域级指引）。`,
+          `${label} 指向了尚未生成的区块 (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""}！严禁在对话中把任务或 NPC 赴约指向尚未生成的区块或区域（已将该方向加入后台预热队列）。当前已生成区块：${formatGeneratedChunksList()}。请改指向上述已生成区块之一，或改用 prioritizeDestination 静默预热远方方向。`,
         );
       } else if (ungeneratedStones.length > 3) {
         warnings.push(
-          `${label} 指向的 (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""} 距离当前区块 (${input.cx},${input.cy}) 有 ${ungeneratedStones.length} 块尚未生成的地图！玩家现在立刻动身大概率会撞上大片未生成边界。建议把玩家马上要去的第一站区域或落脚点设在距此 1～3 格的近处区块（例如 ${stones.slice(0, 2).map(([x, y]) => `(${x},${y})`).join(" 或 ")}），让目的地能迅速落地可达。`,
+          `${label} 指向的 (${tcx},${tcy})${resolved.regionName ? `「${resolved.regionName}」` : ""} 距离当前区块 (${input.cx},${input.cy}) 有 ${ungeneratedStones.length} 块尚未生成的地图！建议优先预热近处方向（例如 ${stones.slice(0, 2).map(([x, y]) => `(${x},${y})`).join(" 或 ")}）。`,
         );
       }
     }

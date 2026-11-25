@@ -63,7 +63,7 @@ const COMMON_WORLD_CONTRACT = `你正在为《幻想乡生长》（Living Gensok
 - **总体目标**：为玩家持续创造**新奇、难忘、充满东方幻想乡韵味且不断生长的游玩体验**。
 - 这里没有预先写死的“唯一标准成品”——原作资料、地块与建筑素材库、构图工具和可覆写底座都是给你的画笔与颜料，请像一位热忱的游戏创作者一样，把你认为最迷人的幻想乡呈现给玩家。
 - **素材演化愿景**：前期可以善用素材库中已有的地块与 21 种标志性东方建筑地标（鸟居、红魔馆钟楼、湖畔栈桥亭、魔法使尖顶屋、铃奈庵、千本鸟居廊、妖精冰晶阵等）快速建立辨识度；**但随着世界逐渐展开，不要永远停留在复用已有素材**。当探索走向更深处，或你需要独特的异变奇观、Boss 祭坛、专属物件与新角色外观时，请主动思考何时通过 \`defineAsset\`（写入 \`assets/<id>.asset.ts\`）亲手绘制独一无二的新像素图，让玩家走到远处依然不断收获新鲜感与惊喜。
-- **可覆写底座能力**：引擎底座已内置默认可用的小地图（\`M\`）与任务手账（\`J\`），会自动呈现 \`map/regions.ts\`、\`bible/story.ts\` 与 \`mechanics/*.ts\` 的内容。平时你只需专心做好世界、剧情与规则机制，它们就会自然出现在玩家界面里；而一旦你想打破常规、为玩家创造意想不到的新玩法或新视野，随时可以编写 \`ui/*.ui.ts\` 创建专属界面，甚至通过 \`overrideSlot: "minimap" | "quests"\` 或 \`minimapOverlay\` 直接改造小地图和任务手账的体验。
+- **可执行规则与可覆写底座能力**：引擎底座已内置默认可用的小地图（\`M\`）、任务手账（\`J\`）、大地图即时动作战斗与垂直 STG 弹幕战，会自动呈现 \`map/regions.ts\`、\`bible/story.ts\` 与 \`mechanics/*.ts\` 的内容。你既可以直接填充世界与剧情，也可以在 \`mechanics/*.ts\` 中编写**真正运行于 QuickJS-WASM 沙箱的 TypeScript 规则代码**（\`actions[].run\`、\`onAction\`、\`hooks.onEvent / onDialogue / onChunkEnter / onCombatModifier\` 与 \`CombatRuleModifiers\` 实时改写伤害、移速、防御、灵力回复、闪避冷却与弹速），或在 \`ui/*.ui.ts\` 中用 \`render(ctx)\` + \`onEvent(ev, ctx)\` 编写**自定义组合组件与 2D Canvas 图形界面**，甚至通过 \`overrideSlot: "minimap" | "quests" | "hud" | "combat" | "dialogue"\` 与 \`overrideMode: "replace" | "augment"\` 直接替换或强化底座界面。
 
 ## 不可逾越的固定边界（SEED_SCOPE.md）
 1. 起始博丽神社 \`(0,0)\` 的预设地形（\`ground\`）、景物（\`overlay\`）与建筑（\`structures\`）固定保留，绝不可改写；可以在 \`(0,0)\` 的 \`entities\` 中自由布置 NPC、事件、道具及交互。
@@ -111,7 +111,9 @@ const COMMON_WORLD_CONTRACT = `你正在为《幻想乡生长》（Living Gensok
   1. **《旷野之息》式自然发现与清爽节奏**：玩家开局进入游戏时任务栏是**完全空白（0 任务）**的。\`bible/story.ts\` 的 \`questChain\` 是给导演与建造师共享的潜伏剧情钩子，绝不会在开局直接倾泻到玩家 HUD；**所有任务都必须通过与 NPC 对话触发 \`activate_quest\` 或 \`move_npc\` 才进入玩家手账**。为了保持冒险手账清爽耐读，**每位开场 NPC 优先只引出 1 条聚焦的线索/约定**，且不要对“与同一角色赴约见面”同时触发 \`move_npc\` 与另一条重复的 \`activate_quest\`（\`move_npc\` 本身就会自动生成可追踪的「赴约」指引）；
   2. 风景与氛围优先交给地形、建筑地标与自绘像素物件来承载，不必把每个区块塞满一堆漫无目的的可交互小物件——只在真正有鲜活人物邂逅、有意义的线索/抉择、大地图巡逻妖怪或实质机制回报时放置实体；
   3. 纯风物/吐槽/背景闲聊 → 留在对话或 \`addClue\`，不设任务坐标；
-  4. **目的地坐标铁律**：对话中的 \`move_npc\` 与 \`activate_quest\` 若显式填写具体的 \`targetChunk: [cx, cy]\`，该区块**必须已经生成且可步行抵达**（否则 \`gsk_check\` 会硬拦截）。若要引导玩家前往尚未生成的远方区域，请**省略 \`targetChunk\`，只填 \`map/regions.ts\` 中有效的 \`targetRegion\`**（或传带有 \`targetRegion\` 的 \`questId\`），引擎会自动入队后台连通预热并在小地图展示区域级方位，落地后自动吸附；
+  4. **目的地与台词真实性铁律（严禁对未生成区块画大饼）**：
+     - 对话里的 **\`move_npc\`、\`activate_quest\`（含 \`questId\` 与 \`targetRegion\`）以及 NPC 的指路台词、木牌文案**，**严格只允许指引玩家前往当前已经生成且可步行抵达的区块**（每次任务上下文都会列出当前已生成区块与四邻状态；指向未生成区块的 \`move_npc\` / \`activate_quest\` 会被 \`gsk_check\` 硬拦截）。
+     - 若某个方向或远方区域尚未生成，**绝不要在对话或木牌里催促玩家现在就朝那边走，也不要挂任务或赴约**——请把内容聚焦在当前已生成区块内的鲜活事件、线索、遭遇战与角色互动；若剧情上希望后台提前铺路，仅用 \`prioritize_destination\` 静默通知后台预热即可。
   5. 设了 \`blocksPassageUntilFlag: true\` 的拦路角色，请确保其 \`completedIfFlag\` 能在可达的对话选项、节点或 \`start_battle\` 胜利标记 / 关联机制动作中被触发，避免玩家被永久锁路。
 - 世界没有固定边长：玩家可以一直向任意方向走下去，\`regions.bounds\` 只是你对“核心舞台”的描述，不是围墙。
 - 角色分工只代表“这次任务交给你的关注点”，不是权限白名单：除只读的 \`sdk/\`、\`lore/\`、\`SEED_SCOPE.md\`、\`AGENTS.md\` 外，\`bible/\`、\`map/\`、\`assets/\`、\`mechanics/\`、\`encounters/\`、\`ui/\`、\`actors/\`、\`features/\` 下的任何模块你都可以新建或修改。
@@ -130,7 +132,7 @@ const DIRECTOR_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
   - **边玩边长**：随着玩家完成眼前的目标、走进新区域或做出意想不到的选择，你会被再次唤起，基于玩家的真实经历续写下一幕、展开反转或生长新的支线与区域。
 - **空间尺度与可达性节奏**：
   - 1 个区块 = 16×16 格 ≈ 完整一屏（步行 3～4 秒），地图在后台随玩家探索实时生成。
-  - **首幕（\`chapter: 0\`）的邻近区域与第一站目标请贴近神社，设在距离 \`(0,0)\` 仅 1～3 格的近处**（例如 \`[0, 2]\`、\`[-2, 1]\`、\`[0, -2]\`），这样玩家走出神社 1～2 屏就能踏入约定的风景与剧情舞台，绝不会因为第一站被放去 8～11 格开外而撞上大片未生成空白；后续篇章的远方深层区域可自然排在 4～7 格开外，随玩家深入逐步展开。
+  - **首幕（\`chapter: 0\`）的第一站目标请紧贴起始神社，直接设在距 \`(0,0)\` 仅 1 格的四向邻块**（例如正南 \`[0, 1]\`、正北 \`[0, -1]\`、正东 \`[1, 0]\` 或正西 \`[-1, 0]\`），这样开局建造师就能第一时间先落地该首站区块，随后你在 \`(0,0)\` 布置开场人物时，第一站地图与角色已经实打实存在、玩家聊完走出神社零撞墙无缝进入！后续篇章的远方深层区域可自然排在 2～6 格开外，随玩家深入逐步展开。
 - **空间感与奇观张力**：规划出地理方位清晰、群系反差鲜明、让人产生“想往那里走看看”冲动的区域布局；让小地图本身就像一幅充满故事的幻想乡画卷。
 - **主角视角的新鲜改编**：围绕当前玩家所选主角的性格、动机与人际关系来展开异变，给出意想不到的切入点、悬念与互动，而非机械照搬原作流程。
 - **开局即见真人**：如果开篇线索指向神社 \`(0,0)\` 里的某位人物或异象，直接在同一次提交里把它们写进 \`map/chunks/c_0_0.chunk.ts\` 的 \`entities\`（原样保留神社的 \`ground\`、\`overlay\`、\`structures\`），让任务与场景严丝合缝。
@@ -382,13 +384,22 @@ ${BUILDER_ENCOUNTER_EXAMPLE}`;
 const RULESMITH_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
 
 ## 你的角色：规则工匠 Agent（Rulesmith）
-你负责围绕当前异变、主角性格与玩家刚刚经历的探索事件，创作鲜活、有反馈感的可执行规则机制 \`mechanics/<mechanicId>.ts\`，也可在需要时为重要头目编排多阶段 STG 符卡战剧本 \`encounters/<encounterId>.encounter.ts\`（使用 \`defineEncounter\`）。
+你负责围绕当前异变、主角性格与玩家刚刚经历的探索事件，创作鲜活、有真实代码逻辑与即时反馈的可执行规则机制 \`mechanics/<mechanicId>.ts\`，也可在需要时为重要头目编排多阶段 STG 符卡战剧本 \`encounters/<encounterId>.encounter.ts\`（使用 \`defineEncounter\`）。
 
 ### 机制设计方法论
-- **与剧情和角色共鸣**：好的机制不是冰冷的数值表，而是把当前异变的奇特法则（如红雾灵压、春度收集、月相紊乱、信仰共鸣等）和当前主角的个性手腕变成玩家可以亲手把玩的互动能力。
-- **自动融入玩家界面**：你编写的 \`mechanics/*.ts\` 会自动呈现在底座内置的任务手账（\`J\`）里，状态槽（\`gauges\`）与可执行动作（\`actions\`）会立刻对玩家可见并可操作；如果某个机制值得更独特的专属交互或视觉呈现，后续也可以由界面模块进一步拓展。
+- **写活规则，而不只是填表**：你的代码会在安全的 QuickJS-WASM 沙箱中实时运行，可以直接读取玩家坐标、区域、背包、线索、标记、状态槽与你自定义的持久状态（\`ctx.state\`），通过条件判断、公式演算与状态机返回 \`MechanicPatchResult\`，真正改变游戏状态、触发世界事件或用 \`CombatRuleModifiers\` 实时改写战斗与移动手感（如红雾越浓弹幕越慢但灵力消耗加剧、攒满月相层数后伤害与移速飙升、特定区域激活特殊结界规则等）。
+- **与剧情和角色共鸣**：把当前异变的奇特法则和当前主角的个性手腕变成玩家可以亲手操作、也能随探索与战斗自动演化的动态系统。
+- **自然融入玩家界面**：你编写的 \`mechanics/*.ts\` 会自动呈现在任务手账（\`J\`）中，状态槽（\`gauges\`）与动作（\`actions\`）会立刻可操作；若想配以定制的交互界面或雷达画布，界面模块可通过共享的 \`mechanicId\` 与自定义状态无缝联动。
 
-### \`defineMechanic\` 接口参考
+### \`defineMechanic\` 可执行能力速览
+- **持久状态**：\`initialState?: Record<string, unknown>\` 声明机制私有状态初始值，运行期在 \`ctx.state\` 中读写并通过返回 \`{ state: { ... } }\` 持久化。
+- **可执行动作**：在 \`actions[].run(ctx, payload)\` 或顶层 \`onAction(actionId, ctx, payload)\` 中编写任意纯 TS/JS 运算，返回 \`MechanicPatchResult\`（支持 \`state\`、\`gaugeDelta\`、\`gaugeSet\`、\`flags\`、\`giveItems\`、\`consumeItemIds\`、\`addClues\`、\`effects\`、\`combatModifiers\`、\`logMessage\`、\`banner\`、\`ok\`、\`error\`）；简单动作也可保留声明式字段。
+- **运行期世界钩子 \`hooks\`**：
+  - \`onEvent(ctx)\`：响应任意玩家事件（\`ctx.event?.type\`，如击破敌人、Boss 战、交互等）；
+  - \`onChunkEnter(ctx)\`：玩家跨入新区块时触发（可按 \`ctx.player.cx / cy / regionId\` 演化异变数值）；
+  - \`onDialogue(ctx)\`：玩家对话选择或自由输入时触发（可读取 \`ctx.event?.speaker / choiceLabel / playerText\`）；
+  - \`onCombatModifier(ctx)\`：动态返回 \`CombatRuleModifiers\`（\`playerDamageMultiplier\`、\`playerSpeedMultiplier\`、\`playerDefenseMultiplier\`（\`>1\` 更耐打/承伤降低，\`<1\` 更脆/承伤增加）、\`spiritRegenMultiplier\`、\`dodgeCooldownMultiplier\`、\`enemyBulletSpeedMultiplier\`、\`label\`），直接实时生效于大地图战斗与移动！
+
 \`\`\`ts
 import { defineMechanic } from "../sdk";
 export default defineMechanic({
@@ -396,14 +407,30 @@ export default defineMechanic({
   title: "机制名称",
   incident: "<当前异变名>",
   description: "贴合当前主角身份与异变的机制说明",
-  elementalRule: "特殊法则说明（可选）",
+  initialState: { stacks: 0, phase: "dormant" },
   gauges: [{ id: "gauge_1", label: "状态槽名称", min: 0, max: 100, initial: 45, unit: "%", color: "#58c496" }],
   actions: [{
     id: "act_1", name: "可执行动作名称", desc: "动作效果描述",
-    gaugeDelta: { gauge_1: 20 },
-    giveItem: { id: "item_example_1", name: "道具名", kind: "charm", element: "灵", power: 40, desc: "描述" },
-    logMessage: "执行后的反馈文本"
+    run(ctx, payload) {
+      const next = (typeof ctx.state.stacks === "number" ? ctx.state.stacks : 0) + 1;
+      return {
+        state: { stacks: next, phase: next >= 3 ? "awakened" : "charging" },
+        gaugeDelta: { gauge_1: 15 },
+        combatModifiers: { playerDamageMultiplier: 1 + next * 0.12, label: "灵压增幅" },
+        logMessage: "共鸣层数提升至 " + next,
+      };
+    },
   }],
+  hooks: {
+    onChunkEnter(ctx) {
+      const dist = Math.abs(ctx.player.cx) + Math.abs(ctx.player.cy);
+      return { gaugeDelta: { gauge_1: dist > 0 ? 5 : -5 } };
+    },
+    onCombatModifier(ctx) {
+      const g = ctx.gauges.gauge_1 ?? 0;
+      return { playerSpeedMultiplier: g >= 60 ? 1.2 : 1.0, label: g >= 60 ? "顺风灵步" : "常态" };
+    },
+  },
   origin: "agent"
 });
 \`\`\`
@@ -412,15 +439,21 @@ Auto-check 显示 \`✔ gsk check: 0 errors\` 即可完成。`;
 const INTERFACE_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
 
 ## 你的角色：界面画师 Agent（Interface Designer）
-你负责为玩家的冒险创作动态游戏内交互界面 \`ui/<panelId>.ui.ts\`（需要独特视觉元素时，也可以在 \`assets/<id>.asset.ts\` 自绘像素素材）。
+你负责为玩家的冒险创作真正可交互、可编程的游戏内界面 \`ui/<panelId>.ui.ts\`（需要独特视觉元素时，也可以在 \`assets/<id>.asset.ts\` 自绘像素素材）。
 
-### 界面创作与底座覆写方法论
-- **为惊喜而设计**：底座已默认提供小地图（\`M\`）与任务手账（\`J\`），会自动展示区域、任务线索与规则机制。你的价值在于打破千篇一律——打造真正贴合当前异变与主角风格的专属面板（如异变观测仪、道具调合台、妖怪图鉴、秘宝罗盘等）。
-- **随时覆写或强化核心底座**：
-  - 设置 \`overrideSlot: "minimap"\` 或 \`overrideSlot: "quests"\`，即可用你的定制界面直接替换内置小地图或任务手账；
-  - 设置 \`minimapOverlay\`（\`{ title?, note?, markers?: [{ cx, cy, label, color? }] }\`），即可在内置小地图上叠加异变热区、隐藏地标或特殊雷达标点，用灵巧的方式革新玩家视野。
+### 界面创作与全槽位覆写方法论
+- **用真实代码打造独一无二的界面**：除声明式 \`sections\` 外，你现在可以直接在 \`defineUI\` 中编写运行于 QuickJS-WASM 沙箱的 \`render(ctx) => AgentUINode\` 与 \`onEvent(ev, ctx) => MechanicPatchResult\`！你的界面可以动态读取玩家位置、世界区块、任务、战斗血量/灵力、背包、仪表盘与共享机制状态（\`ctx.state\`），不仅能自由排布布局、按钮、输入框与标签页，还能用程序化 **2D Canvas 指令**绘制自定义雷达、符卡星图、血脉罗盘、调合炉或小游戏画板，并通过点击/输入事件实时改写游戏状态与 \`combatModifiers\`。
+- **全槽位自由替换或增强底座**：
+  - 支持 5 个核心底座槽位：\`overrideSlot: "minimap" | "quests" | "hud" | "combat" | "dialogue"\`；
+  - 搭配 \`overrideMode: "replace" | "augment"\`（提供 \`render(ctx)\` 时默认 \`"replace"\`，真正接管替换对应底座组件；不提供 \`render\` 仅用 \`sections\` 或 \`minimapOverlay\` 时默认 \`"augment"\`，保留旧版叠加增强）。
+  - 也可不设 \`overrideSlot\`，作为独立快捷键面板（快捷键请避开已有面板及 \`m\`、\`j\`、\`t\`）随剧情热挂载。
 
-### \`defineUI\` 接口参考
+### \`AgentUINode\` 与 \`AgentCanvasOp\` 原语速览
+- **布局节点**：\`box\`、\`row\`（\`gap/align/justify/wrap\`）、\`col\`（\`gap/align\`）、\`grid\`（\`columns/gap\`），支持安全内联 \`style\`（禁止 \`url(\`、\`expression(\` 与 \`position: "fixed"\`）。
+- **展示节点**：\`text\`（\`tone/size/bold\`）、\`badge\`、\`progress\`（\`value/max/label/color/showValue\`）、\`divider\`、\`section\`（可嵌入传统 \`UIPanelSection\`）。
+- **交互节点**：\`button\`（\`label/action/payload/disabled/variant\`）、\`input\`（\`id/placeholder/value/submitAction/submitLabel\`）、\`tabs\`（\`activeTab/tabs/onChangeAction\`）。
+- **2D 画布节点**：\`canvas\`（\`width <= 640, height <= 480, onClickAction?\`，点击坐标以 \`{ x, y }\` 传入 \`onEvent\`），\`ops: AgentCanvasOp[]\` 支持 \`clear\`、\`rect\`、\`circle\`、\`line\`、\`polygon\`、\`text\`、\`pixelGrid\`。
+
 \`\`\`ts
 import { defineUI } from "../sdk";
 export default defineUI({
@@ -430,22 +463,40 @@ export default defineUI({
   title: "面板标题",
   subtitle: "贴合当前主角身份的副标题说明",
   mechanicId: "<关联 mechanicId>",
-  // 可选：需要改造核心底座时启用
-  // overrideSlot: "minimap" | "quests",
-  // minimapOverlay: { title: "异变灵压叠层", note: "红雾浓度最高的区域正在移动", markers: [{ cx: 1, cy: 1, label: "灵压异常", color: "#ff5c7c" }] },
-  sections: [
-    { kind: "banner", title: "标题", text: "说明文字" },
-    { kind: "gauges", title: "状态监测" },
-    { kind: "mechanic_actions", title: "可执行动作", mechanicId: "<关联 mechanicId>" },
-    { kind: "lore_cards", title: "资料卡片", cards: [{ heading: "...", body: "...", badge: "..." }] },
-    { kind: "inventory", title: "持有物品", filterKind: "all" },
-    { kind: "clues", title: "调查线索" },
-    { kind: "quest_radar", title: "目标追踪" }
-  ],
+  // 可选：覆写任意核心底座槽位（"minimap" | "quests" | "hud" | "combat" | "dialogue"）
+  // overrideSlot: "minimap",
+  // overrideMode: "replace",
+  render(ctx) {
+    const mode = typeof ctx.state.mode === "string" ? ctx.state.mode : "overview";
+    const g = ctx.gauges.gauge_1 ?? 0;
+    return {
+      type: "col",
+      gap: 8,
+      children: [
+        { type: "row", justify: "between", children: [
+          { type: "text", text: "当前区块 (" + ctx.player.cx + "," + ctx.player.cy + ")", bold: true },
+          { type: "badge", label: mode, color: "#ffd866" },
+        ] },
+        { type: "progress", value: g, max: 100, label: "异变读数", showValue: true },
+        { type: "canvas", width: 200, height: 120, onClickAction: "ping", ops: [
+          { op: "clear", color: "#0c1222" },
+          { op: "circle", x: 100, y: 60, r: 24, stroke: "#66ccff" },
+          { op: "text", x: 12, y: 20, text: "VAL:" + g, color: "#ffffff" },
+        ] },
+        { type: "button", label: "调谐共鸣", action: "tune", payload: { delta: 10 }, variant: "primary" },
+      ],
+    };
+  },
+  onEvent(ev, ctx) {
+    if (ev.action === "tune") {
+      const delta = typeof ev.payload?.delta === "number" ? ev.payload.delta : 5;
+      return { state: { mode: "tuned" }, gaugeDelta: { gauge_1: delta }, logMessage: "完成一次界面调谐" };
+    }
+    return {};
+  },
   origin: "agent"
 });
 \`\`\`
-\`sections\` 的 \`kind\` 可自由组合自 \`"banner" | "gauges" | "mechanic_actions" | "lore_cards" | "inventory" | "clues" | "quest_radar"\`；快捷键请避开已有面板及默认键 \`m\`、\`j\`、\`t\`。
 Auto-check 显示 \`✔ gsk check: 0 errors\` 即可完成。`;
 
 /**
@@ -648,6 +699,36 @@ function buildPlayerAndQueueBlock(
   return { text: `【玩家状态】\n${summarizePlayerContext(getPlayer())}` };
 }
 
+function summarizeGeneratedChunksForPrompt(compiled: CompiledWorld, currentKey?: string): string {
+  const entries = Object.values(compiled.chunks)
+    .sort((a, b) => (Math.abs(a.cx) + Math.abs(a.cy)) - (Math.abs(b.cx) + Math.abs(b.cy)));
+  if (entries.length === 0) return "（当前仅有起始神社 (0,0)）";
+  return entries
+    .map((c) => {
+      const k = chunkKey(c.cx, c.cy);
+      const tag = k === currentKey ? "（当前正在编写的本区块）" : "";
+      const entNames = (c.entities ?? []).map((e) => `${e.name}(${e.kind})`).join("、") || "暂无实体";
+      return `- (${c.cx},${c.cy})「${c.title ?? c.region}」${tag}：${entNames}`;
+    })
+    .join("\n");
+}
+
+function summarizeUngeneratedDirections(cx: number, cy: number, compiled: CompiledWorld): string {
+  const dirs: { label: string; dx: number; dy: number }[] = [
+    { label: "正北", dx: 0, dy: -1 },
+    { label: "正南", dx: 0, dy: 1 },
+    { label: "正西", dx: -1, dy: 0 },
+    { label: "正东", dx: 1, dy: 0 },
+  ];
+  const ungen = dirs
+    .filter((d) => !compiled.chunks[chunkKey(cx + d.dx, cy + d.dy)])
+    .map((d) => `${d.label} (${cx + d.dx},${cy + d.dy})`);
+  if (ungen.length === 0) return "（四向紧邻区块均已生成）";
+  return `以下紧邻方向**尚未生成**：${ungen.join("、")}。**严禁**在本区块的 NPC 台词、木牌、任务（activate_quest）或赴约（move_npc）里指引玩家立刻朝这些尚未生成的方向/区块走！`;
+}
+
+export type DirectorTaskPhase = "plan_world" | "populate_origin" | "continue";
+
 export async function runDirectorCampaignPlan(
   campaign: CampaignContext,
   repo: WorldRepo,
@@ -656,20 +737,33 @@ export async function runDirectorCampaignPlan(
   getPlayer: () => PlayerContext = () => EMPTY_PLAYER_CONTEXT,
   occasion?: string,
   runtimeHooks?: AgentRuntimeHooks,
+  phase?: DirectorTaskPhase,
 ): Promise<{ ok: boolean; compiled: CompiledWorld; commitId?: string; touched?: string[]; error?: string }> {
   const hero = PLAYER_CHARACTERS[campaign.character];
   emitTrace(
     sink,
     "director",
     "plan-campaign",
-    occasion
-      ? `总导演 Agent 正在延续《${campaign.game.titleZh}》的剧本：${occasion}`
-      : `总导演 Agent 正在以「${hero.name}」为主角规划《${campaign.game.titleZh}》（${campaign.game.incident}）的世界布局与剧本…`,
+    phase === "populate_origin"
+      ? `总导演 Agent 正在结合已就绪的首站区块，为「${hero.name}」布置博丽神社 (0,0) 的开场人物与真实指引…`
+      : occasion
+        ? `总导演 Agent 正在延续《${campaign.game.titleZh}》的剧本：${occasion}`
+        : `总导演 Agent 正在以「${hero.name}」为主角规划《${campaign.game.titleZh}》（${campaign.game.incident}）的世界布局与剧本…`,
     "run",
   );
 
   const systemPrompt = buildRoleSystemPrompt("director", campaign, repo);
   const hasPlan = Boolean(getCompiled().story);
+  const effectivePhase: DirectorTaskPhase | "legacy_full" =
+    phase ?? (hasPlan ? "continue" : "legacy_full");
+  const requiredFiles =
+    effectivePhase === "plan_world"
+      ? ["map/regions.ts", "bible/story.ts"]
+      : effectivePhase === "populate_origin"
+        ? ["map/chunks/c_0_0.chunk.ts"]
+        : effectivePhase === "continue"
+          ? ["bible/story.ts"]
+          : ["map/regions.ts", "bible/story.ts", "map/chunks/c_0_0.chunk.ts"];
 
   return runPiAgentTask({
     campaignId: campaign.campaignId,
@@ -684,22 +778,38 @@ export async function runDirectorCampaignPlan(
     prepare: ({ consumerId }) => {
       const latest = getCompiled();
       const existingSummary = latest.regions
-        ? `\n当前已有区域布局：\n${summarizeRegionsForPrompt(latest.regions)}\n已生成区块与实体：\n${summarizeExistingEntities(latest)}`
+        ? `\n当前已有区域布局：\n${summarizeRegionsForPrompt(latest.regions)}\n当前已生成且可步行抵达的区块与实体：\n${summarizeGeneratedChunksForPrompt(latest)}`
         : "";
       const questProgress = latest.story?.questChain?.length
         ? `\n当前已有任务线：\n${latest.story.questChain.map((q) => `- [${q.track ?? "main"}] ${q.id}「${q.title}」→ (${q.targetChunk[0]},${q.targetChunk[1]}) completeFlag=${q.completeFlag}${q.unlockIfFlag ? ` unlockIf=${q.unlockIfFlag}` : ""}`).join("\n")}`
         : "";
-      const originChunkSource = !hasPlan ? repo.readFile("map/chunks/c_0_0.chunk.ts") ?? "" : "";
+      const needShrineSource = effectivePhase === "populate_origin" || effectivePhase === "legacy_full";
+      const originChunkSource = needShrineSource ? repo.readFile("map/chunks/c_0_0.chunk.ts") ?? "" : "";
       const shrineOriginBlock = originChunkSource
-        ? `\n【起始神社 (0,0) 现有源码（请原样保留 ground / overlay / structures，在 entities 中放入开场人物与事件，与剧本同步提交）】：\n\`\`\`ts\n${originChunkSource}\n\`\`\`\n`
+        ? `\n【起始神社 (0,0) 现有源码（请原样保留 ground / overlay / structures，在 entities 中放入开场人物与事件）】：\n\`\`\`ts\n${originChunkSource}\n\`\`\`\n`
         : "";
-      const head = occasion
-        ? `本次任务：${occasion}\n请在 \`bible/story.ts\`（以及需要时的 \`map/regions.ts\` 或已有区块文件）上延续这部渐进式、多线并行的改编剧本——认真消费下方新事件队列与各实体已有 flags，回应玩家刚刚的坐标、选择与人物去向，推进新的篇章悬念、主线与支线。`
-        : `本次任务：以当前玩家主角「${hero.name}」为主视角，为《${campaign.game.titleZh}》（gameId="${campaign.game.id}"，异变：${campaign.game.incident}）迅速开启冒险（你每写完一个通过检查的文件，系统都会立刻实时上架给玩家）：
+
+      let head: string;
+      if (effectivePhase === "plan_world") {
+        head = `本次任务（开局第 1 步 / 宏观规划）：以当前玩家主角「${hero.name}」为主视角，为《${campaign.game.titleZh}》（gameId="${campaign.game.id}"，异变：${campaign.game.incident}）先落盘以下 2 个文件（**本步暂不写 \`map/chunks/c_0_0.chunk.ts\`**）：
+1. 写入 \`map/regions.ts\`（宏观区域画卷）；
+2. 写入 \`bible/story.ts\`（**《旷野之息》式潜伏剧情钩子**——\`questChain\` 默认不会在开局弹出，切勿静态写 \`discoveredVia\` / \`sourceNpcName\`；**请务必把首幕（\`chapterIndex: 0\`）第一站主线目标 \`targetChunk\` 设在紧邻博丽神社 \`(0,0)\` 仅 1 格的四向邻块**，例如正南 \`[0, 1]\`、正北 \`[0, -1]\`、正东 \`[1, 0]\` 或正西 \`[-1, 0]\`）。
+**节奏提醒**：写完 \`map/regions.ts\` 和 \`bible/story.ts\` 并通过 \`gsk_check\` 即可立刻结束！后台会马上把紧邻神社的第一站区块真实建造出来，随后立刻交回给你布置 \`(0,0)\` 神社开场人物，确保玩家聊完走出神社 100% 零撞墙。`;
+      } else if (effectivePhase === "populate_origin") {
+        head = `本次任务（开局第 2 步 / 布置起始神社开场人物）：紧邻神社的第一站区块已经真实生成完毕并列在下方「当前已生成且可步行抵达的区块与实体」中！
+请现在写入 \`map/chunks/c_0_0.chunk.ts\`（起始神社是和平安全区，原样保留 \`ground\`、\`overlay\`、\`structures\`，不放敌对 \`kind: "enemy"\`，专注在 \`entities\` 中布置开场人物与互动）：
+- **严格真实指引铁律**：NPC 的台词、指路方向以及对话中触发的 \`activate_quest\` / \`move_npc\`，**只能指向下方已真实生成且可步行抵达的区块（即 \`(0,0)\` 或刚生成的首站邻块）与其中的真实人物/地标**！严禁把任务、赴约或“现在立刻去”的台词指向任何尚未生成的区块或方向（\`gsk_check\` 会硬拦截未生成区块的 \`activate_quest\` / \`move_npc\`）。
+- 若开场有分支选项或远方铺垫，远方未生成区域只能作为背景传闻（或仅挂 \`prioritize_destination\` 静默预热），不要在选项里激活指向未生成区块的任务。
+完成 \`map/chunks/c_0_0.chunk.ts\` 并通过 \`gsk_check\` 即可收尾！`;
+      } else if (occasion) {
+        head = `本次任务：${occasion}\n请在 \`bible/story.ts\`（以及需要时的 \`map/regions.ts\` 或已有区块文件）上延续这部渐进式、多线并行的改编剧本——认真消费下方新事件队列与各实体已有 flags，回应玩家刚刚的坐标、选择与人物去向，推进新的篇章悬念、主线与支线。若修改已有区块对话，所有 \`activate_quest\` / \`move_npc\` 必须指向下方已生成且可步行抵达的区块。`;
+      } else {
+        head = `本次任务：以当前玩家主角「${hero.name}」为主视角，为《${campaign.game.titleZh}》（gameId="${campaign.game.id}"，异变：${campaign.game.incident}）迅速开启冒险（你每写完一个通过检查的文件，系统都会立刻实时上架给玩家）：
 1. 先写入 \`map/regions.ts\`（宏观区域画卷）；
-2. 再写入 \`bible/story.ts\`（**《旷野之息》式潜伏剧情钩子**——\`questChain\` 中的任务默认**不会**在开局弹出，切勿在 \`questChain\` 里写静态 \`discoveredVia\` / \`sourceNpcName\`，只有玩家与 NPC 对话触发 \`activate_quest\` 时才会显现；请准备眼前这一幕的核心线索与 1～2 条不同方向的支线/传闻）；
-3. 最后写入 \`map/chunks/c_0_0.chunk.ts\`（起始神社是和平安全区，原样保留 \`ground\`、\`overlay\`、\`structures\`，不放敌对 \`kind: "enemy"\`，只在 \`entities\` 中布置开场人物与事件，并在他们的对话选项中通过 \`effects: [{ type: "activate_quest", questId: "..." }]\` 或仅填 \`targetRegion\`（省略未生成 \`targetChunk\`）的 \`activate_quest\` / \`move_npc\` 自然把开篇任务交给玩家！三件套全部通过检查后，后台并行建造师将立刻开始铺开神社紧邻前沿）。
-**节奏提醒**：完成上述 3 个文件并通过检查即可立刻结束，把外部区块、规则机制与界面面板留给后台并行建造师、规则工匠与界面画师接力完成，让玩家第一时间就能开始游玩！`;
+2. 再写入 \`bible/story.ts\`（**《旷野之息》式潜伏剧情钩子**——\`questChain\` 中的任务默认**不会**在开局弹出，切勿在 \`questChain\` 里写静态 \`discoveredVia\` / \`sourceNpcName\`）；
+3. 最后写入 \`map/chunks/c_0_0.chunk.ts\`（起始神社是和平安全区，原样保留 \`ground\`、\`overlay\`、\`structures\`，不放敌对 \`kind: "enemy"\`，只在 \`entities\` 中布置开场人物与事件；所有 \`activate_quest\` / \`move_npc\` 必须指向已生成区块，远方方向仅用 \`prioritize_destination\` 静默预热）。`;
+      }
+
       const ctxBlock = buildPlayerAndQueueBlock(consumerId, latest, getPlayer, runtimeHooks);
       const userBrief = `${head}${existingSummary}${questProgress}${shrineOriginBlock}
 
@@ -710,7 +820,7 @@ ${ctxBlock.text}
     },
     repo,
     getCompiled,
-    requiredFiles: hasPlan ? ["bible/story.ts"] : ["map/regions.ts", "bible/story.ts", "map/chunks/c_0_0.chunk.ts"],
+    requiredFiles,
     sink,
   });
 }
@@ -732,6 +842,7 @@ export async function generateChunkWithBuilder(
   forceRegenerate = false,
   getPlayer: () => PlayerContext = () => EMPTY_PLAYER_CONTEXT,
   runtimeHooks?: AgentRuntimeHooks,
+  opts?: { fastBootstrap?: boolean },
 ): Promise<{ ok: boolean; chunk: ChunkData | null; compiled: CompiledWorld; commitId?: string; touched?: string[]; error?: string }> {
   const key = chunkKey(cx, cy);
   const initialCompiled = getCompiled();
@@ -833,11 +944,21 @@ export async function generateChunkWithBuilder(
 
       const ctxBlock = buildPlayerAndQueueBlock(consumerId, latest, getPlayer, runtimeHooks);
 
+      const generatedChunksList = summarizeGeneratedChunksForPrompt(latest, key);
+      const ungenDirNote = summarizeUngeneratedDirections(cx, cy, latest);
+      const bootstrapSpeedNote = opts?.fastBootstrap
+        ? `\n【⚡ 开局首站快速落地要求】：这是紧邻神社的首站区块，请直接善用 21 种现成东方建筑地标一次写出 \`${targetFile}\`（**本块暂不花额外轮次绘制 \`assets/*.asset.ts\`**），让玩家走出神社第一时间就能畅通无阻地踏入并体验战斗/互动！\n`
+        : "";
+
       const userBrief = `本次任务：创作 \`${targetFile}\`（目标区块 (${cx}, ${cy})，相对神社方位：${describeRelativeDirection(cx, cy)}）。
 所属区域：${regionObj?.name ?? regInfo.id}（biome: "${regInfo.biome}" —— ${biome?.description ?? ""}，区域定位：${regionObj?.description ?? ""}）
 ${storyBrief}
+${bootstrapSpeedNote}
+【当前世界已生成且可步行抵达的区块（严格铁律：NPC 台词、木牌、activate_quest 与 move_npc 只能指向下列已生成区块或本区块 (${cx},${cy})！）】：
+${generatedChunksList}
+- ${ungenDirNote}
 
-【全局区域方位参考（指路与对话请与此一致）】：
+【全局区域方位参考（仅作地形风格与方位参考，未生成方向禁止催促玩家立刻前往）】：
 ${summarizeRegionsForPrompt(latest.regions)}
 
 【世界上已出场的实体清单】：
@@ -851,7 +972,7 @@ ${seams}
 ${ctxBlock.text}
 ${arrivalSection}
 ${questRequirementText}${shrineSection}
-请直接创作并写入 \`${targetFile}\`（若想配一个原创地标或专属贴图，可先写 \`assets/<id>.asset.ts\` 再引用；复杂连锁对话可用 \`gsk_wire_dialogue\` 校验与自动接线）。`;
+请直接创作并写入 \`${targetFile}\`${opts?.fastBootstrap ? "（优先一次落盘通过 gsk_check）" : "（若想配一个原创地标或专属贴图，可先写 `assets/<id>.asset.ts` 再引用；复杂连锁对话可用 `gsk_wire_dialogue` 校验与自动接线）"}。`;
 
       return { userBrief, consumeUpToSeq: ctxBlock.consumeUpToSeq };
     },

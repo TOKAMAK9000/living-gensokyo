@@ -731,3 +731,333 @@ describe("Dedicated Touhou Vertical Boss STG Engine (C-6..C-9, AF-4)", () => {
     expect(stg.phaseBreakShakeTimer).toBe(0);
   });
 });
+
+describe("Issue #2, #5, #6: Hitbox Helper, Cardinal Frontier Feedback & Live Rule Modifiers (AC-2.2, AC-5.1..5.3, AC-6.4)", () => {
+  it("exposes isPlayerBoxPassable matching the exact 4-corner (wx±4, wy±2) hitbox against obstacles and unloaded chunks (AC-2.2)", () => {
+    const engine = new GameCanvasEngine(makeMockCanvas());
+    const chunk = makeOpenChunk(0, 0);
+    // 在 (5, 5) 放置不可通行石墙（像素范围 x: [80, 96), y: [80, 96)）
+    chunk.ground[5 * CHUNK_SIZE + 5] = "wall_stone";
+    engine.mountChunk(chunk, "instant");
+
+    // 远离障碍物的空地可站立
+    expect(engine.isPlayerBoxPassable(3.5 * 16, 3.5 * 16)).toBe(true);
+
+    // 脚底中心在空地，但 4 角碰撞盒（±4, ±2）触及石墙四边时必须返回 false
+    expect(engine.isWorldPassable(77, 88)).toBe(true);
+    expect(engine.isPlayerBoxPassable(77, 88)).toBe(false); // 77+4=81 撞墙西侧
+    expect(engine.isPlayerBoxPassable(75, 88)).toBe(true);  // 75+4=79 未触墙
+
+    expect(engine.isWorldPassable(99, 88)).toBe(true);
+    expect(engine.isPlayerBoxPassable(99, 88)).toBe(false); // 99-4=95 撞墙东侧
+    expect(engine.isPlayerBoxPassable(101, 88)).toBe(true); // 101-4=97 未触墙
+
+    expect(engine.isWorldPassable(88, 79)).toBe(true);
+    expect(engine.isPlayerBoxPassable(88, 79)).toBe(false); // 79+2=81 撞墙北侧
+    expect(engine.isPlayerBoxPassable(88, 77)).toBe(true);  // 77+2=79 未触墙
+
+    expect(engine.isWorldPassable(88, 97)).toBe(true);
+    expect(engine.isPlayerBoxPassable(88, 97)).toBe(false); // 97-2=95 撞墙南侧
+    expect(engine.isPlayerBoxPassable(88, 99)).toBe(true);  // 99-2=97 未触墙
+
+    // 临近未生成区块 (1,0) 东边界：中心在 (0,0) 内但 wx+4 >= 256 必须返回 false
+    expect(engine.isWorldPassable(253, 128)).toBe(true);
+    expect(engine.isPlayerBoxPassable(253, 128)).toBe(false);
+    expect(engine.isPlayerBoxPassable(251, 128)).toBe(true);
+
+    engine.stop();
+  });
+
+  it("reports moved=false, 0 displacement, active blockedFrontier, and triggers onNeedChunk when walking straight N/S/W/E into an ungenerated chunk (AC-5.1..5.3)", () => {
+    const cases: {
+      label: string;
+      key: string;
+      startWx: number;
+      startWy: number;
+      expectCx: number;
+      expectCy: number;
+    }[] = [
+      { label: "North", key: "w", startWx: 128, startWy: 3, expectCx: 0, expectCy: -1 },
+      { label: "South", key: "s", startWx: 128, startWy: 253, expectCx: 0, expectCy: 1 },
+      { label: "West", key: "a", startWx: 5, startWy: 128, expectCx: -1, expectCy: 0 },
+      { label: "East", key: "d", startWx: 251, startWy: 128, expectCx: 1, expectCy: 0 },
+    ];
+
+    for (const c of cases) {
+      const engine = new GameCanvasEngine(makeMockCanvas());
+      engine.mountChunk(makeOpenChunk(0, 0), "instant");
+      engine.prefetchEnabled = true;
+      const needed: [number, number][] = [];
+      engine.onNeedChunk = (cx, cy) => needed.push([cx, cy]);
+
+      engine.wx = c.startWx;
+      engine.wy = c.startWy;
+      engine.safeWx = c.startWx;
+      engine.safeWy = c.startWy;
+
+      const t0 = performance.now() + 1000;
+      engine.setKeyState(c.key, true);
+      engine.stepSimulation(0.05, t0);
+      engine.setKeyState(c.key, false);
+
+      expect(engine.moving, `${c.label} should not report moving`).toBe(false);
+      expect(engine.wx, `${c.label} wx unchanged`).toBe(c.startWx);
+      expect(engine.wy, `${c.label} wy unchanged`).toBe(c.startWy);
+      expect(needed, `${c.label} triggers onNeedChunk`).toEqual([[c.expectCx, c.expectCy]]);
+
+      const dbg = engine.getDebugSnapshot(t0 + 100);
+      expect(dbg.player.moving).toBe(false);
+      expect(dbg.blockedFrontier).toEqual({ cx: c.expectCx, cy: c.expectCy, active: true });
+
+      // 超过 1800ms 后 active 自动失效；挂载目标区块后也立即失效
+      expect(engine.getDebugSnapshot(t0 + 2000).blockedFrontier).toEqual({
+        cx: c.expectCx,
+        cy: c.expectCy,
+        active: false,
+      });
+      engine.mountChunk(makeOpenChunk(c.expectCx, c.expectCy), "instant");
+      expect(engine.getDebugSnapshot(t0 + 100).blockedFrontier).toEqual({
+        cx: c.expectCx,
+        cy: c.expectCy,
+        active: false,
+      });
+
+      engine.stop();
+    }
+  });
+
+  it("does not falsely report movement on cardinal dodge into an ungenerated chunk and triggers blockedFrontier + onNeedChunk (AC-5.1..5.3)", () => {
+    const dodgeCases: {
+      dir: "up" | "down" | "left" | "right";
+      startWx: number;
+      startWy: number;
+      expectCx: number;
+      expectCy: number;
+    }[] = [
+      { dir: "up", startWx: 128, startWy: 3, expectCx: 0, expectCy: -1 },
+      { dir: "down", startWx: 128, startWy: 253, expectCx: 0, expectCy: 1 },
+      { dir: "left", startWx: 5, startWy: 128, expectCx: -1, expectCy: 0 },
+      { dir: "right", startWx: 251, startWy: 128, expectCx: 1, expectCy: 0 },
+    ];
+
+    for (const c of dodgeCases) {
+      const engine = new GameCanvasEngine(makeMockCanvas());
+      engine.mountChunk(makeOpenChunk(0, 0), "instant");
+      engine.prefetchEnabled = true;
+      const needed: [number, number][] = [];
+      engine.onNeedChunk = (cx, cy) => needed.push([cx, cy]);
+
+      engine.wx = c.startWx;
+      engine.wy = c.startWy;
+      engine.dir = c.dir;
+
+      const t0 = performance.now() + 2000;
+      const ok = engine.combat.triggerDodge(engine.wx, engine.wy, 0, 0, c.dir, "reimu", t0);
+      expect(ok).toBe(true);
+
+      engine.stepSimulation(0.05, t0 + 30);
+
+      expect(engine.moving, `dodge ${c.dir} should not report moving`).toBe(false);
+      expect(engine.wx).toBe(c.startWx);
+      expect(engine.wy).toBe(c.startWy);
+      expect(needed).toEqual([[c.expectCx, c.expectCy]]);
+      expect(engine.getDebugSnapshot(t0 + 30).blockedFrontier).toEqual({
+        cx: c.expectCx,
+        cy: c.expectCy,
+        active: true,
+      });
+
+      engine.stop();
+    }
+  });
+
+  it("applies setRuleModifiers live to walk speed, shot/melee damage, incoming defense, spirit regen, dodge cooldown, and enemy bullet speed (AC-6.4)", () => {
+    // 1) GameCanvasEngine 移动速度倍率 + 安全钳制 + 同步到 combat
+    const engine = new GameCanvasEngine(makeMockCanvas());
+    engine.mountChunk(makeOpenChunk(0, 0), "instant");
+    const t0 = performance.now() + 3000;
+
+    engine.wx = 64;
+    engine.wy = 128;
+    engine.setKeyState("d", true);
+    engine.stepSimulation(0.05, t0);
+    const baseWalkDx = engine.wx - 64;
+    expect(baseWalkDx).toBeCloseTo(64 * 0.05, 4);
+
+    engine.setRuleModifiers({ playerSpeedMultiplier: 2.0, playerDamageMultiplier: 1.5, label: "疾风之印" });
+    expect(engine.combat.getRuleModifiers()).toEqual({
+      playerSpeedMultiplier: 2.0,
+      playerDamageMultiplier: 1.5,
+      label: "疾风之印",
+    });
+
+    const wxBeforeFast = engine.wx;
+    engine.stepSimulation(0.05, t0 + 50);
+    const fastWalkDx = engine.wx - wxBeforeFast;
+    expect(fastWalkDx).toBeCloseTo(baseWalkDx * 2.0, 4);
+
+    // 超界值自动安全钳制（playerSpeedMultiplier 上限 2.5）
+    engine.setRuleModifiers({ playerSpeedMultiplier: 99 });
+    expect(engine.combat.getRuleModifiers().playerSpeedMultiplier).toBe(2.5);
+    const wxBeforeClamped = engine.wx;
+    engine.stepSimulation(0.05, t0 + 100);
+    expect(engine.wx - wxBeforeClamped).toBeCloseTo(baseWalkDx * 2.5, 4);
+
+    engine.setKeyState("d", false);
+    engine.setRuleModifiers(null);
+    expect(engine.combat.getRuleModifiers()).toEqual({});
+    engine.stop();
+
+    // 2) 射击伤害与近战伤害倍率 (playerDamageMultiplier)
+    const combat = new OverworldCombatEngine();
+    const enemy1 = makeEnemyEntity("e_dmg_base", 8, 8, { hp: 200 });
+    const enemy2 = makeEnemyEntity("e_dmg_boost", 8, 8, { hp: 200 });
+
+    combat.firePlayerShot(100, 300, 0, "reimu", 1000);
+    const baseReimuDmg = combat.projectiles[0].damage;
+    combat.projectiles = [];
+    combat.firePlayerShot(100, 300, 0, "marisa", 1500);
+    const baseMarisaDmg = combat.projectiles[0].damage;
+    combat.projectiles = [];
+
+    combat.setRuleModifiers({ playerDamageMultiplier: 2.5 });
+    combat.firePlayerShot(100, 300, 0, "reimu", 2000);
+    expect(combat.projectiles[0].damage).toBeCloseTo(baseReimuDmg * 2.5, 4);
+    combat.projectiles = [];
+    combat.firePlayerShot(100, 300, 0, "marisa", 2500);
+    expect(combat.projectiles[0].damage).toBeCloseTo(baseMarisaDmg * 2.5, 4);
+    combat.projectiles = [];
+
+    // 近战伤害对比
+    const chunksBase = new Map<string, ChunkData>([[chunkKey(0, 1), makeOpenChunk(0, 1, [enemy1])]]);
+    combat.setRuleModifiers(null);
+    combat.syncEnemiesFromChunks(chunksBase, {}, () => true, 3000);
+    const e1 = combat.enemies.get("e_dmg_base")!;
+    combat.triggerMelee(e1.wx - 12, e1.wy, 0, "reimu", 3000);
+    const baseMeleeLoss = 200 - e1.hp;
+
+    const chunksBoost = new Map<string, ChunkData>([[chunkKey(0, 1), makeOpenChunk(0, 1, [enemy2])]]);
+    combat.setRuleModifiers({ playerDamageMultiplier: 2.0 });
+    combat.syncEnemiesFromChunks(chunksBoost, {}, () => true, 4000);
+    const e2 = combat.enemies.get("e_dmg_boost")!;
+    combat.triggerMelee(e2.wx - 12, e2.wy, 0, "reimu", 4000);
+    const boostedMeleeLoss = 200 - e2.hp;
+    expect(boostedMeleeLoss).toBeCloseTo(baseMeleeLoss * 2.0, 4);
+
+    // 3) 玩家承伤/防御倍率 (playerDefenseMultiplier: 更高防御 = 更少伤害)
+    const defCombat = new OverworldCombatEngine();
+    const bulletAtPlayer = (id: number, now: number) => ({
+      id,
+      owner: "enemy" as const,
+      kind: "orb" as const,
+      wx: 100,
+      wy: 356,
+      vx: 0,
+      vy: 0,
+      radius: 4,
+      damage: 20,
+      color: "#ff5c8a",
+      accent: "#fff",
+      bornAt: now,
+      maxLifeMs: 3000,
+    });
+
+    defCombat.setRuleModifiers({ playerDefenseMultiplier: 2.0 });
+    defCombat.hp = 100;
+    defCombat.projectiles.push(bulletAtPlayer(1, 5000));
+    defCombat.update(
+      0.02,
+      5020,
+      { wx: 100, wy: 360, dir: "down", character: "reimu", inShrine: false },
+      { isWorldPassable: () => true, isEntityVisible: () => true },
+    );
+    expect(defCombat.hp).toBe(90); // 20 / 2.0 = 10
+
+    defCombat.setRuleModifiers({ playerDefenseMultiplier: 0.5 });
+    defCombat.hp = 100;
+    defCombat.invulnUntil = 0;
+    defCombat.projectiles.push(bulletAtPlayer(2, 7000));
+    defCombat.update(
+      0.02,
+      7020,
+      { wx: 100, wy: 360, dir: "down", character: "reimu", inShrine: false },
+      { isWorldPassable: () => true, isEntityVisible: () => true },
+    );
+    expect(defCombat.hp).toBe(60); // 20 / 0.5 = 40
+
+    // 4) 被动灵力回复倍率 (spiritRegenMultiplier)
+    const sprCombat = new OverworldCombatEngine();
+    sprCombat.spirit = 20;
+    sprCombat.setRuleModifiers(null);
+    sprCombat.update(
+      0.5,
+      8000,
+      { wx: 100, wy: 360, dir: "down", character: "reimu", inShrine: false },
+      { isWorldPassable: () => true, isEntityVisible: () => true },
+    );
+    const baseSpiritGain = sprCombat.spirit - 20;
+    expect(baseSpiritGain).toBeGreaterThan(0);
+
+    sprCombat.spirit = 20;
+    sprCombat.setRuleModifiers({ spiritRegenMultiplier: 3.0 });
+    sprCombat.update(
+      0.5,
+      9000,
+      { wx: 100, wy: 360, dir: "down", character: "reimu", inShrine: false },
+      { isWorldPassable: () => true, isEntityVisible: () => true },
+    );
+    const boostedSpiritGain = sprCombat.spirit - 20;
+    expect(boostedSpiritGain).toBeCloseTo(baseSpiritGain * 3.0, 4);
+
+    // 5) 闪避冷却倍率 (dodgeCooldownMultiplier)
+    const dodgeCombat = new OverworldCombatEngine();
+    dodgeCombat.setRuleModifiers({ dodgeCooldownMultiplier: 0.5 });
+    expect(dodgeCombat.triggerDodge(100, 100, 1, 0, "right", "reimu", 10000)).toBe(true);
+    expect(dodgeCombat.triggerDodge(100, 100, 1, 0, "right", "reimu", 10250)).toBe(false);
+    expect(dodgeCombat.triggerDodge(100, 100, 1, 0, "right", "reimu", 10320)).toBe(true);
+
+    dodgeCombat.setRuleModifiers({ dodgeCooldownMultiplier: 2.0 });
+    expect(dodgeCombat.triggerDodge(100, 100, 1, 0, "right", "reimu", 12000)).toBe(true);
+    expect(dodgeCombat.triggerDodge(100, 100, 1, 0, "right", "reimu", 12700)).toBe(false);
+    expect(dodgeCombat.triggerDodge(100, 100, 1, 0, "right", "reimu", 13260)).toBe(true);
+
+    // 6) 敌方弹幕速度倍率 (enemyBulletSpeedMultiplier)
+    const bulletCombat = new OverworldCombatEngine();
+    const shooter = makeEnemyEntity("e_shooter", 8, 8, {
+      pattern: "ring",
+      bulletSpeed: 100,
+      fireIntervalMs: 500,
+      aggroRadius: 10,
+    });
+    const shooterChunks = new Map<string, ChunkData>([[chunkKey(0, 1), makeOpenChunk(0, 1, [shooter])]]);
+    bulletCombat.syncEnemiesFromChunks(shooterChunks, {}, () => true, 14000);
+    const shooterEnemy = bulletCombat.enemies.get("e_shooter")!;
+    const playerNear = { wx: shooterEnemy.wx + 48, wy: shooterEnemy.wy, dir: "left" as const, character: "reimu" as const, inShrine: false };
+
+    // 默认倍率 1.0
+    shooterEnemy.nextFireAt = 14000;
+    bulletCombat.setRuleModifiers(null);
+    bulletCombat.update(0.02, 14050, playerNear, { isWorldPassable: () => true, isEntityVisible: () => true });
+    const baseEnemyProj = bulletCombat.projectiles.find((p) => p.owner === "enemy");
+    expect(baseEnemyProj).toBeDefined();
+    const baseBulletSpeed = Math.hypot(baseEnemyProj!.vx, baseEnemyProj!.vy);
+
+    // 减速倍率 0.5
+    bulletCombat.projectiles = [];
+    shooterEnemy.nextFireAt = 15000;
+    bulletCombat.setRuleModifiers({ enemyBulletSpeedMultiplier: 0.5 });
+    bulletCombat.update(0.02, 15050, playerNear, { isWorldPassable: () => true, isEntityVisible: () => true });
+    const slowEnemyProj = bulletCombat.projectiles.find((p) => p.owner === "enemy");
+    expect(slowEnemyProj).toBeDefined();
+    expect(Math.hypot(slowEnemyProj!.vx, slowEnemyProj!.vy)).toBeCloseTo(baseBulletSpeed * 0.5, 4);
+
+    // 加速倍率 2.0
+    bulletCombat.projectiles = [];
+    shooterEnemy.nextFireAt = 16000;
+    bulletCombat.setRuleModifiers({ enemyBulletSpeedMultiplier: 2.0 });
+    bulletCombat.update(0.02, 16050, playerNear, { isWorldPassable: () => true, isEntityVisible: () => true });
+    const fastEnemyProj = bulletCombat.projectiles.find((p) => p.owner === "enemy");
+    expect(fastEnemyProj).toBeDefined();
+    expect(Math.hypot(fastEnemyProj!.vx, fastEnemyProj!.vy)).toBeCloseTo(baseBulletSpeed * 2.0, 4);
+  });
+});

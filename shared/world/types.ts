@@ -279,6 +279,53 @@ export interface WorldEntity {
 
 /* ───────── 规则增长：由 Rulesmith Agent 编写并在 QuickJS 沙箱编译的机制定义 ───────── */
 
+export type MechanicHookName = "onEvent" | "onDialogue" | "onChunkEnter" | "onCombatModifier";
+
+export interface CombatRuleModifiers {
+  /** 玩家攻击伤害倍率（安全钳制 0.25..4.0） */
+  playerDamageMultiplier?: number;
+  /** 玩家移动速度倍率（安全钳制 0.4..2.5） */
+  playerSpeedMultiplier?: number;
+  /** 玩家防御倍率（>1 更耐打/承伤降低，<1 更脆/承伤增加；安全钳制 0.25..3.0） */
+  playerDefenseMultiplier?: number;
+  /** 灵力回复倍率（安全钳制 0.2..4.0） */
+  spiritRegenMultiplier?: number;
+  /** 闪避冷却倍率（<1 冷却更短；安全钳制 0.3..3.0） */
+  dodgeCooldownMultiplier?: number;
+  /** 敌方弹幕速度倍率（安全钳制 0.3..2.5） */
+  enemyBulletSpeedMultiplier?: number;
+  /** 当前生效规则的简短标签 */
+  label?: string;
+}
+
+export interface MechanicPatchResult {
+  ok?: boolean;
+  /** 合并写入机制自定义持久状态 */
+  state?: Record<string, unknown>;
+  /** 增量修改仪表盘数值 */
+  gaugeDelta?: Record<string, number>;
+  /** 直接设定仪表盘数值 */
+  gaugeSet?: Record<string, number>;
+  /** 批量设置/清除世界 flag */
+  flags?: Record<string, boolean>;
+  /** 发放道具 */
+  giveItems?: ItemDef[];
+  /** 按 id 消耗背包道具 */
+  consumeItemIds?: string[];
+  /** 新增线索 */
+  addClues?: ClueDef[];
+  /** 触发通用世界效果 */
+  effects?: WorldEffect[];
+  /** 动态覆写战斗与移动规则参数 */
+  combatModifiers?: CombatRuleModifiers;
+  /** 动作反馈日志 */
+  logMessage?: string;
+  /** 顶部横幅提示 */
+  banner?: string;
+  /** 可选错误说明 */
+  error?: string;
+}
+
 export interface MechanicGaugeDef {
   id: string;
   label: string;
@@ -299,6 +346,8 @@ export interface MechanicActionDef {
   setFlag?: string;
   effects?: WorldEffect[];
   logMessage: string;
+  /** 该动作在源码中是否实现了可执行 run(ctx, payload) 函数（由编译器自动标注） */
+  hasRun?: boolean;
 }
 
 export interface MechanicDef {
@@ -309,6 +358,14 @@ export interface MechanicDef {
   elementalRule?: string;
   gauges?: MechanicGaugeDef[];
   actions?: MechanicActionDef[];
+  /** 仓库源码路径（如 "mechanics/mist_purifier.ts"） */
+  sourcePath?: string;
+  /** 拥有真实 JS 执行函数的动作 id 列表（含 "*" 表示声明了通用 onAction） */
+  executableActions?: string[];
+  /** 实现的运行期钩子列表 */
+  hooks?: MechanicHookName[];
+  /** 机制自定义持久状态初始值 */
+  initialState?: Record<string, unknown>;
   origin?: "agent" | "seed";
 }
 
@@ -351,6 +408,124 @@ export type UIPanelSection =
       cards: { heading: string; body: string; badge?: string }[];
     };
 
+export type AgentUIStyle = Record<string, string | number>;
+
+export type AgentCanvasOp =
+  | { op: "clear"; color?: string }
+  | { op: "rect"; x: number; y: number; w: number; h: number; fill?: string; stroke?: string; lineWidth?: number }
+  | { op: "circle"; x: number; y: number; r: number; fill?: string; stroke?: string; lineWidth?: number }
+  | { op: "line"; x1: number; y1: number; x2: number; y2: number; stroke: string; lineWidth?: number }
+  | { op: "polygon"; points: [number, number][]; fill?: string; stroke?: string; lineWidth?: number }
+  | { op: "text"; x: number; y: number; text: string; color?: string; font?: string; align?: "left" | "center" | "right" }
+  | { op: "pixelGrid"; x: number; y: number; pixelSize?: number; palette: Record<string, string>; pixels: string[] };
+
+export type AgentUINode =
+  | { type: "box"; style?: AgentUIStyle; children?: AgentUINode[] }
+  | {
+      type: "row";
+      gap?: number;
+      align?: "start" | "center" | "end" | "stretch";
+      justify?: "start" | "center" | "end" | "between";
+      wrap?: boolean;
+      style?: AgentUIStyle;
+      children?: AgentUINode[];
+    }
+  | {
+      type: "col";
+      gap?: number;
+      align?: "start" | "center" | "end" | "stretch";
+      style?: AgentUIStyle;
+      children?: AgentUINode[];
+    }
+  | { type: "grid"; columns?: number; gap?: number; style?: AgentUIStyle; children?: AgentUINode[] }
+  | {
+      type: "text";
+      text: string;
+      tone?: "default" | "muted" | "accent" | "warn" | "danger" | "ok";
+      size?: "xs" | "sm" | "md" | "lg";
+      bold?: boolean;
+      style?: AgentUIStyle;
+    }
+  | { type: "badge"; label: string; color?: string; bg?: string; style?: AgentUIStyle }
+  | { type: "progress"; value: number; max?: number; label?: string; color?: string; showValue?: boolean; style?: AgentUIStyle }
+  | { type: "divider"; style?: AgentUIStyle }
+  | { type: "section"; section: UIPanelSection }
+  | {
+      type: "button";
+      label: string;
+      action: string;
+      payload?: Record<string, unknown>;
+      disabled?: boolean;
+      variant?: "primary" | "secondary" | "danger" | "ghost";
+      style?: AgentUIStyle;
+    }
+  | { type: "input"; id: string; placeholder?: string; value?: string; submitAction: string; submitLabel?: string; style?: AgentUIStyle }
+  | { type: "tabs"; activeTab: string; tabs: { id: string; label: string }[]; onChangeAction: string; style?: AgentUIStyle }
+  | { type: "canvas"; width: number; height: number; ops: AgentCanvasOp[]; onClickAction?: string; style?: AgentUIStyle };
+
+export type UIPanelOverrideSlot = "minimap" | "quests" | "hud" | "combat" | "dialogue";
+export type UIPanelOverrideMode = "replace" | "augment";
+
+export interface AgentRuntimeContext {
+  player: {
+    character: PlayerCharacterId;
+    cx: number;
+    cy: number;
+    tx: number;
+    ty: number;
+    hp?: number;
+    maxHp?: number;
+    spirit?: number;
+    maxSpirit?: number;
+    regionId?: string;
+    regionName?: string;
+    chunkTitle?: string;
+  };
+  flags: Record<string, boolean>;
+  gauges: Record<string, number>;
+  inventory: ItemDef[];
+  clues: ClueDef[];
+  state: Record<string, unknown>;
+  allCustomState?: Record<string, Record<string, unknown>>;
+  combatModifiers?: CombatRuleModifiers;
+  world?: {
+    regions?: { id: string; name: string; biome: string; center: [number, number]; radius: number }[];
+    chunks?: { cx: number; cy: number; biome: string; region: string; title?: string; entityCount: number; explored?: boolean }[];
+    activeQuests?: {
+      id: string;
+      title: string;
+      description: string;
+      targetChunk: [number, number];
+      targetName: string;
+      completeFlag: string;
+      hint: string;
+      completed?: boolean;
+    }[];
+    nearbyEntities?: { id: string; name: string; kind: string; x: number; y: number; done?: boolean }[];
+    mechanics?: { id: string; title: string; gauges?: MechanicGaugeDef[]; actions?: { id: string; name: string; desc: string }[] }[];
+    storyTitle?: string;
+    storyPremise?: string;
+    dialogue?: { entityId: string; speaker: string; title?: string; text: string; nodeIndex: number } | null;
+    combat?: { activeEnemies: number; bossActive: boolean; hp: number; maxHp: number; spirit: number; maxSpirit: number } | null;
+  };
+  event?: {
+    type: string;
+    summary?: string;
+    cx?: number;
+    cy?: number;
+    entityId?: string;
+    speaker?: string;
+    choiceLabel?: string;
+    playerText?: string;
+    payload?: Record<string, unknown>;
+  };
+  uiEvent?: {
+    action: string;
+    payload?: Record<string, unknown>;
+  };
+  now?: number;
+}
+
 export interface UIPanelDef {
   id: string;
   buttonLabel: string;
@@ -358,14 +533,22 @@ export interface UIPanelDef {
   title: string;
   subtitle?: string;
   mechanicId?: string;
-  /** 允许 Agent 通过 ui/*.ui.ts 覆写或增强底座内置小地图或任务追踪器 */
-  overrideSlot?: "minimap" | "quests";
+  /** 允许 Agent 通过 ui/*.ui.ts 覆写或增强底座内置界面槽位 */
+  overrideSlot?: UIPanelOverrideSlot;
+  /** 覆写模式："replace" 替换默认界面，"augment" 叠加增强 */
+  overrideMode?: UIPanelOverrideMode;
   /** 为内置小地图叠加自定义标题、说明或地标标记 */
   minimapOverlay?: {
     title?: string;
     note?: string;
     markers?: { cx: number; cy: number; label: string; color?: string }[];
   };
+  /** 仓库源码路径（如 "ui/custom_minimap.ui.ts"） */
+  sourcePath?: string;
+  /** 源码中是否定义了可执行 render(ctx) 函数 */
+  hasRender?: boolean;
+  /** 源码中是否定义了可执行 onEvent(ev, ctx) 函数 */
+  hasEventHandler?: boolean;
   sections: UIPanelSection[];
   origin?: "agent" | "seed";
 }
@@ -537,6 +720,10 @@ export interface PlayerSnapshot {
   inventory: { id: string; name: string; kind: string; desc?: string }[];
   clues: { id: string; title: string; region: string; summary?: string }[];
   gauges: Record<string, number>;
+  /** Agent 自定义机制持久状态（按 mechanicId / panelId 命名空间隔离） */
+  customState?: Record<string, Record<string, unknown>>;
+  /** Agent 机制动态计算生效的战斗/移动规则修正 */
+  combatModifiers?: CombatRuleModifiers;
   unlockedMechanics: string[];
   unlockedPanels: string[];
   inDialogueWith?: { entityId: string; name: string; nodeIndex: number } | null;
@@ -625,6 +812,10 @@ export interface RuntimeWorldOverlay {
   llmError?: LlmErrorNotice | null;
   /** 后台 Agent 生成/预热是否处于暂停状态 */
   agentsPaused?: boolean;
+  /** Agent 自定义机制持久状态（按 mechanicId / panelId 命名空间隔离） */
+  customState?: Record<string, Record<string, unknown>>;
+  /** Agent 机制动态计算生效的战斗/移动规则修正 */
+  combatModifiers?: CombatRuleModifiers;
 }
 
 export function chunkKey(cx: number, cy: number): string {

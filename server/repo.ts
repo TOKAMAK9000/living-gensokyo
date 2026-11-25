@@ -10,6 +10,8 @@ import { hashString } from "../shared/rng";
 export interface Commit {
   id: string;
   parent: string | null;
+  /** 若该提交由回滚产生，记录回滚所指向的逻辑目标提交 id（用于防止连续回滚反复横跳） */
+  revertedTo?: string;
   message: string;
   author: string;
   timestamp: number;
@@ -30,6 +32,7 @@ function normPath(p: string): string {
 
 export class WorldRepo {
   private commits = new Map<string, Commit>();
+  private commitNonce = 0;
   public head: string;
   public stable: string;
 
@@ -46,7 +49,11 @@ export class WorldRepo {
   private makeCommitId(parent: string | null, msg: string, files: Record<string, string>): string {
     const keys = Object.keys(files).sort();
     const sig = keys.map((k) => `${k}:${hashString(files[k]).toString(16)}`).join("|");
-    return "c_" + hashString(`${parent ?? "root"}:${msg}:${sig}:${Date.now()}`).toString(16).padStart(8, "0");
+    let id = "c_" + hashString(`${parent ?? "root"}:${msg}:${sig}:${Date.now()}:${++this.commitNonce}`).toString(16).padStart(8, "0");
+    while (this.commits.has(id)) {
+      id = "c_" + hashString(`${id}:${++this.commitNonce}`).toString(16).padStart(8, "0");
+    }
+    return id;
   }
 
   getCommit(id = this.head): Commit {
@@ -98,23 +105,139 @@ export class WorldRepo {
     this.stable = c.id;
   }
 
-  /** 回滚到指定提交（默认上一个提交或 STABLE），返回新的 HEAD 提交 */
+  /** 沿着 revertedTo 链解析提交实际对应的逻辑提交（带环检测保护） */
+  resolveEffectiveCommit(c: Commit): Commit {
+    let cur = c;
+    const seen = new Set<string>([cur.id]);
+    while (cur.revertedTo) {
+      if (seen.has(cur.revertedTo)) break;
+      const next = this.commits.get(cur.revertedTo);
+      if (!next) break;
+      seen.add(next.id);
+      cur = next;
+    }
+    return cur;
+  }
+
+  /** 从逻辑提交向前查找最近的非 reverted 祖先提交 */
+  private findPreviousNonRevertedAncestor(startFrom: Commit): Commit | null {
+    const seen = new Set<string>([startFrom.id]);
+    let ptrId: string | null = startFrom.parent;
+    while (ptrId) {
+      if (seen.has(ptrId)) break;
+      seen.add(ptrId);
+      const cand = this.commits.get(ptrId);
+      if (!cand) break;
+      const eff = this.resolveEffectiveCommit(cand);
+      if (eff.status !== "reverted") {
+        return eff;
+      }
+      ptrId = eff.parent;
+    }
+    return null;
+  }
+
+  /**
+   * 回滚到指定提交或上一个非回滚祖先提交，返回新的 HEAD 提交。
+   * - 默认（未传 targetId）：严格沿非 reverted 逻辑祖先单调回退，永不把已回滚的坏提交再拉回来；
+   *   若已到达创世根提交，则安全 no-op 返回当前 HEAD。
+   * - 显式指定 targetId：若目标是祖先则将中间提交标记为 reverted，并设置 revertedTo；
+   *   仅当目标提交本身为 stable 时才把新提交标记为 stable 并更新 this.stable，
+   *   绝不将 reverted 或 probation 提交错误标记为 stable。
+   */
   rollback(targetId?: string, reason = "手动或异常自动回滚"): Commit {
     const cur = this.getCommit(this.head);
-    cur.status = "reverted";
-    const target = targetId ? this.getCommit(targetId) : (cur.parent ? this.getCommit(cur.parent) : this.getCommit(this.stable));
+    const logicalCur = this.resolveEffectiveCommit(cur);
+
+    if (!targetId) {
+      const target = this.findPreviousNonRevertedAncestor(logicalCur);
+      if (!target) {
+        return cur;
+      }
+      cur.status = "reverted";
+      logicalCur.status = "reverted";
+      const isTargetStable = target.status === "stable";
+      const id = this.makeCommitId(cur.id, `revert: ${reason}`, target.files);
+      const rev: Commit = {
+        id,
+        parent: cur.id,
+        revertedTo: target.id,
+        message: `revert(${cur.id.slice(0, 8)}): ${reason}`,
+        author: "kernel-watchdog",
+        timestamp: Date.now(),
+        status: isTargetStable ? "stable" : "probation",
+        files: { ...target.files },
+      };
+      this.commits.set(id, rev);
+      this.head = id;
+      if (isTargetStable) this.stable = id;
+      return rev;
+    }
+
+    const target = this.getCommit(targetId);
+    const logicalTarget = this.resolveEffectiveCommit(target);
+
+    // 收集目标提交及其所有祖先（含 parent 与 revertedTo），绝不将目标或其祖先（如创世 C0）错误标为 reverted
+    const targetAncestors = new Set<string>();
+    const ancQueue: Commit[] = [target, logicalTarget];
+    while (ancQueue.length > 0) {
+      const node = ancQueue.pop()!;
+      if (targetAncestors.has(node.id)) continue;
+      targetAncestors.add(node.id);
+      if (node.parent) {
+        const p = this.commits.get(node.parent);
+        if (p && !targetAncestors.has(p.id)) ancQueue.push(p);
+      }
+      if (node.revertedTo) {
+        const r = this.commits.get(node.revertedTo);
+        if (r && !targetAncestors.has(r.id)) ancQueue.push(r);
+      }
+    }
+
+    // 若目标位于当前物理提交链的祖先位置，将中间提交（不含目标及其祖先）标记为 reverted
+    const between: Commit[] = [];
+    const seen = new Set<string>();
+    let walk: Commit | undefined = cur;
+    let foundAncestor = false;
+    while (walk && !seen.has(walk.id)) {
+      if (walk.id === target.id || walk.id === logicalTarget.id) {
+        foundAncestor = true;
+        break;
+      }
+      seen.add(walk.id);
+      between.push(walk);
+      walk = walk.parent ? this.commits.get(walk.parent) : undefined;
+    }
+    if (foundAncestor) {
+      for (const item of between) {
+        if (!targetAncestors.has(item.id)) item.status = "reverted";
+        const eff = this.resolveEffectiveCommit(item);
+        if (!targetAncestors.has(eff.id)) {
+          eff.status = "reverted";
+        }
+      }
+    } else {
+      if (!targetAncestors.has(cur.id)) cur.status = "reverted";
+      if (!targetAncestors.has(logicalCur.id)) {
+        logicalCur.status = "reverted";
+      }
+    }
+
+    const isTargetStable = target.status === "stable" && logicalTarget.status === "stable";
     const id = this.makeCommitId(cur.id, `revert: ${reason}`, target.files);
     const rev: Commit = {
-      id, parent: cur.id,
+      id,
+      parent: cur.id,
+      revertedTo: logicalTarget.id,
       message: `revert(${cur.id.slice(0, 8)}): ${reason}`,
       author: "kernel-watchdog",
       timestamp: Date.now(),
-      status: "stable",
+      status: isTargetStable ? "stable" : "probation",
       files: { ...target.files },
     };
     this.commits.set(id, rev);
     this.head = id;
-    this.stable = id;
+    if (isTargetStable) this.stable = id;
     return rev;
   }
 

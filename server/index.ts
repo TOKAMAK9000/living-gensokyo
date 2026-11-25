@@ -24,14 +24,36 @@ import {
   resolveDisconnectAbortMs,
 } from "./disconnectCleanup";
 export { CLIENT_DISCONNECT_ABORT_MS, createDisconnectCleanupController, resolveDisconnectAbortMs };
-import { WorldRuntimeState, hasGeneratedOrthogonalNeighbor, isDirectorInitReady } from "./worldRuntime";
+import {
+  WorldRuntimeState,
+  hasGeneratedOrthogonalNeighbor,
+  isDirectorInitReady,
+  resolveOpeningResumeStep,
+  runOpeningSequence,
+  shouldResumeOpeningOnRestore,
+} from "./worldRuntime";
+export { resolveOpeningResumeStep, runOpeningSequence, shouldResumeOpeningOnRestore };
+import {
+  invokeMechanicActionInSandbox,
+  invokeMechanicHookInSandbox,
+  invokeUIEventInSandbox,
+  renderUIInSandbox,
+} from "./sandbox";
 import { createFixedShrineOriginChunk } from "../shared/world/shrineOrigin";
 import { chunkDataToSourceTS } from "../shared/world/serialize";
 import {
+  AgentRuntimeContext,
+  AgentUINode,
+  ClueDef,
+  ItemDef,
+  MechanicHookName,
+  MechanicPatchResult,
   PLAYER_CHARACTERS,
   PlayerCharacterId,
   PlayerSnapshot,
   PlayerTelemetryEvent,
+  UIPanelDef,
+  UIPanelOverrideSlot,
   WorldEffect,
   WorldEventType,
   chunkKey,
@@ -514,7 +536,11 @@ function ensureChunk(cx: number, cy: number): Promise<{ ok: boolean; chunk: unkn
         return { ok: false, chunk: null, error: "战役已切换或页面已关闭，已丢弃过期区块" };
       }
       if (res.ok) {
-        await applyCommit(res.touched, seq);
+        const shouldRelayUrgent = worldRuntime.hasUrgentUngeneratedDestination(
+          compiled,
+          new Set(inFlightChunks.keys()),
+        );
+        await applyCommit(res.touched, seq, { triggerPrefetch: shouldRelayUrgent });
         if (compiled.chunks[key]) return { ok: true, chunk: compiled.chunks[key] };
       }
       return { ok: false, chunk: null, error: res.error };
@@ -556,32 +582,583 @@ function getPublicLLMInfo() {
   };
 }
 
-/** 后台启动 Director 规划（同步布置起始神社开场实体；若神社仍空再由 Builder 补位） */
+/* ───────── Issue #6: QuickJS-WASM 可执行机制、世界钩子与自定义 UI 运行期辅助函数 ───────── */
+
+function syncLegacyPlayerStateFromRuntime() {
+  playerState = {
+    flags: worldRuntime.player.flags.slice(),
+    inventory: worldRuntime.player.inventory.map((i) => i.name),
+    clues: worldRuntime.player.clues.map((c) => c.title),
+  };
+}
+
+export function buildAgentRuntimeContextFromState(
+  targetCompiled: CompiledWorld,
+  targetRuntime: WorldRuntimeState,
+  namespaceId?: string,
+  extra?: {
+    event?: AgentRuntimeContext["event"];
+    uiEvent?: AgentRuntimeContext["uiEvent"];
+    clientContext?: Record<string, unknown>;
+  },
+): AgentRuntimeContext {
+  const p = targetRuntime.player;
+  const cc = extra?.clientContext && typeof extra.clientContext === "object" ? extra.clientContext : {};
+  const ccPlayer = cc.player && typeof cc.player === "object" ? (cc.player as Record<string, unknown>) : {};
+
+  const flags: Record<string, boolean> = {};
+  for (const f of p.flags) flags[f] = true;
+  if (Array.isArray(cc.flags)) {
+    for (const f of cc.flags) if (typeof f === "string" && f) flags[f] = true;
+  } else if (cc.flags && typeof cc.flags === "object") {
+    for (const [k, v] of Object.entries(cc.flags as Record<string, unknown>)) flags[k] = Boolean(v);
+  }
+
+  const gauges: Record<string, number> = {};
+  for (const m of Object.values(targetCompiled.mechanics ?? {})) {
+    for (const g of m.gauges ?? []) gauges[g.id] = g.initial;
+  }
+  for (const [k, v] of Object.entries(p.gauges)) {
+    if (typeof v === "number" && Number.isFinite(v)) gauges[k] = v;
+  }
+  if (cc.gauges && typeof cc.gauges === "object") {
+    for (const [k, v] of Object.entries(cc.gauges as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v)) gauges[k] = v;
+    }
+  }
+
+  const inventory: ItemDef[] = Array.isArray(cc.inventory)
+    ? (cc.inventory as ItemDef[])
+    : p.inventory.map((i) => ({
+        id: i.id,
+        name: i.name,
+        kind: (i.kind === "charm" || i.kind === "material" || i.kind === "key_item" ? i.kind : "clue_item") as ItemDef["kind"],
+        desc: i.desc ?? "",
+      }));
+
+  const clues: ClueDef[] = Array.isArray(cc.clues)
+    ? (cc.clues as ClueDef[])
+    : p.clues.map((c) => ({ id: c.id, title: c.title, region: c.region, summary: c.summary ?? "" }));
+
+  const cx = typeof ccPlayer.cx === "number" ? ccPlayer.cx : p.position.cx;
+  const cy = typeof ccPlayer.cy === "number" ? ccPlayer.cy : p.position.cy;
+  const tx = typeof ccPlayer.tx === "number" ? ccPlayer.tx : p.position.tx;
+  const ty = typeof ccPlayer.ty === "number" ? ccPlayer.ty : p.position.ty;
+  const curChunk = targetCompiled.chunks[chunkKey(cx, cy)];
+  const curRegion = targetCompiled.regions?.regions.find((r) => r.id === (p.currentRegionId ?? curChunk?.region));
+  const exploredSet = new Set(p.exploredChunks);
+
+  const allCustomState: Record<string, Record<string, unknown>> = {};
+  for (const m of Object.values(targetCompiled.mechanics ?? {})) {
+    allCustomState[m.id] = targetRuntime.getMechanicState(m.id, targetCompiled);
+  }
+  for (const [ns, val] of Object.entries(targetRuntime.customState)) {
+    allCustomState[ns] = { ...(allCustomState[ns] ?? {}), ...val };
+  }
+  const state = namespaceId ? targetRuntime.getMechanicState(namespaceId, targetCompiled) : {};
+
+  const seenQ = new Set<string>();
+  const activeQuests: NonNullable<AgentRuntimeContext["world"]>["activeQuests"] = [];
+  for (const q of [...targetRuntime.dynamicQuests, ...(targetCompiled.story?.questChain ?? [])]) {
+    if (!q?.id || seenQ.has(q.id)) continue;
+    if (!targetRuntime.discoveredQuestIds.has(q.id) && !targetRuntime.dynamicQuests.some((dq) => dq.id === q.id)) continue;
+    seenQ.add(q.id);
+    activeQuests.push({
+      id: q.id,
+      title: q.title,
+      description: q.description,
+      targetChunk: q.targetChunk,
+      targetName: q.targetName,
+      completeFlag: q.completeFlag,
+      hint: q.hint,
+      completed: Boolean(flags[q.completeFlag]),
+    });
+  }
+
+  const ccWorld = cc.world && typeof cc.world === "object" ? (cc.world as Record<string, unknown>) : {};
+  const dialogueCtx =
+    (cc.dialogue && typeof cc.dialogue === "object" ? cc.dialogue : ccWorld.dialogue) as
+      | NonNullable<AgentRuntimeContext["world"]>["dialogue"]
+      | undefined;
+  const combatCtx =
+    (cc.combat && typeof cc.combat === "object" ? cc.combat : ccWorld.combat) as
+      | NonNullable<AgentRuntimeContext["world"]>["combat"]
+      | undefined;
+
+  return {
+    player: {
+      character: p.character,
+      cx,
+      cy,
+      tx,
+      ty,
+      ...(typeof ccPlayer.hp === "number" ? { hp: ccPlayer.hp } : {}),
+      ...(typeof ccPlayer.maxHp === "number" ? { maxHp: ccPlayer.maxHp } : {}),
+      ...(typeof ccPlayer.spirit === "number" ? { spirit: ccPlayer.spirit } : {}),
+      ...(typeof ccPlayer.maxSpirit === "number" ? { maxSpirit: ccPlayer.maxSpirit } : {}),
+      regionId: (typeof ccPlayer.regionId === "string" ? ccPlayer.regionId : undefined) ?? p.currentRegionId ?? curChunk?.region,
+      regionName: (typeof ccPlayer.regionName === "string" ? ccPlayer.regionName : undefined) ?? p.currentRegionName ?? curRegion?.name,
+      chunkTitle: (typeof ccPlayer.chunkTitle === "string" ? ccPlayer.chunkTitle : undefined) ?? p.currentChunkTitle ?? curChunk?.title,
+    },
+    flags,
+    gauges,
+    inventory,
+    clues,
+    state,
+    allCustomState,
+    ...(targetRuntime.combatModifiers ? { combatModifiers: { ...targetRuntime.combatModifiers } } : {}),
+    world: {
+      regions: (targetCompiled.regions?.regions ?? []).map((r) => ({
+        id: r.id,
+        name: r.name,
+        biome: r.biome,
+        center: r.center,
+        radius: r.radius,
+      })),
+      chunks: Object.values(targetCompiled.chunks).map((c) => ({
+        cx: c.cx,
+        cy: c.cy,
+        biome: c.biome,
+        region: c.region,
+        title: c.title,
+        entityCount: c.entities.length,
+        explored: exploredSet.has(chunkKey(c.cx, c.cy)),
+      })),
+      activeQuests,
+      nearbyEntities: p.nearbyEntities.length
+        ? p.nearbyEntities
+        : (curChunk?.entities ?? []).map((e) => ({
+            id: e.id,
+            name: e.name,
+            kind: e.kind,
+            x: e.x,
+            y: e.y,
+            done: Boolean(e.completedIfFlag && flags[e.completedIfFlag]),
+          })),
+      mechanics: Object.values(targetCompiled.mechanics ?? {}).map((m) => ({
+        id: m.id,
+        title: m.title,
+        gauges: m.gauges,
+        actions: (m.actions ?? []).map((a) => ({ id: a.id, name: a.name, desc: a.desc })),
+      })),
+      storyTitle: targetCompiled.story?.title,
+      storyPremise: targetCompiled.story?.premise,
+      dialogue: dialogueCtx ?? (p.inDialogueWith ? { entityId: p.inDialogueWith.entityId, speaker: p.inDialogueWith.name, text: "", nodeIndex: p.inDialogueWith.nodeIndex } : null),
+      combat: combatCtx ?? null,
+    },
+    ...(extra?.event ? { event: extra.event } : {}),
+    ...(extra?.uiEvent ? { uiEvent: extra.uiEvent } : {}),
+    now: Date.now(),
+  };
+}
+
+export function buildAgentRuntimeContext(
+  namespaceId?: string,
+  extra?: {
+    event?: AgentRuntimeContext["event"];
+    uiEvent?: AgentRuntimeContext["uiEvent"];
+    clientContext?: Record<string, unknown>;
+  },
+): AgentRuntimeContext {
+  return buildAgentRuntimeContextFromState(compiled, worldRuntime, namespaceId, extra);
+}
+
+export async function executeMechanicActionLive(
+  targetRepo: WorldRepo,
+  targetCompiled: CompiledWorld,
+  targetRuntime: WorldRuntimeState,
+  opts: {
+    mechanicId: string;
+    actionId: string;
+    payload?: Record<string, unknown>;
+    clientContext?: Record<string, unknown>;
+  },
+): Promise<{
+  status: number;
+  ok: boolean;
+  executedCode: boolean;
+  patch?: MechanicPatchResult;
+  overlayChanged: boolean;
+  wakeDirector: boolean;
+  wakeReason?: string;
+  error?: string;
+}> {
+  const mech = targetCompiled.mechanics?.[opts.mechanicId];
+  if (!mech) {
+    return { status: 404, ok: false, executedCode: false, overlayChanged: false, wakeDirector: false, error: `未找到规则机制: ${opts.mechanicId}` };
+  }
+  const sourcePath = mech.sourcePath ?? `mechanics/${mech.id}.ts`;
+  const tsSource = targetRepo.readFile(sourcePath);
+  const ctx = buildAgentRuntimeContextFromState(targetCompiled, targetRuntime, mech.id, { clientContext: opts.clientContext });
+
+  if (tsSource) {
+    const res = await invokeMechanicActionInSandbox(sourcePath, tsSource, opts.actionId, ctx, opts.payload);
+    if (res.executedCode) {
+      let overlayChanged = false;
+      let wakeDirector = false;
+      let wakeReason: string | undefined;
+      if (res.ok && res.patch) {
+        const applied = targetRuntime.applyMechanicPatch(targetCompiled, mech.id, res.patch);
+        overlayChanged = applied.overlayChanged;
+        wakeDirector = applied.wakeDirector;
+        wakeReason = applied.wakeReason;
+      }
+      return {
+        status: 200,
+        ok: res.ok,
+        executedCode: true,
+        patch: res.patch,
+        overlayChanged,
+        wakeDirector,
+        wakeReason,
+        error: res.error,
+      };
+    }
+    if (!res.ok && res.error) {
+      return { status: 200, ok: false, executedCode: false, overlayChanged: false, wakeDirector: false, error: res.error };
+    }
+  }
+
+  // 旧版声明式 MechanicActionDef 兼容回退
+  const act = mech.actions?.find((a) => a.id === opts.actionId);
+  if (!act) {
+    return { status: 404, ok: false, executedCode: false, overlayChanged: false, wakeDirector: false, error: `机制 ${opts.mechanicId} 中未找到动作: ${opts.actionId}` };
+  }
+  const staticPatch: MechanicPatchResult = {
+    ok: true,
+    ...(act.gaugeDelta ? { gaugeDelta: act.gaugeDelta } : {}),
+    ...(act.setFlag ? { flags: { [act.setFlag]: true } } : {}),
+    ...(act.giveItem ? { giveItems: [act.giveItem] } : {}),
+    ...(act.effects ? { effects: act.effects } : {}),
+    ...(act.logMessage ? { logMessage: act.logMessage } : {}),
+  };
+  const applied = targetRuntime.applyMechanicPatch(targetCompiled, mech.id, staticPatch);
+  return {
+    status: 200,
+    ok: true,
+    executedCode: false,
+    patch: staticPatch,
+    overlayChanged: applied.overlayChanged,
+    wakeDirector: applied.wakeDirector,
+    wakeReason: applied.wakeReason,
+  };
+}
+
+export async function executeMechanicHooksLive(
+  targetRepo: WorldRepo,
+  targetCompiled: CompiledWorld,
+  targetRuntime: WorldRuntimeState,
+  opts: {
+    evType: WorldEventType | null;
+    summary?: string;
+    cx: number;
+    cy: number;
+    entityId?: string;
+    entityName?: string;
+    payload?: Record<string, unknown>;
+    clientContext?: Record<string, unknown>;
+  },
+): Promise<{
+  hookPatches: { mechanicId: string; hook: MechanicHookName; patch: MechanicPatchResult }[];
+  overlayChanged: boolean;
+  wakeDirector: boolean;
+  wakeReason?: string;
+}> {
+  const hookPatches: { mechanicId: string; hook: MechanicHookName; patch: MechanicPatchResult }[] = [];
+  let overlayChanged = false;
+  let wakeDirector = false;
+  let wakeReason: string | undefined;
+
+  const mechs = Object.values(targetCompiled.mechanics ?? {});
+  if (mechs.length === 0) return { hookPatches, overlayChanged, wakeDirector };
+
+  const hooksToRun: MechanicHookName[] = [];
+  if (opts.evType === "player_move_chunk") hooksToRun.push("onChunkEnter");
+  if (opts.evType === "dialogue_choice" || opts.evType === "dialogue_free_input" || opts.evType === "player_interact") {
+    hooksToRun.push("onDialogue");
+  }
+  if (opts.evType) hooksToRun.push("onEvent");
+  hooksToRun.push("onCombatModifier");
+
+  const eventObj: AgentRuntimeContext["event"] = {
+    type: opts.evType ?? "custom_event",
+    summary: opts.summary,
+    cx: opts.cx,
+    cy: opts.cy,
+    entityId: opts.entityId,
+    speaker: typeof opts.payload?.speaker === "string" ? opts.payload.speaker : opts.entityName,
+    choiceLabel: typeof opts.payload?.choiceLabel === "string" ? opts.payload.choiceLabel : undefined,
+    playerText: typeof opts.payload?.playerText === "string" ? opts.payload.playerText : undefined,
+    payload: opts.payload,
+  };
+
+  for (const mech of mechs) {
+    const declared = mech.hooks ?? [];
+    if (declared.length === 0) continue;
+    const sourcePath = mech.sourcePath ?? `mechanics/${mech.id}.ts`;
+    const tsSource = targetRepo.readFile(sourcePath);
+    if (!tsSource) continue;
+
+    for (const hookName of hooksToRun) {
+      if (!declared.includes(hookName)) continue;
+      const ctx = buildAgentRuntimeContextFromState(targetCompiled, targetRuntime, mech.id, {
+        event: eventObj,
+        clientContext: opts.clientContext,
+      });
+      const res = await invokeMechanicHookInSandbox(sourcePath, tsSource, hookName, ctx);
+      if (!res.ok || !res.executedCode || !res.patch || Object.keys(res.patch).length === 0) continue;
+
+      // onCombatModifier 为纯数值修正计算钩子：剥离非 combatModifiers 副作用，且仅在修正值真正变化时才产生补丁与广播，防止状态同步死循环
+      const effectivePatch: MechanicPatchResult =
+        hookName === "onCombatModifier"
+          ? (res.patch.combatModifiers ? { combatModifiers: res.patch.combatModifiers } : {})
+          : res.patch;
+      if (Object.keys(effectivePatch).length === 0) continue;
+
+      const applied = targetRuntime.applyMechanicPatch(targetCompiled, mech.id, effectivePatch, {
+        entityId: opts.entityId,
+        entityName: opts.entityName,
+        chunk: [opts.cx, opts.cy],
+      });
+      if (hookName === "onCombatModifier" && !applied.overlayChanged) {
+        continue;
+      }
+      if (applied.overlayChanged) overlayChanged = true;
+      if (applied.wakeDirector) {
+        wakeDirector = true;
+        wakeReason = applied.wakeReason;
+      }
+      hookPatches.push({ mechanicId: mech.id, hook: hookName, patch: effectivePatch });
+    }
+  }
+
+  return { hookPatches, overlayChanged, wakeDirector, wakeReason };
+}
+
+/** 剥离可能被刚执行的 patch 变更过的运行态字段，保留非变异的界面/战斗辅助提示，防止重渲染被旧 clientContext 覆盖 */
+function stripMutatedClientContextFields(
+  clientContext?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!clientContext || typeof clientContext !== "object") return undefined;
+  const cleaned: Record<string, unknown> = {};
+  const blocked = new Set(["flags", "gauges", "inventory", "clues", "state", "allCustomState", "combatModifiers"]);
+  for (const [k, v] of Object.entries(clientContext)) {
+    if (!blocked.has(k)) cleaned[k] = v;
+  }
+  return cleaned;
+}
+
+function resolveUIPanelTarget(
+  targetCompiled: CompiledWorld,
+  panelId?: string,
+  slot?: UIPanelOverrideSlot,
+): UIPanelDef | null {
+  if (panelId) return targetCompiled.panels?.[panelId] ?? null;
+  if (slot) {
+    const panels = Object.values(targetCompiled.panels ?? {});
+    const repl = panels.find((p) => p.overrideSlot === slot && p.hasRender && p.overrideMode === "replace");
+    if (repl) return repl;
+    return panels.find((p) => p.overrideSlot === slot && p.hasRender) ?? null;
+  }
+  return null;
+}
+
+export async function renderUIPanelLive(
+  targetRepo: WorldRepo,
+  targetCompiled: CompiledWorld,
+  targetRuntime: WorldRuntimeState,
+  opts: { panelId?: string; slot?: UIPanelOverrideSlot; clientContext?: Record<string, unknown> },
+): Promise<{ status: number; ok: boolean; panelId?: string; tree?: AgentUINode; error?: string }> {
+  const panel = resolveUIPanelTarget(targetCompiled, opts.panelId, opts.slot);
+  if (!panel) {
+    return { status: 404, ok: false, error: `未找到 UI 面板: ${opts.panelId ?? opts.slot ?? "(empty)"}` };
+  }
+  const sourcePath = panel.sourcePath ?? `ui/${panel.id}.ui.ts`;
+  const tsSource = targetRepo.readFile(sourcePath);
+  if (!tsSource) {
+    return { status: 404, ok: false, panelId: panel.id, error: `未找到 UI 源码文件: ${sourcePath}` };
+  }
+  const namespaceId = panel.mechanicId ?? panel.id;
+  const ctx = buildAgentRuntimeContextFromState(targetCompiled, targetRuntime, namespaceId, {
+    clientContext: opts.clientContext,
+  });
+  const rendered = await renderUIInSandbox(sourcePath, tsSource, ctx);
+  return { status: 200, ok: rendered.ok, panelId: panel.id, tree: rendered.tree, error: rendered.error };
+}
+
+export async function invokeUIEventLive(
+  targetRepo: WorldRepo,
+  targetCompiled: CompiledWorld,
+  targetRuntime: WorldRuntimeState,
+  opts: {
+    panelId?: string;
+    slot?: UIPanelOverrideSlot;
+    event: { action: string; payload?: Record<string, unknown> };
+    clientContext?: Record<string, unknown>;
+  },
+): Promise<{
+  status: number;
+  ok: boolean;
+  panelId?: string;
+  patch?: MechanicPatchResult;
+  tree?: AgentUINode;
+  overlayChanged: boolean;
+  wakeDirector: boolean;
+  wakeReason?: string;
+  error?: string;
+}> {
+  const panel = resolveUIPanelTarget(targetCompiled, opts.panelId, opts.slot);
+  if (!panel) {
+    return { status: 404, ok: false, overlayChanged: false, wakeDirector: false, error: `未找到 UI 面板: ${opts.panelId ?? opts.slot ?? "(empty)"}` };
+  }
+  const sourcePath = panel.sourcePath ?? `ui/${panel.id}.ui.ts`;
+  const tsSource = targetRepo.readFile(sourcePath);
+  if (!tsSource) {
+    return { status: 404, ok: false, panelId: panel.id, overlayChanged: false, wakeDirector: false, error: `未找到 UI 源码文件: ${sourcePath}` };
+  }
+  const namespaceId = panel.mechanicId ?? panel.id;
+  const ctx = buildAgentRuntimeContextFromState(targetCompiled, targetRuntime, namespaceId, {
+    uiEvent: opts.event,
+    clientContext: opts.clientContext,
+  });
+  const res = await invokeUIEventInSandbox(sourcePath, tsSource, opts.event, ctx);
+  let overlayChanged = false;
+  let wakeDirector = false;
+  let wakeReason: string | undefined;
+  let finalTree = res.tree;
+
+  if (res.ok && res.patch) {
+    const applied = targetRuntime.applyMechanicPatch(targetCompiled, namespaceId, res.patch);
+    overlayChanged = applied.overlayChanged;
+    wakeDirector = applied.wakeDirector;
+    wakeReason = applied.wakeReason;
+
+    const needsServerRerender =
+      panel.hasRender &&
+      (!finalTree ||
+        Boolean(res.patch.giveItems?.length) ||
+        Boolean(res.patch.consumeItemIds?.length) ||
+        Boolean(res.patch.addClues?.length) ||
+        Boolean(res.patch.combatModifiers) ||
+        Boolean(res.patch.effects?.length) ||
+        Boolean(res.patch.gaugeDelta) ||
+        Boolean(res.patch.gaugeSet) ||
+        Boolean(res.patch.flags) ||
+        Boolean(res.patch.state));
+    if (needsServerRerender) {
+      const freshCtx = buildAgentRuntimeContextFromState(targetCompiled, targetRuntime, namespaceId, {
+        clientContext: stripMutatedClientContextFields(opts.clientContext),
+      });
+      const rerendered = await renderUIInSandbox(sourcePath, tsSource, freshCtx);
+      if (rerendered.ok && rerendered.tree) {
+        finalTree = rerendered.tree;
+      }
+    }
+  }
+
+  return {
+    status: 200,
+    ok: res.ok,
+    panelId: panel.id,
+    patch: res.patch,
+    tree: finalTree,
+    overlayChanged,
+    wakeDirector,
+    wakeReason,
+    error: res.error,
+  };
+}
+
+/**
+ * 开局三段式零撞墙编排：
+ * 1) Director 先落盘 map/regions.ts + bible/story.ts（将首幕第一站定在紧邻 (0,0) 仅 1 格的邻块）；
+ * 2) 后端定向先由 Builder 快速落地这 1 块首站邻块（不再乱生无关方向，省预算且抢先铺好真实道路与实体）；
+ * 3) Director 续接原持久会话（KV-cache 命中）布置 (0,0) 起始神社的开场人物——此时首站邻块与实体已真实存在，
+ *    台词、任务、小地图指引 100% 指向已生成可步行抵达的区块，玩家走出神社绝不撞黑墙！
+ */
+let openingKickoffOverride: ((campaign: CampaignContext) => void) | null = null;
+
+/** 测试用注入钩子：替换开局编排启动器，便于 0-API 端到端验证 /api/repo/restore 触发逻辑 */
+export function setOpeningKickoffOverride(fn: ((campaign: CampaignContext) => void) | null): void {
+  openingKickoffOverride = fn;
+}
+
 function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
   if (!getLLMConfigFromEnv().apiKey) return;
+  if (resolveOpeningResumeStep(compiled) === "ready") return;
+  if (openingKickoffOverride) {
+    openingKickoffOverride(campaign);
+    return;
+  }
   const seq = campaignSeq;
   const cleanupSeq = disconnectCleanupSeq;
   directorInitPending = true;
   let dirTask: Promise<void> | null = null;
   dirTask = (async () => {
     try {
-      const dirRes = await runDirectorCampaignPlan(
-        campaign, repo, () => compiled, pushTrace, getPlayerContext, undefined, getRuntimeHooks(seq, cleanupSeq),
-      );
-      if (dirRes.ok && cleanupSeq === disconnectCleanupSeq) await applyCommit(dirRes.touched, seq);
-      if (seq !== campaignSeq || cleanupSeq !== disconnectCleanupSeq || !compiled.regions) return;
-      // 若 Director 尚未在 (0,0) 放置开场实体，在释放外围 Builder 门禁前先由 (0,0) 补位
-      if ((compiled.chunks["0,0"]?.entities?.length ?? 0) === 0 && !worldRuntime.agentsPaused && !worldRuntime.llmError?.fatal) {
-        for (let attempt = 0; attempt < 2 && seq === campaignSeq && cleanupSeq === disconnectCleanupSeq; attempt++) {
-          const r0 = await generateChunkWithBuilder(
-            0, 0, campaign, repo, () => compiled, pushTrace, true, getPlayerContext, getRuntimeHooks(seq, cleanupSeq),
-          );
-          if (r0.ok && cleanupSeq === disconnectCleanupSeq) {
-            await applyCommit(r0.touched, seq);
-            if ((compiled.chunks["0,0"]?.entities?.length ?? 0) > 0) break;
-          }
-        }
-      }
+      await runOpeningSequence({
+        getCompiled: () => compiled,
+        isAborted: () => seq !== campaignSeq || cleanupSeq !== disconnectCleanupSeq,
+        isPausedOrFatal: () => worldRuntime.agentsPaused || Boolean(worldRuntime.llmError?.fatal),
+        runPlanWorld: () =>
+          runDirectorCampaignPlan(
+            campaign,
+            repo,
+            () => compiled,
+            pushTrace,
+            getPlayerContext,
+            undefined,
+            getRuntimeHooks(seq, cleanupSeq),
+            "plan_world",
+          ),
+        onBootstrapChunkStart: (fcx, fcy) => {
+          pushTrace({
+            id: `bootstrap_first_${Date.now()}`,
+            ts: Date.now(),
+            agent: "system",
+            action: `bootstrap-first-chunk (${fcx},${fcy})`,
+            detail: `开局先定向落地首站紧邻区块 (${fcx},${fcy})，确保开场 NPC 与任务指引 100% 指向已生成可步行抵达之地`,
+            status: "run",
+          });
+        },
+        runBootstrapChunk: (fcx, fcy) =>
+          generateChunkWithBuilder(
+            fcx,
+            fcy,
+            campaign,
+            repo,
+            () => compiled,
+            pushTrace,
+            false,
+            getPlayerContext,
+            getRuntimeHooks(seq, cleanupSeq),
+            { fastBootstrap: true },
+          ),
+        runPopulateOrigin: () =>
+          runDirectorCampaignPlan(
+            campaign,
+            repo,
+            () => compiled,
+            pushTrace,
+            getPlayerContext,
+            undefined,
+            getRuntimeHooks(seq, cleanupSeq),
+            "populate_origin",
+          ),
+        runOriginFallbackBuilder: () =>
+          generateChunkWithBuilder(
+            0,
+            0,
+            campaign,
+            repo,
+            () => compiled,
+            pushTrace,
+            true,
+            getPlayerContext,
+            getRuntimeHooks(seq, cleanupSeq),
+          ),
+        applyCommit: (touched) => applyCommit(touched, seq),
+      });
     } finally {
       if (seq === campaignSeq) {
         directorInitPending = false;
@@ -589,7 +1166,9 @@ function kickOffDirectorAndShrineEntities(campaign: CampaignContext) {
       }
     }
     if (seq === campaignSeq && cleanupSeq === disconnectCleanupSeq && isDirectorInitReady(compiled, directorInitPending)) {
-      pumpPriorityChunks();
+      if (worldRuntime.hasUrgentUngeneratedDestination(compiled, new Set(inFlightChunks.keys()))) {
+        pumpPriorityChunks();
+      }
     }
   })();
   directorPromise = dirTask;
@@ -791,28 +1370,54 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === "/api/repo/rollback" && req.method === "POST") {
     const body = await readJsonBody(req);
-    const targetId = typeof body.targetId === "string" ? body.targetId : undefined;
+    const targetId = typeof body.targetId === "string" && body.targetId.trim() ? body.targetId.trim() : undefined;
     const reason = typeof body.reason === "string" ? body.reason : "玩家/守护进程触发回滚";
-    const rev = repo.rollback(targetId, reason);
-    const wt = repo.checkoutWorkingTree(rev.id);
-    const rechecked = await checkWorkingTree(wt);
-    compiled = rechecked.compiled;
-    campaignSeq += 1;
-    directorPromise = null;
-    directorInitPending = false;
-    rotateCampaignSession(currentGameId, currentCharacter);
-    pushTrace({
-      id: `rb_${Date.now()}`, ts: Date.now(), agent: "gate",
-      action: `rollback -> ${rev.id.slice(0, 8)}`,
-      detail: reason, status: "warn",
-    });
-    broadcast("world-reset", {
-      character: currentCharacter,
-      compiled, commits: repo.log(25), head: repo.head, stable: repo.stable, files: repo.listFiles(),
-    });
+    const prevHead = repo.head;
+    let rev;
+    try {
+      rev = repo.rollback(targetId, reason);
+    } catch (err: unknown) {
+      sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    const noop = rev.id === prevHead;
+    if (!noop) {
+      const wt = repo.checkoutWorkingTree(rev.id);
+      const rechecked = await checkWorkingTree(wt);
+      compiled = rechecked.compiled;
+      campaignSeq += 1;
+      directorPromise = null;
+      directorInitPending = false;
+      rotateCampaignSession(currentGameId, currentCharacter);
+      pushTrace({
+        id: `rb_${Date.now()}`, ts: Date.now(), agent: "gate",
+        action: `rollback -> ${rev.id.slice(0, 8)}`,
+        detail: reason, status: "warn",
+      });
+      broadcast("world-reset", {
+        character: currentCharacter,
+        compiled,
+        runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+        commits: repo.log(25),
+        head: repo.head,
+        stable: repo.stable,
+        files: repo.listFiles(),
+      });
+    }
     sendJson(res, 200, {
-      ok: true, character: currentCharacter, compiled, commits: repo.log(25), head: repo.head, stable: repo.stable,
-      files: repo.listFiles(), snapshot: repo.snapshot(),
+      ok: true,
+      noop,
+      character: currentCharacter,
+      compiled,
+      runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+      commits: repo.log(25),
+      head: repo.head,
+      stable: repo.stable,
+      files: repo.listFiles(),
+      snapshot: repo.snapshot(),
     });
     return;
   }
@@ -871,6 +1476,10 @@ const server = http.createServer(async (req, res) => {
     if (body.character === "reimu" || body.character === "marisa") {
       currentCharacter = body.character;
     }
+    const requestedGameId = typeof body.gameId === "string" && body.gameId.trim() ? body.gameId.trim() : undefined;
+    let openingResumed = false;
+    let openingStage = resolveOpeningResumeStep(compiled);
+
     if (body.snapshot && typeof body.snapshot === "object") {
       repo = WorldRepo.fromSnapshot(body.snapshot as RepoSnapshot);
       const wt = repo.checkoutWorkingTree(repo.head);
@@ -879,6 +1488,10 @@ const server = http.createServer(async (req, res) => {
       if (compiled.story?.gameId) {
         currentGameId = compiled.story.gameId;
         currentIncidentName = resolveGameEntry(currentGameId).incident ?? currentIncidentName;
+      } else if (requestedGameId) {
+        const g = resolveGameEntry(requestedGameId);
+        currentGameId = g.id;
+        currentIncidentName = g.incident ?? currentIncidentName;
       }
       campaignSeq += 1;
       directorPromise = null;
@@ -902,17 +1515,46 @@ const server = http.createServer(async (req, res) => {
       if (body.pauseAgents === true) {
         worldRuntime.agentsPaused = true;
       }
+      openingStage = resolveOpeningResumeStep(compiled);
+      openingResumed = shouldResumeOpeningOnRestore(compiled, {
+        hasApiKey: Boolean(getLLMConfigFromEnv().apiKey),
+        agentsPaused: worldRuntime.agentsPaused,
+        hasFatalLlmError: Boolean(worldRuntime.llmError?.fatal),
+      });
+      if (openingResumed) {
+        kickOffDirectorAndShrineEntities(getCurrentCampaignContext());
+      }
       const hero = PLAYER_CHARACTERS[currentCharacter];
       pushTrace({
         id: `restore_${Date.now()}`, ts: Date.now(), agent: "system",
         action: `restore ${repo.head.slice(0, 8)}`,
-        detail: `已从本地持久化存档恢复世界仓库（主角：${hero.name}${worldRuntime.agentsPaused ? "，后台 Agent 已暂停" : ""}）与已有内容`, status: "ok",
+        detail: `已从本地持久化存档恢复世界仓库（主角：${hero.name}${worldRuntime.agentsPaused ? "，后台 Agent 已暂停" : ""}${openingResumed ? `，继续完成中断的开局阶段(${openingStage})` : ""}）与已有内容`, status: "ok",
       });
       broadcastRuntimeState();
+    } else {
+      if (requestedGameId && !compiled.story?.gameId) {
+        const g = resolveGameEntry(requestedGameId);
+        currentGameId = g.id;
+        currentIncidentName = g.incident ?? currentIncidentName;
+      }
+      if (body.pauseAgents === true) {
+        worldRuntime.agentsPaused = true;
+      }
+      openingStage = resolveOpeningResumeStep(compiled);
+      openingResumed = shouldResumeOpeningOnRestore(compiled, {
+        hasApiKey: Boolean(getLLMConfigFromEnv().apiKey),
+        agentsPaused: worldRuntime.agentsPaused,
+        hasFatalLlmError: Boolean(worldRuntime.llmError?.fatal),
+      });
+      if (openingResumed && !directorInitPending && !directorPromise) {
+        kickOffDirectorAndShrineEntities(getCurrentCampaignContext());
+      }
     }
     sendJson(res, 200, {
       ok: true, gameId: currentGameId, character: currentCharacter, compiled,
       runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+      openingResumed,
+      openingStage,
       commits: repo.log(25),
       head: repo.head, stable: repo.stable, files: repo.listFiles(), llm: getPublicLLMInfo(),
     });
@@ -1049,8 +1691,27 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    const hookRes = await executeMechanicHooksLive(repo, compiled, worldRuntime, {
+      evType,
+      summary,
+      cx,
+      cy,
+      entityId,
+      entityName: typeof body.entityName === "string" ? body.entityName : undefined,
+      payload,
+      clientContext: body.context && typeof body.context === "object" ? (body.context as Record<string, unknown>) : undefined,
+    });
+    if (hookRes.overlayChanged) {
+      overlayChanged = true;
+      syncLegacyPlayerStateFromRuntime();
+    }
+    if (hookRes.wakeDirector && !wakeDirector) {
+      wakeDirector = true;
+      wakeReason = hookRes.wakeReason;
+    }
+
     worldRuntime.seedPrioritiesFromCompiled(compiled);
-    if (overlayChanged || effects.length > 0) {
+    if (overlayChanged || effects.length > 0 || hookRes.hookPatches.length > 0) {
       broadcastRuntimeState();
     }
     pumpPriorityChunks();
@@ -1063,6 +1724,111 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       latestEventSeq: worldRuntime.getLatestSeq(),
       runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+      hookPatches: hookRes.hookPatches,
+      customState: worldRuntime.customState,
+      combatModifiers: worldRuntime.combatModifiers,
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/mechanics/execute" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const mechanicId = typeof body.mechanicId === "string" ? body.mechanicId.trim() : "";
+    const actionId = typeof body.actionId === "string" ? body.actionId.trim() : "";
+    if (!mechanicId || !actionId) {
+      sendJson(res, 400, { ok: false, executedCode: false, error: "缺少 mechanicId 或 actionId" });
+      return;
+    }
+    const snap = body.snapshot as Partial<PlayerSnapshot> | undefined;
+    if (snap && typeof snap === "object") {
+      worldRuntime.updatePlayerSnapshot(snap);
+      syncLegacyPlayerStateFromRuntime();
+    }
+    const payload = body.payload && typeof body.payload === "object" ? (body.payload as Record<string, unknown>) : undefined;
+    const clientContext = body.context && typeof body.context === "object" ? (body.context as Record<string, unknown>) : undefined;
+    const result = await executeMechanicActionLive(repo, compiled, worldRuntime, {
+      mechanicId,
+      actionId,
+      payload,
+      clientContext,
+    });
+    if (result.overlayChanged) {
+      syncLegacyPlayerStateFromRuntime();
+      broadcastRuntimeState();
+    }
+    if (result.wakeDirector && result.wakeReason) {
+      scheduleReactiveDirector(result.wakeReason, 2800);
+    }
+    sendJson(res, result.status, {
+      ok: result.ok,
+      executedCode: result.executedCode,
+      patch: result.patch,
+      customState: worldRuntime.customState,
+      combatModifiers: worldRuntime.combatModifiers,
+      runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+      ...(result.error ? { error: result.error } : {}),
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/ui/render" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const panelId = typeof body.panelId === "string" && body.panelId.trim() ? body.panelId.trim() : undefined;
+    const slot = typeof body.slot === "string" && body.slot.trim() ? (body.slot.trim() as UIPanelOverrideSlot) : undefined;
+    if (!panelId && !slot) {
+      sendJson(res, 400, { ok: false, error: "缺少 panelId 或 slot" });
+      return;
+    }
+    const clientContext = body.context && typeof body.context === "object" ? (body.context as Record<string, unknown>) : undefined;
+    const rendered = await renderUIPanelLive(repo, compiled, worldRuntime, { panelId, slot, clientContext });
+    sendJson(res, rendered.status, {
+      ok: rendered.ok,
+      panelId: rendered.panelId,
+      tree: rendered.tree,
+      ...(rendered.error ? { error: rendered.error } : {}),
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/ui/event" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const panelId = typeof body.panelId === "string" && body.panelId.trim() ? body.panelId.trim() : undefined;
+    const slot = typeof body.slot === "string" && body.slot.trim() ? (body.slot.trim() as UIPanelOverrideSlot) : undefined;
+    const rawEvent = body.event && typeof body.event === "object" ? (body.event as Record<string, unknown>) : null;
+    const action = rawEvent && typeof rawEvent.action === "string" ? rawEvent.action.trim() : "";
+    if ((!panelId && !slot) || !action) {
+      sendJson(res, 400, { ok: false, error: "缺少 panelId/slot 或 event.action" });
+      return;
+    }
+    const snap = body.snapshot as Partial<PlayerSnapshot> | undefined;
+    if (snap && typeof snap === "object") {
+      worldRuntime.updatePlayerSnapshot(snap);
+      syncLegacyPlayerStateFromRuntime();
+    }
+    const evPayload = rawEvent?.payload && typeof rawEvent.payload === "object" ? (rawEvent.payload as Record<string, unknown>) : undefined;
+    const clientContext = body.context && typeof body.context === "object" ? (body.context as Record<string, unknown>) : undefined;
+    const resUi = await invokeUIEventLive(repo, compiled, worldRuntime, {
+      panelId,
+      slot,
+      event: { action, ...(evPayload ? { payload: evPayload } : {}) },
+      clientContext,
+    });
+    if (resUi.overlayChanged) {
+      syncLegacyPlayerStateFromRuntime();
+      broadcastRuntimeState();
+    }
+    if (resUi.wakeDirector && resUi.wakeReason) {
+      scheduleReactiveDirector(resUi.wakeReason, 2800);
+    }
+    sendJson(res, resUi.status, {
+      ok: resUi.ok,
+      panelId: resUi.panelId,
+      patch: resUi.patch,
+      tree: resUi.tree,
+      customState: worldRuntime.customState,
+      combatModifiers: worldRuntime.combatModifiers,
+      runtimeOverlay: worldRuntime.getRuntimeOverlay(),
+      ...(resUi.error ? { error: resUi.error } : {}),
     });
     return;
   }
@@ -1084,6 +1850,8 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { ok: false, error: `区块 (${cx},${cy}) 中未找到实体 ${entityId}` });
       return;
     }
+    const reqCampaignSeq = campaignSeq;
+    const reqCleanupSeq = disconnectCleanupSeq;
     const abortController = new AbortController();
     activeDialogueAborts.add(abortController);
     const onResponseClose = () => {
@@ -1092,6 +1860,7 @@ const server = http.createServer(async (req, res) => {
       }
     };
     res.on("close", onResponseClose);
+    req.on("aborted", onResponseClose);
     let r;
     try {
       r = await generateLiveNpcReply({
@@ -1106,9 +1875,19 @@ const server = http.createServer(async (req, res) => {
       });
     } finally {
       res.off("close", onResponseClose);
+      req.off("aborted", onResponseClose);
       activeDialogueAborts.delete(abortController);
     }
-    if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+    if (
+      abortController.signal.aborted ||
+      res.writableEnded ||
+      res.destroyed ||
+      reqCampaignSeq !== campaignSeq ||
+      reqCleanupSeq !== disconnectCleanupSeq
+    ) {
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, 409, { ok: false, stale: true, error: "会话已切换或中止，已丢弃过期对话回复" });
+      }
       return;
     }
     if (!r.ok || !r.reply) {
@@ -1277,6 +2056,8 @@ const server = http.createServer(async (req, res) => {
 
   sendJson(res, 404, { error: "Not found" });
 });
+
+export { server };
 
 const port = Number(process.env.PORT || 8787);
 if (!process.env.VITEST) {

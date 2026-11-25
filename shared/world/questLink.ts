@@ -210,6 +210,11 @@ export interface ResolvedQuestTarget {
   displayTargetName: string;
 }
 
+/** 仅当目标所在区块已实际生成加载时，才允许在 HUD/小地图上作为可前往的导航目标展示 */
+export function isQuestTargetNavigable(resolved: ResolvedQuestTarget | null | undefined): boolean {
+  return Boolean(resolved && resolved.chunkLoaded);
+}
+
 /**
  * 统一解析某条任务/约定步骤的真实空间目标：
  * 1) 优先定位 targetEntityId 对应的在场实体；

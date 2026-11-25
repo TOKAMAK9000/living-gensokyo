@@ -4,7 +4,10 @@ import { BIOMES, BIOME_BY_ID } from "../catalog/biomes";
 import {
   CHUNK_SIZE, ChunkSource, ChunkData, Placement, Diagnostic,
   RegionsData, StoryData, Dir, DIR_DELTA, DIR_NAME, chunkPath,
-  MechanicDef, UIPanelDef, WorldEntity, CustomAssetDef,
+  MechanicDef, MechanicHookName, MechanicPatchResult, CombatRuleModifiers,
+  UIPanelDef, UIPanelOverrideSlot, UIPanelOverrideMode, UIPanelSection,
+  AgentUINode, AgentUIStyle, AgentCanvasOp,
+  WorldEntity, CustomAssetDef, ItemDef, ClueDef,
   EncounterDef, OverworldEnemyCombatDef, OverworldEnemyPattern,
   SpellCardPhaseDef, DanmakuPatternDef, DanmakuPatternType, WorldEffect,
 } from "./types";
@@ -684,10 +687,25 @@ export function validateStory(
   return { data: diags.some((d) => d.severity === "error") ? null : out, diagnostics: diags };
 }
 
+export interface MechanicMetaInput {
+  sourcePath?: string;
+  executableActions?: string[];
+  hooks?: MechanicHookName[];
+  hasOnAction?: boolean;
+}
+
+const VALID_MECHANIC_HOOKS = new Set<MechanicHookName>([
+  "onEvent",
+  "onDialogue",
+  "onChunkEnter",
+  "onCombatModifier",
+]);
+
 export function validateMechanic(
   file: string,
   src: unknown,
   origin: "agent" | "seed" = "agent",
+  meta?: MechanicMetaInput,
 ): { data: MechanicDef | null; diagnostics: Diagnostic[] } {
   const diags: Diagnostic[] = [];
   const err = (message: string) => diags.push({ severity: "error", file, message });
@@ -702,19 +720,52 @@ export function validateMechanic(
   if (!m.title || typeof m.title !== "string") {
     err("mechanic 必须包含字符串 title（机制中文名称）");
   }
+  const metaExecSet = new Set<string>(meta?.executableActions ?? []);
+  const hasOnAction = Boolean(meta?.hasOnAction);
+  const normalizedActions: NonNullable<MechanicDef["actions"]> = [];
   if (m.actions !== undefined) {
     if (!Array.isArray(m.actions)) {
       err("mechanic.actions 若提供，必须是数组");
     } else {
       for (let i = 0; i < m.actions.length; i++) {
         const a = m.actions[i];
-        if (!a || !a.id || !a.name || !a.logMessage) {
-          err(`mechanic.actions[${i}] 必须包含 id、name 与 logMessage`);
+        const isExec = Boolean(a && a.id && (metaExecSet.has(a.id) || hasOnAction || a.hasRun));
+        if (!a || !a.id || !a.name || (!isExec && !a.logMessage)) {
+          err(`mechanic.actions[${i}] 必须包含 id、name 与 logMessage（或提供可执行 run 函数 / onAction）`);
+          continue;
         }
+        normalizedActions.push({
+          ...a,
+          desc: typeof a.desc === "string" && a.desc ? a.desc : a.name,
+          logMessage: typeof a.logMessage === "string" && a.logMessage ? a.logMessage : (a.desc || a.name),
+          ...(metaExecSet.has(a.id) || a.hasRun ? { hasRun: true } : {}),
+        });
       }
     }
   }
+  let initialState: Record<string, unknown> | undefined;
+  if (m.initialState !== undefined) {
+    if (!m.initialState || typeof m.initialState !== "object" || Array.isArray(m.initialState)) {
+      err("mechanic.initialState 若提供，必须是普通对象");
+    } else {
+      initialState = m.initialState;
+    }
+  }
   if (diags.length) return { data: null, diagnostics: diags };
+
+  const executableActions: string[] = [];
+  for (const id of metaExecSet) executableActions.push(id);
+  if (hasOnAction) {
+    for (const a of normalizedActions) {
+      if (!executableActions.includes(a.id)) executableActions.push(a.id);
+    }
+    if (!executableActions.includes("*")) executableActions.push("*");
+  }
+  const hooks = (meta?.hooks ?? m.hooks ?? []).filter((h): h is MechanicHookName =>
+    VALID_MECHANIC_HOOKS.has(h as MechanicHookName),
+  );
+  const sourcePath = meta?.sourcePath ?? m.sourcePath ?? file;
+
   return {
     data: {
       id: m.id!,
@@ -723,17 +774,36 @@ export function validateMechanic(
       description: m.description ?? m.title!,
       elementalRule: m.elementalRule,
       gauges: Array.isArray(m.gauges) ? m.gauges : [],
-      actions: Array.isArray(m.actions) ? m.actions : [],
+      actions: normalizedActions,
+      ...(sourcePath ? { sourcePath } : {}),
+      ...(executableActions.length > 0 ? { executableActions } : {}),
+      ...(hooks.length > 0 ? { hooks } : {}),
+      ...(initialState ? { initialState } : {}),
       origin: m.origin ?? origin,
     },
     diagnostics: diags,
   };
 }
 
+export interface UIPanelMetaInput {
+  sourcePath?: string;
+  hasRender?: boolean;
+  hasEventHandler?: boolean;
+}
+
+const VALID_OVERRIDE_SLOTS = new Set<UIPanelOverrideSlot>([
+  "minimap",
+  "quests",
+  "hud",
+  "combat",
+  "dialogue",
+]);
+
 export function validateUIPanel(
   file: string,
   src: unknown,
   origin: "agent" | "seed" = "agent",
+  meta?: UIPanelMetaInput,
 ): { data: UIPanelDef | null; diagnostics: Diagnostic[] } {
   const diags: Diagnostic[] = [];
   const err = (message: string) => diags.push({ severity: "error", file, message });
@@ -745,29 +815,47 @@ export function validateUIPanel(
   if (!p.id || typeof p.id !== "string") {
     err("UI 面板必须包含字符串 id");
   }
-  if (!p.buttonLabel || typeof p.buttonLabel !== "string") {
-    err("UI 面板必须包含字符串 buttonLabel（显示在右上角 HUD 的按钮文字）");
-  }
   if (!p.title || typeof p.title !== "string") {
     err("UI 面板必须包含字符串 title");
+  }
+  const hasSlot = p.overrideSlot !== undefined;
+  if (!p.buttonLabel || typeof p.buttonLabel !== "string") {
+    if (!hasSlot) {
+      err("UI 面板必须包含字符串 buttonLabel（显示在右上角 HUD 的按钮文字）");
+    }
   }
   if (p.sections !== undefined && !Array.isArray(p.sections)) {
     err("UI 面板 sections 若提供，必须是数组");
   }
-  if (p.overrideSlot !== undefined && p.overrideSlot !== "minimap" && p.overrideSlot !== "quests") {
-    err(`UI 面板 overrideSlot 仅支持 "minimap" 或 "quests"（当前为 "${String(p.overrideSlot)}"）`);
+  if (p.overrideSlot !== undefined && !VALID_OVERRIDE_SLOTS.has(p.overrideSlot as UIPanelOverrideSlot)) {
+    err(`UI 面板 overrideSlot 仅支持 "minimap" | "quests" | "hud" | "combat" | "dialogue"（当前为 "${String(p.overrideSlot)}"）`);
+  }
+  if (p.overrideMode !== undefined && p.overrideMode !== "replace" && p.overrideMode !== "augment") {
+    err(`UI 面板 overrideMode 仅支持 "replace" 或 "augment"（当前为 "${String(p.overrideMode)}"）`);
   }
   if (diags.length) return { data: null, diagnostics: diags };
+
+  const hasRender = Boolean(meta?.hasRender ?? p.hasRender);
+  const hasEventHandler = Boolean(meta?.hasEventHandler ?? p.hasEventHandler);
+  const sourcePath = meta?.sourcePath ?? p.sourcePath ?? file;
+  const resolvedMode: UIPanelOverrideMode | undefined = p.overrideSlot
+    ? (p.overrideMode ?? (hasRender ? "replace" : "augment"))
+    : p.overrideMode;
+
   return {
     data: {
       id: p.id!,
-      buttonLabel: p.buttonLabel!,
+      buttonLabel: typeof p.buttonLabel === "string" && p.buttonLabel ? p.buttonLabel : (p.title ?? p.id!),
       shortcutKey: p.shortcutKey,
       title: p.title!,
       subtitle: p.subtitle,
       mechanicId: p.mechanicId,
       ...(p.overrideSlot ? { overrideSlot: p.overrideSlot } : {}),
+      ...(resolvedMode ? { overrideMode: resolvedMode } : {}),
       ...(p.minimapOverlay && typeof p.minimapOverlay === "object" ? { minimapOverlay: p.minimapOverlay } : {}),
+      ...(sourcePath ? { sourcePath } : {}),
+      ...(hasRender ? { hasRender: true } : {}),
+      ...(hasEventHandler ? { hasEventHandler: true } : {}),
       sections: Array.isArray(p.sections) ? p.sections : [],
       origin: p.origin ?? origin,
     },
@@ -997,4 +1085,422 @@ export function validateEncounter(
     },
     diagnostics: diags,
   };
+}
+
+
+/* ───────── 可执行机制补丁与自定义 UI 树校验/安全清洗（前后端共用） ───────── */
+
+function clampNum(v: unknown, min: number, max: number): number | undefined {
+  if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+  return Math.max(min, Math.min(max, v));
+}
+
+export function clampCombatRuleModifiers(raw: unknown): CombatRuleModifiers | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const out: CombatRuleModifiers = {};
+  const dmg = clampNum(r.playerDamageMultiplier, 0.25, 4.0);
+  if (dmg !== undefined) out.playerDamageMultiplier = dmg;
+  const spd = clampNum(r.playerSpeedMultiplier, 0.4, 2.5);
+  if (spd !== undefined) out.playerSpeedMultiplier = spd;
+  const def = clampNum(r.playerDefenseMultiplier, 0.25, 3.0);
+  if (def !== undefined) out.playerDefenseMultiplier = def;
+  const spr = clampNum(r.spiritRegenMultiplier, 0.2, 4.0);
+  if (spr !== undefined) out.spiritRegenMultiplier = spr;
+  const dodge = clampNum(r.dodgeCooldownMultiplier, 0.3, 3.0);
+  if (dodge !== undefined) out.dodgeCooldownMultiplier = dodge;
+  const bul = clampNum(r.enemyBulletSpeedMultiplier, 0.3, 2.5);
+  if (bul !== undefined) out.enemyBulletSpeedMultiplier = bul;
+  if (typeof r.label === "string" && r.label.trim()) {
+    out.label = r.label.trim().slice(0, 60);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function sanitizeMechanicPatch(raw: unknown): MechanicPatchResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const r = raw as Record<string, unknown>;
+  const patch: MechanicPatchResult = {};
+  if (typeof r.ok === "boolean") patch.ok = r.ok;
+  if (r.state && typeof r.state === "object" && !Array.isArray(r.state)) {
+    const cleanState: Record<string, unknown> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(r.state as Record<string, unknown>)) {
+      if (count >= 100) break;
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      cleanState[k] = v;
+      count++;
+    }
+    patch.state = cleanState;
+  }
+  if (r.gaugeDelta && typeof r.gaugeDelta === "object" && !Array.isArray(r.gaugeDelta)) {
+    const gd: Record<string, number> = {};
+    for (const [k, v] of Object.entries(r.gaugeDelta as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v)) gd[k] = v;
+    }
+    if (Object.keys(gd).length > 0) patch.gaugeDelta = gd;
+  }
+  if (r.gaugeSet && typeof r.gaugeSet === "object" && !Array.isArray(r.gaugeSet)) {
+    const gs: Record<string, number> = {};
+    for (const [k, v] of Object.entries(r.gaugeSet as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v)) gs[k] = v;
+    }
+    if (Object.keys(gs).length > 0) patch.gaugeSet = gs;
+  }
+  if (r.flags && typeof r.flags === "object" && !Array.isArray(r.flags)) {
+    const fl: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(r.flags as Record<string, unknown>)) {
+      if (typeof k === "string" && k.trim()) fl[k] = Boolean(v);
+    }
+    if (Object.keys(fl).length > 0) patch.flags = fl;
+  }
+  if (Array.isArray(r.giveItems)) {
+    const items = r.giveItems.filter(
+      (it): it is ItemDef =>
+        Boolean(it && typeof it === "object" && typeof (it as ItemDef).id === "string" && typeof (it as ItemDef).name === "string"),
+    );
+    if (items.length > 0) patch.giveItems = items.slice(0, 16);
+  }
+  if (Array.isArray(r.consumeItemIds)) {
+    const ids = r.consumeItemIds.filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (ids.length > 0) patch.consumeItemIds = ids.slice(0, 16);
+  }
+  if (Array.isArray(r.addClues)) {
+    const clues = r.addClues.filter(
+      (cl): cl is ClueDef =>
+        Boolean(cl && typeof cl === "object" && typeof (cl as ClueDef).id === "string" && typeof (cl as ClueDef).title === "string"),
+    );
+    if (clues.length > 0) patch.addClues = clues.slice(0, 16);
+  }
+  if (Array.isArray(r.effects)) {
+    const effects = r.effects.filter(
+      (ef): ef is WorldEffect => Boolean(ef && typeof ef === "object" && typeof (ef as { type?: unknown }).type === "string"),
+    );
+    if (effects.length > 0) patch.effects = effects.slice(0, 24);
+  }
+  const mods = clampCombatRuleModifiers(r.combatModifiers);
+  if (mods) patch.combatModifiers = mods;
+  if (typeof r.logMessage === "string" && r.logMessage.trim()) {
+    patch.logMessage = r.logMessage.slice(0, 400);
+  }
+  if (typeof r.banner === "string" && r.banner.trim()) {
+    patch.banner = r.banner.slice(0, 240);
+  }
+  if (typeof r.error === "string" && r.error.trim()) {
+    patch.error = r.error.slice(0, 400);
+  }
+  return patch;
+}
+
+const SAFE_UI_STYLE_KEYS = new Set<string>([
+  "display", "flex", "flexDirection", "flexWrap", "alignItems", "justifyContent", "gap",
+  "gridTemplateColumns", "width", "minWidth", "maxWidth", "height", "minHeight", "maxHeight",
+  "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+  "margin", "marginTop", "marginRight", "marginBottom", "marginLeft",
+  "background", "backgroundColor", "color", "border", "borderTop", "borderRight", "borderBottom", "borderLeft",
+  "borderRadius", "boxShadow", "fontSize", "fontWeight", "fontFamily", "lineHeight", "letterSpacing",
+  "textAlign", "whiteSpace", "overflow", "overflowX", "overflowY", "opacity", "cursor",
+  "position", "top", "right", "bottom", "left", "zIndex",
+]);
+
+const UNSAFE_CSS_VALUE_RE = /url\s*\(|expression\s*\(|javascript:|@import|behavior\s*:|<script/i;
+
+export function sanitizeAgentUIStyle(raw: unknown): AgentUIStyle | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: AgentUIStyle = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!SAFE_UI_STYLE_KEYS.has(k)) continue;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) continue;
+      if (k === "zIndex") {
+        out[k] = Math.max(0, Math.min(40, Math.round(v)));
+      } else {
+        out[k] = v;
+      }
+    } else if (typeof v === "string") {
+      const trimmed = v.trim();
+      if (!trimmed || trimmed.length > 200 || UNSAFE_CSS_VALUE_RE.test(trimmed)) continue;
+      if (k === "position") {
+        const low = trimmed.toLowerCase();
+        if (low !== "relative" && low !== "absolute" && low !== "static") continue;
+        out[k] = low;
+      } else if (k === "zIndex") {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) out[k] = Math.max(0, Math.min(40, Math.round(parsed)));
+      } else {
+        out[k] = trimmed;
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+const VALID_CANVAS_OPS = new Set<AgentCanvasOp["op"]>([
+  "clear", "rect", "circle", "line", "polygon", "text", "pixelGrid",
+]);
+
+const VALID_SECTION_KINDS = new Set<UIPanelSection["kind"]>([
+  "banner", "gauges", "inventory", "clues", "quest_radar", "mechanic_actions", "lore_cards",
+]);
+
+function sanitizeCanvasOp(raw: unknown): AgentCanvasOp | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.op !== "string" || !VALID_CANVAS_OPS.has(r.op as AgentCanvasOp["op"])) return null;
+  switch (r.op) {
+    case "clear":
+      return { op: "clear", ...(typeof r.color === "string" ? { color: r.color.slice(0, 40) } : {}) };
+    case "rect":
+      if (typeof r.x !== "number" || typeof r.y !== "number" || typeof r.w !== "number" || typeof r.h !== "number") return null;
+      return {
+        op: "rect", x: r.x, y: r.y, w: r.w, h: r.h,
+        ...(typeof r.fill === "string" ? { fill: r.fill.slice(0, 40) } : {}),
+        ...(typeof r.stroke === "string" ? { stroke: r.stroke.slice(0, 40) } : {}),
+        ...(typeof r.lineWidth === "number" && Number.isFinite(r.lineWidth) ? { lineWidth: Math.max(0.5, Math.min(20, r.lineWidth)) } : {}),
+      };
+    case "circle":
+      if (typeof r.x !== "number" || typeof r.y !== "number" || typeof r.r !== "number") return null;
+      return {
+        op: "circle", x: r.x, y: r.y, r: Math.max(0, r.r),
+        ...(typeof r.fill === "string" ? { fill: r.fill.slice(0, 40) } : {}),
+        ...(typeof r.stroke === "string" ? { stroke: r.stroke.slice(0, 40) } : {}),
+        ...(typeof r.lineWidth === "number" && Number.isFinite(r.lineWidth) ? { lineWidth: Math.max(0.5, Math.min(20, r.lineWidth)) } : {}),
+      };
+    case "line":
+      if (typeof r.x1 !== "number" || typeof r.y1 !== "number" || typeof r.x2 !== "number" || typeof r.y2 !== "number" || typeof r.stroke !== "string") return null;
+      return {
+        op: "line", x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2, stroke: r.stroke.slice(0, 40),
+        ...(typeof r.lineWidth === "number" && Number.isFinite(r.lineWidth) ? { lineWidth: Math.max(0.5, Math.min(20, r.lineWidth)) } : {}),
+      };
+    case "polygon": {
+      if (!Array.isArray(r.points) || r.points.length < 2) return null;
+      const pts: [number, number][] = [];
+      for (const pt of r.points.slice(0, 128)) {
+        if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number") {
+          pts.push([pt[0], pt[1]]);
+        }
+      }
+      if (pts.length < 2) return null;
+      return {
+        op: "polygon", points: pts,
+        ...(typeof r.fill === "string" ? { fill: r.fill.slice(0, 40) } : {}),
+        ...(typeof r.stroke === "string" ? { stroke: r.stroke.slice(0, 40) } : {}),
+        ...(typeof r.lineWidth === "number" && Number.isFinite(r.lineWidth) ? { lineWidth: Math.max(0.5, Math.min(20, r.lineWidth)) } : {}),
+      };
+    }
+    case "text":
+      if (typeof r.x !== "number" || typeof r.y !== "number" || typeof r.text !== "string") return null;
+      return {
+        op: "text", x: r.x, y: r.y, text: r.text.slice(0, 200),
+        ...(typeof r.color === "string" ? { color: r.color.slice(0, 40) } : {}),
+        ...(typeof r.font === "string" ? { font: r.font.slice(0, 60) } : {}),
+        ...(r.align === "left" || r.align === "center" || r.align === "right" ? { align: r.align } : {}),
+      };
+    case "pixelGrid": {
+      if (typeof r.x !== "number" || typeof r.y !== "number" || !r.palette || typeof r.palette !== "object" || !Array.isArray(r.pixels)) return null;
+      const palette: Record<string, string> = {};
+      for (const [k, v] of Object.entries(r.palette as Record<string, unknown>)) {
+        if (k.length === 1 && typeof v === "string") palette[k] = v.slice(0, 40);
+      }
+      const pixels = r.pixels.filter((row): row is string => typeof row === "string").slice(0, 128).map((row) => row.slice(0, 128));
+      return {
+        op: "pixelGrid", x: r.x, y: r.y, palette, pixels,
+        ...(typeof r.pixelSize === "number" && Number.isFinite(r.pixelSize) ? { pixelSize: Math.max(1, Math.min(32, r.pixelSize)) } : {}),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+export function validateAgentUINode(
+  raw: unknown,
+  opts?: { maxDepth?: number; maxNodes?: number },
+): { node: AgentUINode | null; errors: string[] } {
+  const maxDepth = opts?.maxDepth ?? 24;
+  const maxNodes = opts?.maxNodes ?? 400;
+  const errors: string[] = [];
+  let count = 0;
+
+  const walk = (val: unknown, depth: number): AgentUINode | null => {
+    if (depth > maxDepth) {
+      errors.push(`AgentUINode 嵌套深度超过上限 (${maxDepth})`);
+      return null;
+    }
+    if (count >= maxNodes) {
+      errors.push(`AgentUINode 节点总数超过上限 (${maxNodes})`);
+      return null;
+    }
+    if (!val || typeof val !== "object" || Array.isArray(val)) {
+      errors.push("AgentUINode 必须是包含 type 字段的对象");
+      return null;
+    }
+    count++;
+    const r = val as Record<string, unknown>;
+    const style = sanitizeAgentUIStyle(r.style);
+    const walkChildren = (arr: unknown): AgentUINode[] | undefined => {
+      if (!Array.isArray(arr)) return undefined;
+      const out: AgentUINode[] = [];
+      for (const item of arr) {
+        if (count >= maxNodes) break;
+        const child = walk(item, depth + 1);
+        if (child) out.push(child);
+      }
+      return out;
+    };
+
+    switch (r.type) {
+      case "box":
+        return { type: "box", ...(style ? { style } : {}), ...(Array.isArray(r.children) ? { children: walkChildren(r.children) } : {}) };
+      case "row":
+        return {
+          type: "row",
+          ...(typeof r.gap === "number" && Number.isFinite(r.gap) ? { gap: Math.max(0, Math.min(64, r.gap)) } : {}),
+          ...(r.align === "start" || r.align === "center" || r.align === "end" || r.align === "stretch" ? { align: r.align } : {}),
+          ...(r.justify === "start" || r.justify === "center" || r.justify === "end" || r.justify === "between" ? { justify: r.justify } : {}),
+          ...(typeof r.wrap === "boolean" ? { wrap: r.wrap } : {}),
+          ...(style ? { style } : {}),
+          ...(Array.isArray(r.children) ? { children: walkChildren(r.children) } : {}),
+        };
+      case "col":
+        return {
+          type: "col",
+          ...(typeof r.gap === "number" && Number.isFinite(r.gap) ? { gap: Math.max(0, Math.min(64, r.gap)) } : {}),
+          ...(r.align === "start" || r.align === "center" || r.align === "end" || r.align === "stretch" ? { align: r.align } : {}),
+          ...(style ? { style } : {}),
+          ...(Array.isArray(r.children) ? { children: walkChildren(r.children) } : {}),
+        };
+      case "grid":
+        return {
+          type: "grid",
+          ...(typeof r.columns === "number" && Number.isFinite(r.columns) ? { columns: Math.max(1, Math.min(12, Math.round(r.columns))) } : {}),
+          ...(typeof r.gap === "number" && Number.isFinite(r.gap) ? { gap: Math.max(0, Math.min(64, r.gap)) } : {}),
+          ...(style ? { style } : {}),
+          ...(Array.isArray(r.children) ? { children: walkChildren(r.children) } : {}),
+        };
+      case "text": {
+        const text = typeof r.text === "string" ? r.text : (typeof r.text === "number" ? String(r.text) : null);
+        if (text === null) {
+          errors.push("text 节点缺少 text 字符串");
+          return null;
+        }
+        return {
+          type: "text",
+          text: text.slice(0, 2000),
+          ...(r.tone === "default" || r.tone === "muted" || r.tone === "accent" || r.tone === "warn" || r.tone === "danger" || r.tone === "ok" ? { tone: r.tone } : {}),
+          ...(r.size === "xs" || r.size === "sm" || r.size === "md" || r.size === "lg" ? { size: r.size } : {}),
+          ...(typeof r.bold === "boolean" ? { bold: r.bold } : {}),
+          ...(style ? { style } : {}),
+        };
+      }
+      case "badge":
+        if (typeof r.label !== "string") {
+          errors.push("badge 节点缺少 label 字符串");
+          return null;
+        }
+        return {
+          type: "badge",
+          label: r.label.slice(0, 120),
+          ...(typeof r.color === "string" ? { color: r.color.slice(0, 40) } : {}),
+          ...(typeof r.bg === "string" ? { bg: r.bg.slice(0, 40) } : {}),
+          ...(style ? { style } : {}),
+        };
+      case "progress":
+        if (typeof r.value !== "number" || !Number.isFinite(r.value)) {
+          errors.push("progress 节点缺少数值 value");
+          return null;
+        }
+        return {
+          type: "progress",
+          value: r.value,
+          ...(typeof r.max === "number" && Number.isFinite(r.max) && r.max > 0 ? { max: r.max } : {}),
+          ...(typeof r.label === "string" ? { label: r.label.slice(0, 120) } : {}),
+          ...(typeof r.color === "string" ? { color: r.color.slice(0, 40) } : {}),
+          ...(typeof r.showValue === "boolean" ? { showValue: r.showValue } : {}),
+          ...(style ? { style } : {}),
+        };
+      case "divider":
+        return { type: "divider", ...(style ? { style } : {}) };
+      case "section": {
+        const sec = r.section as UIPanelSection | undefined;
+        if (!sec || typeof sec !== "object" || !VALID_SECTION_KINDS.has(sec.kind)) {
+          errors.push("section 节点缺少合法的 section.kind");
+          return null;
+        }
+        return { type: "section", section: sec };
+      }
+      case "button":
+        if (typeof r.label !== "string" || typeof r.action !== "string" || !r.action.trim()) {
+          errors.push("button 节点必须包含 label 与 action 字符串");
+          return null;
+        }
+        return {
+          type: "button",
+          label: r.label.slice(0, 120),
+          action: r.action.slice(0, 80),
+          ...(r.payload && typeof r.payload === "object" && !Array.isArray(r.payload) ? { payload: r.payload as Record<string, unknown> } : {}),
+          ...(typeof r.disabled === "boolean" ? { disabled: r.disabled } : {}),
+          ...(r.variant === "primary" || r.variant === "secondary" || r.variant === "danger" || r.variant === "ghost" ? { variant: r.variant } : {}),
+          ...(style ? { style } : {}),
+        };
+      case "input":
+        if (typeof r.id !== "string" || typeof r.submitAction !== "string" || !r.submitAction.trim()) {
+          errors.push("input 节点必须包含 id 与 submitAction 字符串");
+          return null;
+        }
+        return {
+          type: "input",
+          id: r.id.slice(0, 80),
+          ...(typeof r.placeholder === "string" ? { placeholder: r.placeholder.slice(0, 120) } : {}),
+          ...(typeof r.value === "string" ? { value: r.value.slice(0, 400) } : {}),
+          submitAction: r.submitAction.slice(0, 80),
+          ...(typeof r.submitLabel === "string" ? { submitLabel: r.submitLabel.slice(0, 40) } : {}),
+          ...(style ? { style } : {}),
+        };
+      case "tabs": {
+        if (typeof r.activeTab !== "string" || typeof r.onChangeAction !== "string" || !Array.isArray(r.tabs)) {
+          errors.push("tabs 节点必须包含 activeTab、onChangeAction 与 tabs 数组");
+          return null;
+        }
+        const tabs = r.tabs
+          .filter((t): t is { id: string; label: string } => Boolean(t && typeof t === "object" && typeof (t as { id?: unknown }).id === "string" && typeof (t as { label?: unknown }).label === "string"))
+          .slice(0, 20)
+          .map((t) => ({ id: t.id.slice(0, 60), label: t.label.slice(0, 60) }));
+        return {
+          type: "tabs",
+          activeTab: r.activeTab.slice(0, 60),
+          tabs,
+          onChangeAction: r.onChangeAction.slice(0, 80),
+          ...(style ? { style } : {}),
+        };
+      }
+      case "canvas": {
+        if (typeof r.width !== "number" || typeof r.height !== "number" || !Array.isArray(r.ops)) {
+          errors.push("canvas 节点必须包含 width、height 与 ops 数组");
+          return null;
+        }
+        const width = Math.max(1, Math.min(640, Math.round(r.width)));
+        const height = Math.max(1, Math.min(480, Math.round(r.height)));
+        const ops: AgentCanvasOp[] = [];
+        for (const item of r.ops.slice(0, 500)) {
+          const op = sanitizeCanvasOp(item);
+          if (op) ops.push(op);
+        }
+        return {
+          type: "canvas",
+          width,
+          height,
+          ops,
+          ...(typeof r.onClickAction === "string" && r.onClickAction.trim() ? { onClickAction: r.onClickAction.slice(0, 80) } : {}),
+          ...(style ? { style } : {}),
+        };
+      }
+      default:
+        errors.push(`未知的 AgentUINode 类型 "${String(r.type)}"`);
+        return null;
+    }
+  };
+
+  const node = walk(raw, 0);
+  return { node, errors };
 }

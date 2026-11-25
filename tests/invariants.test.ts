@@ -24,7 +24,7 @@ import { evalWorldModule } from "../server/sandbox";
 import { WorldRepo } from "../server/repo";
 import { checkWorkingTree, CompiledWorld, formatDiagnosticsReport, mergeCompiledWorld } from "../server/compiler";
 import { canWrite, resolveSafeWorkspacePath } from "../server/tools";
-import { isDirectorInitReady, WorldRuntimeState } from "../server/worldRuntime";
+import { isDirectorInitReady, pickBootstrapAdjacentChunk, WorldRuntimeState } from "../server/worldRuntime";
 import { wireDialogueForAgent } from "../server/dialogueTool";
 import {
   buildRoleSystemPrompt,
@@ -1740,7 +1740,7 @@ export default defineChunk({
     expect(resolved.entity?.id).toBe("ent_node_clue");
   });
 
-  it("A-6 & AF-9: blocks concrete ungenerated targetChunk in dialogue while allowing region-level targetRegion and enqueueing prefetch", async () => {
+  it("Strictly blocks ALL ungenerated-chunk move_npc/activate_quest (including targetRegion & questId), while prioritizing dialogue directions & bootstrap first-stop", async () => {
     const origin = createFixedShrineOriginChunk();
     const repo = new WorldRepo({
       "map/chunks/c_0_0.chunk.ts": chunkDataToSourceTS(origin),
@@ -1751,6 +1751,7 @@ export default defineChunk({
           bounds: { minX: -5, minY: -5, maxX: 5, maxY: 5 },
           regions: [
             { id: "hakurei_shrine", name: "博丽神社", biome: "shrine_grounds", center: [0, 0], radius: 1.2, description: "起点" },
+            { id: "yoake_path", name: "宵暗林道", biome: "forest", center: [0, 1], radius: 1.2, description: "神社南邻林道" },
             { id: "misty_lake", name: "雾之湖", biome: "lake", center: [0, -2], radius: 1.8, description: "雾之湖" },
           ],
         });
@@ -1762,32 +1763,46 @@ export default defineChunk({
           title: "红雾异变",
           premise: "测试",
           adaptation: ["测试"],
-          chapters: [{ id: "ch0", title: "序", regions: ["hakurei_shrine", "misty_lake"], summary: "s", objectives: ["o"], minutes: 5 }],
-          questChain: [{
-            id: "q_lake_hook",
-            chapterIndex: 0,
-            track: "main",
-            title: "探查雾之湖",
-            description: "前往北方雾之湖调查红雾源头",
-            targetRegion: "misty_lake",
-            targetName: "雾之湖畔",
-            completeFlag: "flag_lake_checked",
-            hint: "向北前往雾之湖",
-          }],
+          chapters: [{ id: "ch0", title: "序", regions: ["hakurei_shrine", "yoake_path", "misty_lake"], summary: "s", objectives: ["o"], minutes: 5 }],
+          questChain: [
+            {
+              id: "q_south_first",
+              chapterIndex: 0,
+              track: "main",
+              title: "探查宵暗林道",
+              description: "去南邻林道查看红雾",
+              targetRegion: "yoake_path",
+              targetChunk: [0, 1],
+              targetName: "宵暗林道",
+              completeFlag: "flag_south_checked",
+              hint: "向南穿过鸟居",
+            },
+            {
+              id: "q_lake_hook",
+              chapterIndex: 1,
+              track: "main",
+              title: "探查雾之湖",
+              description: "前往北方雾之湖调查红雾源头",
+              targetRegion: "misty_lake",
+              targetName: "雾之湖畔",
+              completeFlag: "flag_lake_checked",
+              hint: "向北前往雾之湖",
+            },
+          ],
           origin: "agent",
         });
       `,
     });
 
-    // 1) 纯区域级 targetRegion（不含未生成具体 targetChunk）与 questId 激活必须通过 checkWorkingTree
-    const wtRegionOk = repo.checkoutWorkingTree();
-    wtRegionOk.write(
+    // 1) 当 (0,-2) 尚未生成时，即使只填 targetRegion 或用 questId 引用 story.questChain，checkWorkingTree 也必须硬拦截！
+    const wtRegionBlocked = repo.checkoutWorkingTree();
+    wtRegionBlocked.write(
       "map/chunks/c_0_0.chunk.ts",
       chunkDataToSourceTS({
         ...origin,
         entities: [
           {
-            id: "ent_marisa_region_ok",
+            id: "ent_marisa_ungen",
             actorId: "marisa",
             kind: "npc",
             name: "雾雨魔理沙",
@@ -1830,16 +1845,60 @@ export default defineChunk({
         ],
       }),
     );
-    const regionChk = await checkWorkingTree(wtRegionOk);
-    expect(regionChk.ok).toBe(true);
+    const blockedChk = await checkWorkingTree(wtRegionBlocked);
+    expect(blockedChk.ok).toBe(false);
+    expect(blockedChk.diagnostics.some((d) => d.severity === "error" && d.message.includes("move_npc") && d.message.includes("(0,-2)"))).toBe(true);
+    expect(blockedChk.diagnostics.some((d) => d.severity === "error" && d.message.includes("activate_quest") && d.message.includes("探查雾之湖"))).toBe(true);
+    expect(blockedChk.diagnostics.some((d) => d.severity === "error" && d.message.includes("activate_quest") && d.message.includes("湖畔异变传闻"))).toBe(true);
 
-    // 2) wireDialogueForAgent 对纯 targetRegion 放行并自动加入优先预热，而对未生成的具体 targetChunk 严格报错
+    // 2) 当首站邻块 (0,1) 真实生成且可步行抵达后，指向 (0,1) 的 move_npc / questId / inline activate_quest 全部放行！
+    const wtSouthOk = repo.checkoutWorkingTree();
+    wtSouthOk.write("map/chunks/c_0_1.chunk.ts", chunkDataToSourceTS({ ...origin, cx: 0, cy: 1, title: "宵暗林道", structures: [], entities: [] }));
+    wtSouthOk.write(
+      "map/chunks/c_0_0.chunk.ts",
+      chunkDataToSourceTS({
+        ...origin,
+        entities: [
+          {
+            id: "ent_marisa_south_ok",
+            actorId: "marisa",
+            kind: "npc",
+            name: "雾雨魔理沙",
+            x: 7,
+            y: 7,
+            marker: "!",
+            appearance: { sprite: "marisa", hair: "#f6d36b", outfit: "#2a2a35", accent: "#fff", hat: "witch" },
+            dialogue: [
+              {
+                id: "start",
+                speaker: "雾雨魔理沙",
+                text: "南边林道就在鸟居外头，一起去看看吧！",
+                choices: [
+                  {
+                    label: "走吧",
+                    nextNode: null,
+                    effects: [
+                      { type: "activate_quest", questId: "q_south_first" },
+                      { type: "prioritize_destination", regionId: "misty_lake", reason: "远方雾之湖静默预热" },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const southOkChk = await checkWorkingTree(wtSouthOk);
+    expect(southOkChk.ok).toBe(true);
+
+    // 3) wireDialogueForAgent 同样严禁指向未生成区块的 npcGoesTo（即便只填 targetRegion），但允许 prioritizeDestination 静默预热
     const rt = new WorldRuntimeState("reimu");
-    const wireRegion = wireDialogueForAgent(
+    const wireRegionBlocked = wireDialogueForAgent(
       {
         cx: 0,
         cy: 0,
-        entityId: "ent_marisa_region_ok",
+        entityId: "ent_marisa_ungen",
         entityName: "雾雨魔理沙",
         actorId: "marisa",
         dialogue: [
@@ -1856,39 +1915,57 @@ export default defineChunk({
           },
         ],
       },
-      regionChk.compiled,
+      southOkChk.compiled,
       rt,
     );
-    expect(wireRegion.ok).toBe(true);
+    expect(wireRegionBlocked.ok).toBe(false);
+    expect(wireRegionBlocked.errors.some((e) => e.includes("尚未生成的区块 (0,-2)"))).toBe(true);
     expect(rt.priorityDestinations.some((d) => d.regionId === "misty_lake")).toBe(true);
 
-    const wireConcrete = wireDialogueForAgent(
+    const wireSilentPrefetch = wireDialogueForAgent(
       {
         cx: 0,
         cy: 0,
-        entityId: "ent_marisa_bad",
+        entityId: "ent_marisa_hint",
         entityName: "雾雨魔理沙",
         dialogue: [
           {
             id: "s",
             speaker: "雾雨魔理沙",
-            text: "去 (0,-2)！",
+            text: "听说北边雾气很重，回头我们再去瞧瞧。",
             choices: [
               {
-                label: "好",
-                npcGoesTo: { targetRegion: "misty_lake", targetChunk: [0, -2], arrivalNote: "湖边等你" },
+                label: "知道了",
+                prioritizeDestination: { regionId: "misty_lake", reason: "远方传闻静默预热" },
               },
             ],
           },
         ],
       },
-      regionChk.compiled,
+      southOkChk.compiled,
       rt,
     );
-    expect(wireConcrete.ok).toBe(false);
-    expect(wireConcrete.errors.some((e) => e.includes("尚未生成的区块 (0,-2)"))).toBe(true);
+    expect(wireSilentPrefetch.ok).toBe(true);
 
-    // 3) 未知/不存在的 targetRegion 必须仍然报错
+    // 4) pickBootstrapAdjacentChunk 永远精准挑出距 (0,0) 仅 1 格的首站邻块，且对话优先级高于玩家随机面朝方向！
+    expect(pickBootstrapAdjacentChunk(southOkChk.compiled)).toEqual([0, 1]);
+
+    const rtPrio = new WorldRuntimeState("reimu");
+    // 玩家在 (0,0) 仅仅往西转了个身（dir="left"），但 (0,0) 的对话里指向正南 (0,1)
+    rtPrio.updatePlayerSnapshot({ position: { cx: 0, cy: 0, tx: 6, ty: 8, lx: 6, ly: 8, dir: "left" } });
+    const compiledOnlyOrigin: CompiledWorld = {
+      ...southOkChk.compiled,
+      chunks: { "0,0": southOkChk.compiled.chunks["0,0"] },
+    };
+    rtPrio.seedPrioritiesFromCompiled(compiledOnlyOrigin);
+    const picked = rtPrio.pickNextPriorityChunks(compiledOnlyOrigin, new Set(), 2);
+    expect(picked.length).toBeGreaterThan(0);
+    // 必须优先推进正南 (0,1)（对话任务方向）或正北 (0,-1)（对话预热方向），绝不能让随机面朝西边 (-1,0) 抢占首槽！
+    expect([picked[0].cx, picked[0].cy]).toEqual([0, 1]);
+    expect(picked.some((p) => p.cx === -1 && p.cy === 0)).toBe(false);
+    expect(rtPrio.hasUrgentUngeneratedDestination(compiledOnlyOrigin, new Set())).toBe(true);
+
+    // 5) 未知/不存在的 targetRegion 必须仍然报错
     const wtBadRegion = repo.checkoutWorkingTree();
     wtBadRegion.write(
       "map/chunks/c_0_0.chunk.ts",

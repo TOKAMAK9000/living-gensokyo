@@ -19,8 +19,8 @@ import { BIOME_BY_ID } from "../../shared/catalog/biomes";
 import { PREFAB_BY_ID } from "../../shared/catalog/prefabs";
 import { TILE_BY_ID } from "../../shared/catalog/tiles";
 import { hash2 } from "../../shared/rng";
-import { CHUNK_SIZE, ChunkData, CustomAssetDef, WorldEntity, chunkKey } from "../../shared/world/types";
-import { isTilePassableInChunk } from "../../shared/world/validator";
+import { CHUNK_SIZE, ChunkData, CombatRuleModifiers, CustomAssetDef, WorldEntity, chunkKey } from "../../shared/world/types";
+import { clampCombatRuleModifiers, isTilePassableInChunk } from "../../shared/world/validator";
 import {
   OverworldCombatEngine,
   OverworldCombatSnapshot,
@@ -45,6 +45,7 @@ export interface CanvasDebugSnapshot {
   inputBlocked: boolean;
   paused: boolean;
   showingInteractBadge: boolean;
+  blockedFrontier: { cx: number; cy: number; active: boolean } | null;
   overworldCombat: OverworldCombatSnapshot;
 }
 
@@ -119,6 +120,7 @@ export class GameCanvasEngine {
 
   /** 大地图《奇奇怪界》式即时战斗运行时（纯引擎底座，仅驱动 Agent 放置的敌机） */
   public readonly combat = new OverworldCombatEngine();
+  private ruleModifiers: CombatRuleModifiers = {};
 
   private manifest: AssetManifest | null = null;
   private atlasImg: HTMLImageElement | null = null;
@@ -460,6 +462,16 @@ export class GameCanvasEngine {
     return this.paused;
   }
 
+  /** 应用 Agent 机制动态计算出的战斗与移动规则修正，并实时同步至战斗引擎 */
+  public setRuleModifiers(mods?: CombatRuleModifiers | null): void {
+    this.ruleModifiers = clampCombatRuleModifiers(mods) ?? {};
+    this.combat.setRuleModifiers(this.ruleModifiers);
+  }
+
+  public getRuleModifiers(): CombatRuleModifiers {
+    return { ...this.ruleModifiers };
+  }
+
   private clearPendingInputs(): void {
     this.keys.clear();
     this.walkTarget = null;
@@ -502,6 +514,15 @@ export class GameCanvasEngine {
         Boolean(this.nearbyEntity),
         Boolean(this.nearbyEntity && this.talkingEntityId === this.nearbyEntity.entity.id),
       ),
+      blockedFrontier: this.blockedFrontier
+        ? {
+            cx: this.blockedFrontier.cx,
+            cy: this.blockedFrontier.cy,
+            active:
+              now < this.blockedFrontier.until &&
+              !this.chunks.has(chunkKey(this.blockedFrontier.cx, this.blockedFrontier.cy)),
+          }
+        : null,
       overworldCombat: this.combat.getSnapshot(now, { wx: this.wx, wy: this.wy }),
     };
   }
@@ -546,6 +567,16 @@ export class GameCanvasEngine {
       if (Math.abs(ent.x - lx) <= 1 && Math.abs(ent.y - ly) <= 1) return false;
     }
     return true;
+  }
+
+  /** 使用与角色移动一致的 4 角碰撞盒（wx±4, wy±2）判断某世界像素位置是否可安全落脚 */
+  public isPlayerBoxPassable(wx: number, wy: number): boolean {
+    return (
+      this.isWorldPassable(wx - 4, wy - 2) &&
+      this.isWorldPassable(wx + 4, wy - 2) &&
+      this.isWorldPassable(wx - 4, wy + 2) &&
+      this.isWorldPassable(wx + 4, wy + 2)
+    );
   }
 
   private screenToWorld(clientX: number, clientY: number): { worldX: number; worldY: number } {
@@ -805,6 +836,52 @@ export class GameCanvasEngine {
     this.update(dt, now);
   }
 
+  /** 无头测试辅助：设置或释放虚拟按键状态 */
+  public setKeyState(key: string, pressed: boolean): void {
+    const k = key.toLowerCase();
+    if (pressed) {
+      if (this.inputBlocked || this.paused) return;
+      this.keys.add(k);
+      this.walkTarget = null;
+      this.pendingInteractEntity = null;
+    } else {
+      this.keys.delete(k);
+    }
+  }
+
+  private probeBlockedFrontier(
+    dirX: number,
+    dirY: number,
+    now: number,
+    extraProbeWx?: number,
+    extraProbeWy?: number,
+  ): void {
+    let probeWx = this.wx + dirX * 10;
+    let probeWy = this.wy + dirY * 10;
+    let pcx = Math.floor(probeWx / (CHUNK_SIZE * 16));
+    let pcy = Math.floor(probeWy / (CHUNK_SIZE * 16));
+    let pk = chunkKey(pcx, pcy);
+    if (this.chunks.has(pk) && extraProbeWx !== undefined && extraProbeWy !== undefined) {
+      const ecx = Math.floor(extraProbeWx / (CHUNK_SIZE * 16));
+      const ecy = Math.floor(extraProbeWy / (CHUNK_SIZE * 16));
+      const ek = chunkKey(ecx, ecy);
+      if (!this.chunks.has(ek)) {
+        probeWx = extraProbeWx;
+        probeWy = extraProbeWy;
+        pcx = ecx;
+        pcy = ecy;
+        pk = ek;
+      }
+    }
+    if (!this.chunks.has(pk)) {
+      this.blockedFrontier = { cx: pcx, cy: pcy, wx: probeWx, wy: probeWy, until: now + 1800 };
+      if (this.prefetchEnabled && !this.generatingChunks.has(pk)) {
+        this.generatingChunks.add(pk);
+        this.onNeedChunk?.(pcx, pcy);
+      }
+    }
+  }
+
   private emitCombatSnapshotIfChanged(now: number): void {
     if (!this.onCombatChange) return;
     const snap = this.combat.getSnapshot(now, { wx: this.wx, wy: this.wy });
@@ -875,20 +952,33 @@ export class GameCanvasEngine {
     );
 
     // 带半径 4px 的滑动碰撞盒
-    const canStay = (px: number, py: number) =>
-      this.isWorldPassable(px - 4, py - 2) &&
-      this.isWorldPassable(px + 4, py - 2) &&
-      this.isWorldPassable(px - 4, py + 2) &&
-      this.isWorldPassable(px + 4, py + 2);
+    const canStay = (px: number, py: number) => this.isPlayerBoxPassable(px, py);
 
     if (combatStep.playerDeltaX !== 0 || combatStep.playerDeltaY !== 0) {
-      let dodged = false;
-      const nx = this.wx + combatStep.playerDeltaX;
-      const ny = this.wy + combatStep.playerDeltaY;
-      if (canStay(nx, this.wy)) { this.wx = nx; dodged = true; }
-      if (canStay(this.wx, ny)) { this.wy = ny; dodged = true; }
+      const prevWx = this.wx;
+      const prevWy = this.wy;
+      const stepX = combatStep.playerDeltaX;
+      const stepY = combatStep.playerDeltaY;
+      if (Math.abs(stepX) > 1e-6) {
+        const nx = this.wx + stepX;
+        if (canStay(nx, this.wy)) this.wx = nx;
+      }
+      if (Math.abs(stepY) > 1e-6) {
+        const ny = this.wy + stepY;
+        if (canStay(this.wx, ny)) this.wy = ny;
+      }
+      const dodged = Math.abs(this.wx - prevWx) > 1e-6 || Math.abs(this.wy - prevWy) > 1e-6;
       this.moving = dodged;
-      if (dodged) {
+      if (!dodged) {
+        const len = Math.hypot(stepX, stepY);
+        if (len > 1e-6) {
+          const dirX = stepX / len;
+          const dirY = stepY / len;
+          const extraProbeWx = this.wx + stepX + Math.sign(stepX) * 4;
+          const extraProbeWy = this.wy + stepY + Math.sign(stepY) * 2;
+          this.probeBlockedFrontier(dirX, dirY, now, extraProbeWx, extraProbeWy);
+        }
+      } else {
         this.safeWx = this.wx;
         this.safeWy = this.wy;
         const cx = Math.floor(this.wx / (CHUNK_SIZE * 16));
@@ -917,29 +1007,28 @@ export class GameCanvasEngine {
         if (Math.abs(dx) > Math.abs(dy)) this.dir = dx < 0 ? "left" : "right";
         else this.dir = dy < 0 ? "up" : "down";
 
-        const speed = this.keys.has("shift") ? 96 : 64; // px/s
-        const nx = this.wx + dx * speed * dt;
-        const ny = this.wy + dy * speed * dt;
+        const baseSpeed = this.keys.has("shift") ? 96 : 64; // px/s
+        const speed = baseSpeed * (this.ruleModifiers.playerSpeedMultiplier ?? 1);
+        const stepX = dx * speed * dt;
+        const stepY = dy * speed * dt;
+        const prevWx = this.wx;
+        const prevWy = this.wy;
 
-        let moved = false;
-        if (canStay(nx, this.wy)) { this.wx = nx; moved = true; }
-        if (canStay(this.wx, ny)) { this.wy = ny; moved = true; }
+        if (Math.abs(stepX) > 1e-6) {
+          const nx = this.wx + stepX;
+          if (canStay(nx, this.wy)) this.wx = nx;
+        }
+        if (Math.abs(stepY) > 1e-6) {
+          const ny = this.wy + stepY;
+          if (canStay(this.wx, ny)) this.wy = ny;
+        }
+
+        const moved = Math.abs(this.wx - prevWx) > 1e-6 || Math.abs(this.wy - prevWy) > 1e-6;
         if (!moved && this.walkTarget) this.walkTarget = null;
 
         // 若玩家正试图迈入尚未生成的相邻区块，记录短暂边界提示并立刻触发高优先拉取
         if (!moved) {
-          const probeWx = this.wx + dx * 10;
-          const probeWy = this.wy + dy * 10;
-          const pcx = Math.floor(probeWx / (CHUNK_SIZE * 16));
-          const pcy = Math.floor(probeWy / (CHUNK_SIZE * 16));
-          const pk = chunkKey(pcx, pcy);
-          if (!this.chunks.has(pk)) {
-            this.blockedFrontier = { cx: pcx, cy: pcy, wx: probeWx, wy: probeWy, until: now + 1800 };
-            if (this.prefetchEnabled && !this.generatingChunks.has(pk)) {
-              this.generatingChunks.add(pk);
-              this.onNeedChunk?.(pcx, pcy);
-            }
-          }
+          this.probeBlockedFrontier(dx, dy, now);
         }
 
         this.moving = moved;
@@ -1004,30 +1093,31 @@ export class GameCanvasEngine {
     const curTargetDist = target ? Math.hypot(target[0] - cx, target[1] - cy) : 0;
 
     // 仅请求与当前已加载区块四向（N/S/W/E）直接邻接的前沿区块，绝不跳过空隙请求远方孤岛或未连通对角线
+    // 收紧非任务方向的触发距离（仅当玩家真正走到距边界 <= 2.5 格时才触发），避免在神社院子里闲逛聊个天就浪费 API 预生成东西无关区块
     const rawCandidates: { tx: number; ty: number; edgeDist: number; maxAllowedDist: number }[] = [
       { tx: cx, ty: cy, edgeDist: 0, maxAllowedDist: 16 },
-      { tx: cx, ty: cy - 1, edgeDist: ly, maxAllowedDist: 4.2 },
-      { tx: cx, ty: cy + 1, edgeDist: CHUNK_SIZE - ly, maxAllowedDist: 4.2 },
-      { tx: cx - 1, ty: cy, edgeDist: lx, maxAllowedDist: 4.2 },
-      { tx: cx + 1, ty: cy, edgeDist: CHUNK_SIZE - lx, maxAllowedDist: 4.2 },
+      { tx: cx, ty: cy - 1, edgeDist: ly, maxAllowedDist: 2.0 },
+      { tx: cx, ty: cy + 1, edgeDist: CHUNK_SIZE - ly, maxAllowedDist: 2.0 },
+      { tx: cx - 1, ty: cy, edgeDist: lx, maxAllowedDist: 2.0 },
+      { tx: cx + 1, ty: cy, edgeDist: CHUNK_SIZE - lx, maxAllowedDist: 2.0 },
     ];
     const hasOrthogonalLoadedNeighbor = (tx: number, ty: number) =>
       this.chunks.has(chunkKey(tx, ty - 1)) ||
       this.chunks.has(chunkKey(tx, ty + 1)) ||
       this.chunks.has(chunkKey(tx - 1, ty)) ||
       this.chunks.has(chunkKey(tx + 1, ty));
-    // 对角线仅在靠近转角且已与某个已生成区块四向直接邻接（即拐角已有连通桥梁）时才纳入候选
-    if (lx < 5.5 && ly < 5.5 && hasOrthogonalLoadedNeighbor(cx - 1, cy - 1)) {
-      rawCandidates.push({ tx: cx - 1, ty: cy - 1, edgeDist: lx + ly, maxAllowedDist: 7.5 });
+    // 对角线仅在非常靠近转角且已与某个已生成区块四向直接邻接时才纳入候选
+    if (lx < 3.0 && ly < 3.0 && hasOrthogonalLoadedNeighbor(cx - 1, cy - 1)) {
+      rawCandidates.push({ tx: cx - 1, ty: cy - 1, edgeDist: lx + ly, maxAllowedDist: 4.0 });
     }
-    if (lx > 10.5 && ly < 5.5 && hasOrthogonalLoadedNeighbor(cx + 1, cy - 1)) {
-      rawCandidates.push({ tx: cx + 1, ty: cy - 1, edgeDist: 16 - lx + ly, maxAllowedDist: 7.5 });
+    if (lx > 13.0 && ly < 3.0 && hasOrthogonalLoadedNeighbor(cx + 1, cy - 1)) {
+      rawCandidates.push({ tx: cx + 1, ty: cy - 1, edgeDist: 16 - lx + ly, maxAllowedDist: 4.0 });
     }
-    if (lx < 5.5 && ly > 10.5 && hasOrthogonalLoadedNeighbor(cx - 1, cy + 1)) {
-      rawCandidates.push({ tx: cx - 1, ty: cy + 1, edgeDist: lx + 16 - ly, maxAllowedDist: 7.5 });
+    if (lx < 3.0 && ly > 13.0 && hasOrthogonalLoadedNeighbor(cx - 1, cy + 1)) {
+      rawCandidates.push({ tx: cx - 1, ty: cy + 1, edgeDist: lx + 16 - ly, maxAllowedDist: 4.0 });
     }
-    if (lx > 10.5 && ly > 10.5 && hasOrthogonalLoadedNeighbor(cx + 1, cy + 1)) {
-      rawCandidates.push({ tx: cx + 1, ty: cy + 1, edgeDist: 32 - lx - ly, maxAllowedDist: 7.5 });
+    if (lx > 13.0 && ly > 13.0 && hasOrthogonalLoadedNeighbor(cx + 1, cy + 1)) {
+      rawCandidates.push({ tx: cx + 1, ty: cy + 1, edgeDist: 32 - lx - ly, maxAllowedDist: 4.0 });
     }
 
     const scored: { tx: number; ty: number; score: number; isCurrent: boolean }[] = [];
@@ -1047,15 +1137,15 @@ export class GameCanvasEngine {
         awayFromQuest = nextDist > curTargetDist + 0.15;
       }
 
-      // 朝向任务/NPC约定目标的方向永远高优先放行（即使当前还没转头面朝那边），避免默认朝南时把北方过滤掉！
+      // 朝向任务/NPC约定目标的方向高优先放行；普通无目标方向仅在玩家真正贴近边界（<= 2.5 格）时才预热
       const effectiveMaxDist = isCurrent
         ? 16
         : isExactQuest || towardQuest
           ? 16
           : facingDot > 0
-            ? 10.5
+            ? 2.5
             : facingDot < 0
-              ? 4.2
+              ? 1.5
               : c.maxAllowedDist;
       if (c.edgeDist > effectiveMaxDist) continue;
 
@@ -1082,8 +1172,8 @@ export class GameCanvasEngine {
       }
     }
 
-    // 与服务端 Builder 会话池大小保持一致（server/agents.ts BUILDER_POOL_SIZE）
-    const MAX_CONCURRENT_PREFETCH = 4;
+    // 与服务端保守预热并发上限保持一致（BG_PREFETCH_CONCURRENCY = 2）
+    const MAX_CONCURRENT_PREFETCH = 2;
     for (const item of scored) {
       const k = chunkKey(item.tx, item.ty);
       if (this.chunks.has(k) || this.generatingChunks.has(k) || this.failedChunks.has(k)) continue;

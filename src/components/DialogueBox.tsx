@@ -1,11 +1,27 @@
+import { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { CustomAssetDef, DialogueChoice, PLAYER_CHARACTERS, PlayerCharacterId, WorldEntity } from "../../shared/world/types";
+import { CustomAssetDef, DialogueChoice, PLAYER_CHARACTERS, PlayerCharacterId, UIPanelDef, WorldEntity } from "../../shared/world/types";
 
 export interface DialogueTurn {
   role: "player" | "npc" | "narration" | "divider";
   speaker: string;
   title?: string;
   text: string;
+}
+
+/**
+ * 校验异步自由对话响应归属的会话是否仍然有效（Issue #3）：
+ * - 任一中止信号（AbortController）或会话关闭均返回 false；
+ * - 严格比对 sessionId 与 entity.id，防止关闭后重开同一 NPC 时旧回复串入新会话。
+ */
+export function isDialogueSessionCurrent(
+  cur: { sessionId: number; entity: { id: string } } | null | undefined,
+  expectedSessionId: number,
+  expectedEntityId: string,
+  aborted: boolean,
+): boolean {
+  if (aborted || !cur) return false;
+  return cur.sessionId === expectedSessionId && cur.entity.id === expectedEntityId;
 }
 
 export interface DialogueBoxProps {
@@ -31,6 +47,10 @@ export interface DialogueBoxProps {
   onToggleHistory: () => void;
   onFreeInputChange: (val: string) => void;
   onSendFreeInput: () => void;
+  /** 可选：Agent 通过 overrideSlot: "dialogue" 提供的自定义对话 UI 覆写 */
+  dialogueOverridePanel?: UIPanelDef | null;
+  renderDialogueOverride?: () => ComponentChildren;
+  onOpenOverrideSource?: (path: string) => void;
 }
 
 /** 识别当前台词说话者（用于切换头像与样式，不在 UI 上贴啰嗦标签） */
@@ -218,9 +238,13 @@ export function DialogueBox(props: DialogueBoxProps) {
     onToggleHistory,
     onFreeInputChange,
     onSendFreeInput,
+    dialogueOverridePanel,
+    renderDialogueOverride,
+    onOpenOverrideSource,
   } = props;
 
   const [selectedChoiceIdx, setSelectedChoiceIdx] = useState(0);
+  const [useDefaultDialogue, setUseDefaultDialogue] = useState(false);
   const logRef = useRef<HTMLDivElement>(null);
   const hero = PLAYER_CHARACTERS[character];
   const speechRole = speakerRoleOverride ?? detectSpeakerRole(speaker, entity, character);
@@ -229,6 +253,18 @@ export function DialogueBox(props: DialogueBoxProps) {
     role === "player" ? hero.name : role === "narration" ? "" : (speaker || entity.name);
   const displayTitle =
     role === "player" ? hero.title : role === "narration" ? undefined : speakerTitle;
+
+  const isReplaceDialogueOverride = Boolean(
+    dialogueOverridePanel?.hasRender &&
+      (dialogueOverridePanel.overrideMode ?? "replace") === "replace" &&
+      renderDialogueOverride &&
+      !useDefaultDialogue,
+  );
+  const isAugmentDialogueOverride = Boolean(
+    dialogueOverridePanel?.hasRender &&
+      dialogueOverridePanel.overrideMode === "augment" &&
+      renderDialogueOverride,
+  );
 
   useEffect(() => {
     setSelectedChoiceIdx(0);
@@ -361,6 +397,26 @@ export function DialogueBox(props: DialogueBoxProps) {
             )}
           </div>
           <div className="dlg-header-actions">
+            {dialogueOverridePanel?.hasRender && (dialogueOverridePanel.overrideMode ?? "replace") === "replace" && (
+              <button
+                type="button"
+                className="dlg-icon-btn"
+                onClick={() => setUseDefaultDialogue((v) => !v)}
+                title={useDefaultDialogue ? "切换回 Agent 自定义对话界面" : "切换为默认对话界面"}
+              >
+                {useDefaultDialogue ? "Agent" : "默认"}
+              </button>
+            )}
+            {dialogueOverridePanel && onOpenOverrideSource && (
+              <button
+                type="button"
+                className="dlg-icon-btn"
+                onClick={() => onOpenOverrideSource(dialogueOverridePanel.sourcePath ?? `ui/${dialogueOverridePanel.id}.ui.ts`)}
+                title="查看对话覆写源码"
+              >
+                源码
+              </button>
+            )}
             <button
               type="button"
               className={`dlg-icon-btn ${showHistory ? "active" : ""}`}
@@ -375,61 +431,79 @@ export function DialogueBox(props: DialogueBoxProps) {
           </div>
         </div>
 
-        {showChoices ? (
-          <div className="dlg-choices">
-            {choices.map((ch, idx) => (
-              <button
-                key={idx}
-                type="button"
-                className={`dlg-choice ${idx === selectedChoiceIdx ? "selected" : ""}`}
-                onMouseEnter={() => setSelectedChoiceIdx(idx)}
-                onClick={() => onSelectChoice(ch)}
-              >
-                <span className="dlg-choice-arrow">▸</span>
-                <span className="dlg-choice-num">{idx + 1}.</span>
-                <span className="dlg-choice-text">{ch.label}</span>
-              </button>
-            ))}
+        {isReplaceDialogueOverride ? (
+          <div className="dlg-agent-override" data-testid="dialogue-agent-override" style={{ padding: "4px 0" }}>
+            {renderDialogueOverride?.()}
           </div>
         ) : (
           <>
-            <div
-              className={`dlg-text clickable ${role === "narration" ? "narration" : ""}`}
-              onClick={handleTextClick}
-            >
-              {text}
-            </div>
-            <div className="dlg-footer-actions">
-              <button type="button" className="dlg-continue-btn" onClick={canAdvance ? onAdvance : onClose}>
-                {canAdvance ? (advanceLabel ?? "继续 ▸") : "结束 ▸"}
-              </button>
-            </div>
-          </>
-        )}
+            {showChoices ? (
+              <div className="dlg-choices">
+                {choices.map((ch, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={`dlg-choice ${idx === selectedChoiceIdx ? "selected" : ""}`}
+                    onMouseEnter={() => setSelectedChoiceIdx(idx)}
+                    onClick={() => onSelectChoice(ch)}
+                  >
+                    <span className="dlg-choice-arrow">▸</span>
+                    <span className="dlg-choice-num">{idx + 1}.</span>
+                    <span className="dlg-choice-text">{ch.label}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <>
+                <div
+                  className={`dlg-text clickable ${role === "narration" ? "narration" : ""}`}
+                  onClick={handleTextClick}
+                >
+                  {text}
+                </div>
+                <div className="dlg-footer-actions">
+                  <button type="button" className="dlg-continue-btn" onClick={canAdvance ? onAdvance : onClose}>
+                    {canAdvance ? (advanceLabel ?? "继续 ▸") : "结束 ▸"}
+                  </button>
+                </div>
+              </>
+            )}
 
-        {canFreeTalk && (
-          <form
-            className="dlg-free-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              onSendFreeInput();
-            }}
-          >
-            <input
-              className="dlg-free-input"
-              placeholder="说点什么…"
-              value={freeInputText}
-              disabled={freeInputBusy}
-              onInput={(e) => onFreeInputChange((e.target as HTMLInputElement).value)}
-            />
-            <button
-              type="submit"
-              className="dlg-free-send"
-              disabled={freeInputBusy || !freeInputText.trim()}
-            >
-              {freeInputBusy ? "…" : "发送"}
-            </button>
-          </form>
+            {isAugmentDialogueOverride && (
+              <div
+                className="dlg-agent-augment"
+                data-testid="dialogue-agent-augment"
+                style={{ marginTop: 6, paddingTop: 6, borderTop: "1px dashed rgba(255,255,255,0.14)" }}
+              >
+                {renderDialogueOverride?.()}
+              </div>
+            )}
+
+            {canFreeTalk && (
+              <form
+                className="dlg-free-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onSendFreeInput();
+                }}
+              >
+                <input
+                  className="dlg-free-input"
+                  placeholder="说点什么…"
+                  value={freeInputText}
+                  disabled={freeInputBusy}
+                  onInput={(e) => onFreeInputChange((e.target as HTMLInputElement).value)}
+                />
+                <button
+                  type="submit"
+                  className="dlg-free-send"
+                  disabled={freeInputBusy || !freeInputText.trim()}
+                >
+                  {freeInputBusy ? "…" : "发送"}
+                </button>
+              </form>
+            )}
+          </>
         )}
       </div>
     </div>

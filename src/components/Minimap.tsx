@@ -7,15 +7,16 @@
  *   说明文案与大地图覆写区段。
  */
 
-import { useEffect, useRef } from "preact/hooks";
+import { ComponentChildren } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { PREFAB_BY_ID } from "../../shared/catalog/prefabs";
 import { BIOME_BY_ID } from "../../shared/catalog/biomes";
 import {
   CHUNK_SIZE, CastRelocation, ChunkData, ClueDef, CustomAssetDef, ItemDef,
   MechanicActionDef, MechanicDef, QuestStep, RegionDef, RegionsData,
-  StoryData, UIPanelDef,
+  StoryData, UIPanelDef, chunkKey,
 } from "../../shared/world/types";
-import { ResolvedQuestTarget, isEntityLive, resolveQuestTarget } from "../../shared/world/questLink";
+import { ResolvedQuestTarget, isEntityLive, isQuestTargetNavigable, resolveQuestTarget } from "../../shared/world/questLink";
 import { formatChunkDirection, formatShortDirection, renderPanelSections } from "./QuestTracker";
 
 const GROUND_COLORS: Record<string, string> = {
@@ -106,6 +107,8 @@ export interface MinimapProps {
   onCloseExpanded: () => void;
   onOpenSource: (path: string) => void;
   onExecuteMechanicAction: (act: MechanicActionDef) => void;
+  /** 可选：Agent 通过 overrideSlot: "minimap" + render() 提供的自定义地图渲染回调 */
+  renderMinimapOverride?: (panel: UIPanelDef, opts: { expanded: boolean }) => ComponentChildren;
 }
 
 interface MapOverlayMarker {
@@ -605,8 +608,8 @@ function renderMapToCanvas(opts: RenderMapOpts) {
     ctx.restore();
   }
 
-  // 5) 活跃任务目标（由 resolveQuestTarget 统一联动：命中实体的精确吸附到实体坐标；仅区域级方位时画虚线搜索圈）
-  if (activeQuestStep && resolvedTarget) {
+  // 5) 活跃任务目标（双保险：仅当目标所在区块已实际生成加载时才绘制金色目标与方向箭头，绝不指向未生成黑墙！）
+  if (activeQuestStep && resolvedTarget && isQuestTargetNavigable(resolvedTarget)) {
     const qx = toCanvasX(resolvedTarget.chunk[0] + (resolvedTarget.tile[0] + 0.5) / CHUNK_SIZE);
     const qy = toCanvasY(resolvedTarget.chunk[1] + (resolvedTarget.tile[1] + 0.5) / CHUNK_SIZE);
     const inView = qx >= 6 && qx <= W - 6 && qy >= 6 && qy <= H - 6;
@@ -752,22 +755,38 @@ export function Minimap(props: MinimapProps) {
     discoveredQuestIds = [], dynamicQuests = [], onPinQuest, onUntrackQuest,
     compiledPanels, compiledMechanics, customAssets, flags, departedEntityIds = [], castRelocations = [],
     inventory, clues, gaugeValues, story, expanded, hideCorner = false, dimCorner = false,
-    onToggleExpanded, onCloseExpanded, onOpenSource, onExecuteMechanicAction,
+    onToggleExpanded, onCloseExpanded, onOpenSource, onExecuteMechanicAction, renderMinimapOverride,
   } = props;
 
   const miniCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fullCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [useDefaultMap, setUseDefaultMap] = useState(false);
   const departedEntitySet = new Set(departedEntityIds);
 
   const panelsList = Object.values(compiledPanels);
   const minimapOverridePanel = panelsList.find((p) => p.overrideSlot === "minimap") ?? null;
+  const hasReplaceMinimapOverride = Boolean(
+    minimapOverridePanel?.hasRender &&
+      (minimapOverridePanel.overrideMode ?? "replace") === "replace" &&
+      renderMinimapOverride,
+  );
+  const hasAugmentMinimapOverride = Boolean(
+    minimapOverridePanel?.hasRender &&
+      minimapOverridePanel.overrideMode === "augment" &&
+      renderMinimapOverride,
+  );
+  const useAgentMinimap = hasReplaceMinimapOverride && !useDefaultMap;
   const overlayPanels = panelsList.filter((p) => Boolean(p.minimapOverlay) || p.overrideSlot === "minimap");
   const resolvedTarget = activeQuestStep
     ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, departedEntitySet)
     : null;
   const activeRelocations = castRelocations.filter((r) => r.status !== "met");
-  // A-4：若某条人物约定已作为当前 activeQuestStep 追踪，从青色菱形中去重，避免金色星与青色菱形重叠
-  const dedupedRelocations = dedupeCastRelocationsForMap(castRelocations, activeQuestStep, resolvedTarget);
+  // A-4：若某条人物约定已作为当前 activeQuestStep 追踪，从青色菱形中去重；且仅展示目的地已生成的约定标记，绝不指向未生成黑墙
+  const dedupedRelocations = dedupeCastRelocationsForMap(castRelocations, activeQuestStep, resolvedTarget)
+    .filter((r) => {
+      const dest = r.placedChunk ?? r.targetChunk;
+      return Boolean(chunks[chunkKey(dest[0], dest[1])]);
+    });
   const castMarkers: MapOverlayMarker[] = dedupedRelocations.map((r) => {
     const dest = r.placedChunk ?? r.targetChunk;
     return {
@@ -902,11 +921,12 @@ export function Minimap(props: MinimapProps) {
     compiledPanels,
     expanded,
     hideCorner,
+    useAgentMinimap,
   ]);
 
-  // B-4：仅在存在活跃追踪目标时展示小地图底部目标条；0 任务或取消追踪时保持纯洁小地图（无冗余底部栏）
+  // B-4：仅在存在活跃且目标区块已生成的追踪目标时展示小地图底部目标条；绝不把未生成区块推给玩家导航
   let targetPillLabel: string | null = null;
-  if (activeQuestStep && resolvedTarget) {
+  if (activeQuestStep && resolvedTarget && isQuestTargetNavigable(resolvedTarget)) {
     const dirText = formatShortDirection(playerCoord.cx, playerCoord.cy, resolvedTarget.chunk);
     const shortName = resolvedTarget.displayTargetName.slice(0, 8);
     targetPillLabel = dirText === "本地"
@@ -933,15 +953,59 @@ export function Minimap(props: MinimapProps) {
           title={targetPillLabel ? `${mapTitle} · ${targetPillLabel} [M]` : `${mapTitle} [M]`}
           onClick={onToggleExpanded}
         >
-          <div className="minimap-canvas-wrap">
-            <canvas ref={miniCanvasRef} width={132} height={132} className="minimap-canvas" />
-            <span className="minimap-compass-n">北</span>
-            <span className="minimap-corner-key">M</span>
-          </div>
-          {targetPillLabel && (
-            <div className="minimap-footer-bar" data-testid="minimap-footer">
-              <span className="minimap-target-text">{targetPillLabel}</span>
+          {useAgentMinimap && minimapOverridePanel ? (
+            <div
+              className="minimap-agent-corner"
+              data-testid="minimap-agent-override"
+              style={{ position: "relative", minWidth: 132, maxWidth: 200, padding: 4 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {renderMinimapOverride?.(minimapOverridePanel, { expanded: false })}
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 4, marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="pixel-btn"
+                  style={{ fontSize: 9.5, padding: "1px 5px" }}
+                  onClick={() => setUseDefaultMap(true)}
+                >
+                  默认地图
+                </button>
+                <button
+                  type="button"
+                  className="pixel-btn"
+                  style={{ fontSize: 9.5, padding: "1px 5px" }}
+                  onClick={onToggleExpanded}
+                >
+                  展开 [M]
+                </button>
+              </div>
             </div>
+          ) : (
+            <>
+              <div className="minimap-canvas-wrap">
+                <canvas ref={miniCanvasRef} width={132} height={132} className="minimap-canvas" />
+                <span className="minimap-compass-n">北</span>
+                <span className="minimap-corner-key">M</span>
+                {hasReplaceMinimapOverride && useDefaultMap && (
+                  <button
+                    type="button"
+                    className="pixel-btn"
+                    style={{ position: "absolute", left: 3, bottom: 3, fontSize: 9.5, padding: "1px 4px" }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setUseDefaultMap(false);
+                    }}
+                  >
+                    Agent
+                  </button>
+                )}
+              </div>
+              {targetPillLabel && (
+                <div className="minimap-footer-bar" data-testid="minimap-footer">
+                  <span className="minimap-target-text">{targetPillLabel}</span>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -960,11 +1024,41 @@ export function Minimap(props: MinimapProps) {
                   <span className="tag-pill" style={{ margin: 0 }}>🤖 Agent 覆写</span>
                 )}
               </div>
-              <button className="pixel-btn" style={{ padding: "3px 10px", fontSize: 12 }} onClick={onCloseExpanded}>
-                关闭 [M / Esc]
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {hasReplaceMinimapOverride && minimapOverridePanel && (
+                  <>
+                    <button
+                      type="button"
+                      className="pixel-btn"
+                      style={{ padding: "3px 8px", fontSize: 11 }}
+                      onClick={() => setUseDefaultMap((v) => !v)}
+                    >
+                      {useDefaultMap ? "Agent 地图" : "默认地图"}
+                    </button>
+                    <button
+                      type="button"
+                      className="pixel-btn"
+                      style={{ padding: "3px 8px", fontSize: 11 }}
+                      onClick={() => {
+                        onCloseExpanded();
+                        onOpenSource(minimapOverridePanel.sourcePath ?? `ui/${minimapOverridePanel.id}.ui.ts`);
+                      }}
+                    >
+                      源码
+                    </button>
+                  </>
+                )}
+                <button className="pixel-btn" style={{ padding: "3px 10px", fontSize: 12 }} onClick={onCloseExpanded}>
+                  关闭 [M / Esc]
+                </button>
+              </div>
             </div>
 
+            {useAgentMinimap && minimapOverridePanel ? (
+              <div className="worldmap-body" data-testid="worldmap-agent-override" style={{ display: "block", padding: 12, overflowY: "auto" }}>
+                {renderMinimapOverride?.(minimapOverridePanel, { expanded: true })}
+              </div>
+            ) : (
             <div className="worldmap-body">
               <div className="worldmap-canvas-panel">
                 <canvas ref={fullCanvasRef} width={520} height={420} className="worldmap-canvas" />
@@ -1008,6 +1102,11 @@ export function Minimap(props: MinimapProps) {
                     {minimapOverridePanel.minimapOverlay?.note && (
                       <div className="trace-item run" style={{ marginBottom: 6 }}>
                         {minimapOverridePanel.minimapOverlay.note}
+                      </div>
+                    )}
+                    {hasAugmentMinimapOverride && (
+                      <div style={{ marginBottom: 6 }}>
+                        {renderMinimapOverride?.(minimapOverridePanel, { expanded: true })}
                       </div>
                     )}
                     {minimapOverridePanel.sections.length > 0 && renderPanelSections(minimapOverridePanel.sections, {
@@ -1149,6 +1248,7 @@ export function Minimap(props: MinimapProps) {
                 )}
               </div>
             </div>
+            )}
           </div>
         </div>
       )}

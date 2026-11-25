@@ -8,12 +8,13 @@
  * - 自动列出所有 Rulesmith 已编译的 `compiledMechanics`，支持直接查看进度条与执行动作。
  */
 
+import { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   ChunkData, ClueDef, ItemDef, MechanicActionDef, MechanicDef,
   QuestStep, RegionsData, StoryData, UIPanelDef, UIPanelSection,
 } from "../../shared/world/types";
-import { resolveQuestTarget } from "../../shared/world/questLink";
+import { isQuestTargetNavigable, resolveQuestTarget } from "../../shared/world/questLink";
 import type { DialogueTurn } from "./DialogueBox";
 
 export type JournalTab = "story" | "override" | "mechanics" | "clues" | "inventory" | "dialogue";
@@ -415,20 +416,70 @@ export interface QuestTrackerCardProps {
   compiledMechanics: Record<string, MechanicDef>;
   compiledPanels: Record<string, UIPanelDef>;
   onOpenJournal: (tab?: JournalTab) => void;
+  renderQuestOverride?: (panel: UIPanelDef, opts: { surface: "card" | "journal" }) => ComponentChildren;
+  onOpenSource?: (path: string) => void;
 }
 
 export function QuestTrackerCard(props: QuestTrackerCardProps) {
   const {
     story, dynamicQuests, discoveredQuestIds = [], questProvenance, chunks = {}, regions = null, departedEntityIds = [],
     flags, playerCoord, pinnedQuestId, onUntrackQuest,
-    onOpenJournal,
+    compiledPanels, onOpenJournal, renderQuestOverride, onOpenSource,
   } = props;
   const [collapsed, setCollapsed] = useState(false);
+  const [useDefaultCard, setUseDefaultCard] = useState(false);
+
+  const questOverridePanel = Object.values(compiledPanels).find((p) => p.overrideSlot === "quests") ?? null;
+  const hasReplaceQuestOverride = Boolean(
+    questOverridePanel?.hasRender &&
+      (questOverridePanel.overrideMode ?? "replace") === "replace" &&
+      renderQuestOverride,
+  );
+  const hasAugmentQuestOverride = Boolean(
+    questOverridePanel?.hasRender &&
+      questOverridePanel.overrideMode === "augment" &&
+      renderQuestOverride,
+  );
+
+  if (hasReplaceQuestOverride && !useDefaultCard && questOverridePanel) {
+    return (
+      <div className="quest-pin-card" data-testid="hud-quest-agent-override">
+        <div className="quest-pin-top" style={{ marginBottom: 4 }}>
+          <span className="quest-pin-title" onClick={() => onOpenJournal("story")}>{questOverridePanel.title}</span>
+          <div className="quest-board-actions">
+            <button
+              type="button"
+              className="quest-board-icon-btn"
+              title="切换默认任务卡"
+              onClick={() => setUseDefaultCard(true)}
+            >
+              默认
+            </button>
+            {onOpenSource && (
+              <button
+                type="button"
+                className="quest-board-icon-btn"
+                title="查看覆写源码"
+                onClick={() => onOpenSource(questOverridePanel.sourcePath ?? `ui/${questOverridePanel.id}.ui.ts`)}
+              >
+                源码
+              </button>
+            )}
+          </div>
+        </div>
+        {renderQuestOverride?.(questOverridePanel, { surface: "card" })}
+      </div>
+    );
+  }
 
   const questChain = applyQuestProvenance(mergeQuestSteps(story?.questChain, dynamicQuests), questProvenance);
   const departedSet = new Set(departedEntityIds);
   const { active: rawActive } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
-  const active = dedupeOverlappingRendezvousQuests(rawActive, chunks, regions, flags, departedSet);
+  const allActive = dedupeOverlappingRendezvousQuests(rawActive, chunks, regions, flags, departedSet);
+  // 双保险：HUD 追踪卡只导航“目标区块已实际生成加载”的任务，绝不把玩家指去未生成黑墙
+  const active = allActive.filter((s) =>
+    isQuestTargetNavigable(resolveQuestTarget(s, chunks, regions, flags, departedSet)),
+  );
   const activeStep = pinnedQuestId === UNTRACKED_QUEST_ID
     ? null
     : (pinnedQuestId ? active.find((s) => s.id === pinnedQuestId) : undefined)
@@ -438,6 +489,18 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
 
   // B-1 / B-4：0 个已发现进行中任务时，左上角仅保留地名，绝不渲染空任务框或剧透任务！
   if (active.length === 0) {
+    if (hasReplaceQuestOverride && useDefaultCard) {
+      return (
+        <button
+          type="button"
+          className="hud-quest-line"
+          title="切回 Agent 自定义任务面板"
+          onClick={() => setUseDefaultCard(false)}
+        >
+          <span>🤖 {questOverridePanel?.title ?? "Agent 视图"}</span>
+        </button>
+      );
+    }
     return null;
   }
 
@@ -546,6 +609,24 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
       {activeStep.sourceNpcName && (
         <div className="quest-pin-giver">来源：{activeStep.sourceNpcName}</div>
       )}
+
+      {hasReplaceQuestOverride && useDefaultCard && (
+        <div style={{ marginTop: 4, display: "flex", justifyContent: "flex-end" }}>
+          <button
+            type="button"
+            className="quest-board-icon-btn"
+            onClick={() => setUseDefaultCard(false)}
+          >
+            🤖 Agent 视图
+          </button>
+        </div>
+      )}
+
+      {hasAugmentQuestOverride && questOverridePanel && (
+        <div style={{ marginTop: 6, paddingTop: 4, borderTop: "1px dashed rgba(255,255,255,0.14)" }}>
+          {renderQuestOverride?.(questOverridePanel, { surface: "card" })}
+        </div>
+      )}
     </div>
   );
 }
@@ -574,6 +655,7 @@ export interface GensokyoJournalDrawerProps {
   onClose: () => void;
   onExecuteMechanicAction: (act: MechanicActionDef) => void;
   onOpenSource: (path: string) => void;
+  renderQuestOverride?: (panel: UIPanelDef, opts: { surface: "card" | "journal" }) => ComponentChildren;
 }
 
 const ITEM_KIND_LABEL: Record<ItemDef["kind"], string> = {
@@ -588,10 +670,11 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
     story, dynamicQuests, discoveredQuestIds = [], questProvenance, chunks = {}, regions = null, departedEntityIds = [],
     flags, playerCoord, pinnedQuestId, onPinQuest, onUntrackQuest, inventory, clues, dialogueLog,
     compiledMechanics, compiledPanels, gaugeValues,
-    activeTab, onChangeTab, onClose, onExecuteMechanicAction, onOpenSource,
+    activeTab, onChangeTab, onClose, onExecuteMechanicAction, onOpenSource, renderQuestOverride,
   } = props;
 
   const dialogueBodyRef = useRef<HTMLDivElement>(null);
+  const [useDefaultJournal, setUseDefaultJournal] = useState(false);
   const spokenCount = dialogueLog.filter((t) => t.role !== "divider").length;
 
   useEffect(() => {
@@ -601,6 +684,12 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
   }, [activeTab, dialogueLog.length]);
 
   const questOverridePanel = Object.values(compiledPanels).find((p) => p.overrideSlot === "quests") ?? null;
+  const hasReplaceJournalOverride = Boolean(
+    questOverridePanel?.hasRender &&
+      (questOverridePanel.overrideMode ?? "replace") === "replace" &&
+      renderQuestOverride,
+  );
+  const hasRenderJournalOverride = Boolean(questOverridePanel?.hasRender && renderQuestOverride);
   const mechanicsList = Object.values(compiledMechanics);
   const questChain = applyQuestProvenance(mergeQuestSteps(story?.questChain, dynamicQuests), questProvenance);
   const departedSet = new Set(departedEntityIds);
@@ -626,9 +715,12 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
     const tm = TRACK_META[step.track ?? "main"];
     const tagLabel = isRend ? "约定" : tm.label;
     const tagColor = isRend ? "#7ee8fa" : tm.color;
-    // A-3：统一经由 resolveQuestTarget 解析真实坐标与方向
+    // A-3：统一经由 resolveQuestTarget 解析真实坐标与方向；若为旧存档遗留的未生成目标则不显示误导性行走箭头
     const resolved = resolveQuestTarget(step, chunks, regions, flags, departedSet);
-    const dirLong = formatChunkDirection(playerCoord.cx, playerCoord.cy, resolved.chunk);
+    const navigable = isQuestTargetNavigable(resolved);
+    const dirLong = navigable
+      ? formatChunkDirection(playerCoord.cx, playerCoord.cy, resolved.chunk)
+      : "前路尚未显现";
     return (
       <div
         key={step.id}
@@ -663,9 +755,12 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
           <div style={{ color: "var(--parchment)", marginTop: 3, fontSize: 11.5 }}>{step.hint}</div>
         )}
         <div className="journal-quest-meta">
-          <span>目标：{resolved.displayTargetName} ({resolved.chunk[0]},{resolved.chunk[1]})</span>
-          <span style={{ whiteSpace: "nowrap", color: isTracked ? "var(--gold)" : "var(--parchment-dim)" }}>
-            🧭 {dirLong}
+          <span>
+            目标：{resolved.displayTargetName}
+            {navigable ? ` (${resolved.chunk[0]},${resolved.chunk[1]})` : "（暂未生成）"}
+          </span>
+          <span style={{ whiteSpace: "nowrap", color: isTracked && navigable ? "var(--gold)" : "var(--parchment-dim)" }}>
+            {navigable ? `🧭 ${dirLong}` : `🌫 ${dirLong}`}
           </span>
         </div>
       </div>
@@ -690,9 +785,31 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
             </button>
           )}
         </div>
-        <button className="pixel-btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={onClose}>
-          关闭 [J/Esc]
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {hasReplaceJournalOverride && questOverridePanel && (
+            <>
+              <button
+                type="button"
+                className="pixel-btn"
+                style={{ padding: "2px 7px", fontSize: 10.5 }}
+                onClick={() => setUseDefaultJournal((v) => !v)}
+              >
+                {useDefaultJournal ? "Agent 视图" : "默认手账"}
+              </button>
+              <button
+                type="button"
+                className="pixel-btn"
+                style={{ padding: "2px 7px", fontSize: 10.5 }}
+                onClick={() => onOpenSource(questOverridePanel.sourcePath ?? `ui/${questOverridePanel.id}.ui.ts`)}
+              >
+                源码
+              </button>
+            </>
+          )}
+          <button className="pixel-btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={onClose}>
+            关闭 [J/Esc]
+          </button>
+        </div>
       </div>
 
       {/* B-7：Agent overrideSlot: "quests" 收纳进独立页签，绝不常驻压在页签上方挤掉对话历史 */}
@@ -751,7 +868,12 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
                 {questOverridePanel.subtitle}
               </div>
             )}
-            {renderPanelSections(questOverridePanel.sections, {
+            {hasRenderJournalOverride ? (
+              <div data-testid="journal-override-agent-ui" style={{ marginBottom: 6 }}>
+                {renderQuestOverride?.(questOverridePanel, { surface: "journal" })}
+              </div>
+            ) : null}
+            {questOverridePanel.sections.length > 0 && renderPanelSections(questOverridePanel.sections, {
               panel: questOverridePanel,
               compiledMechanics,
               gaugeValues,
@@ -780,10 +902,14 @@ export function GensokyoJournalDrawer(props: GensokyoJournalDrawerProps) {
         </div>
       )}
 
-      {/* Tab 1: BotW 冒险手账（主线 / 支线与传闻 / 人物约定 / 已完成） */}
+      {/* Tab 1: BotW 冒险手账（若 Agent 以 replace 模式覆写，替换默认手账内容并保留一键切回） */}
       {effectiveTab === "story" && (
         <div className="journal-tab-body" data-testid="journal-story-tab">
-          {activeQuests.length === 0 && completedQuests.length === 0 ? (
+          {hasReplaceJournalOverride && !useDefaultJournal && questOverridePanel ? (
+            <div data-testid="journal-story-agent-override">
+              {renderQuestOverride?.(questOverridePanel, { surface: "journal" })}
+            </div>
+          ) : activeQuests.length === 0 && completedQuests.length === 0 ? (
             <div style={{ fontSize: 12.5, color: "var(--parchment-dim)", padding: "14px 6px", lineHeight: 1.7 }}>
               手账尚为空白。在幻想乡自由漫步并与相遇之人交谈，委托、传闻与人物约定会自动收录于此。
             </div>

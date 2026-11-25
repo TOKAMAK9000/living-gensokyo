@@ -20,9 +20,14 @@ import {
   loadCheckpointSync,
   markBootCrashed,
   markBootHealthy,
+  reconcileLoadedWorldAndCheckpoint,
   saveCheckpointSync,
+  shouldSkipStaleCheckpointAutosave,
 } from "../src/persistence";
+import { isDialogueSessionCurrent } from "../src/components/DialogueBox";
+import { AgentUITreeView, drawAgentCanvasOps } from "../src/components/AgentUIRenderer";
 import {
+  AgentUINode,
   CastRelocation,
   ChunkData,
   QuestStep,
@@ -30,6 +35,7 @@ import {
 } from "../shared/world/types";
 import {
   entityCanFulfillQuest,
+  isQuestTargetNavigable,
   relocationToQuestStep,
   resolveQuestTarget,
 } from "../shared/world/questLink";
@@ -194,7 +200,10 @@ describe("目标解析一致性、人物约定去重与大地图防重叠（A-2 
     });
 
     expect(entityCanFulfillQuest(cirnoChunk.entities[0], quest)).toBe(true);
+    const unresolved = resolveQuestTarget(quest, {}, regions, {});
+    expect(isQuestTargetNavigable(unresolved)).toBe(false);
     const resolved = resolveQuestTarget(quest, { "1,-3": cirnoChunk }, regions, {});
+    expect(isQuestTargetNavigable(resolved)).toBe(true);
     expect(resolved.chunk).toEqual([1, -3]);
     expect(resolved.tile).toEqual([9, 6]);
     expect(resolved.displayTargetName).toBe("琪露诺");
@@ -600,5 +609,406 @@ describe("R4-3 委托人来源持久化与 A-5 存档完整往返（R4-3 / R4-4 
       if (orig === undefined) delete (globalThis as Record<string, unknown>).localStorage;
       else (globalThis as Record<string, unknown>).localStorage = orig;
     }
+  });
+});
+
+describe("Issue #2：存档快照与 PlayerCheckpoint 对账与位置安全恢复（AC-2.2..2.5）", () => {
+  const originChunk = makeChunk(0, 0, "hakurei_shrine");
+  const northChunk = makeChunk(0, -1, "yoiyami_trail");
+
+  it("所有 5 种 mismatchKind 精准分类，且 snap===null 但服务端 HEAD 一致时分类为 none", () => {
+    const baseCp = {
+      wx: 7.5 * 16,
+      wy: 9.5 * 16,
+      safeWx: 7.5 * 16,
+      safeWy: 9.5 * 16,
+      headCommit: "commit_latest_99",
+    };
+
+    // 1) 正常一致（有快照）
+    const okWithSnap = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: baseCp,
+      snapshotPresent: true,
+      activeHead: "commit_latest_99",
+      loadedChunks: { "0,0": originChunk },
+      isPassable: () => true,
+    });
+    expect(okWithSnap.mismatchKind).toBe("none");
+    expect(okWithSnap.snapshotStale).toBe(false);
+    expect(okWithSnap.positionRecovered).toBe(false);
+    expect(okWithSnap.preservedCheckpointHead).toBeNull();
+    expect(okWithSnap.bannerSeverity).toBe("ok");
+
+    // 2) IDB snap === null，但服务端当前 HEAD 与 checkpoint 一致且坐标有效 -> 分类为 none（#70 细化）
+    const okLiveMatch = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: baseCp,
+      snapshotPresent: false,
+      activeHead: "commit_latest_99",
+      loadedChunks: { "0,0": originChunk },
+      isPassable: () => true,
+    });
+    expect(okLiveMatch.mismatchKind).toBe("none");
+    expect(okLiveMatch.snapshotStale).toBe(false);
+    expect(okLiveMatch.bannerSeverity).toBe("ok");
+
+    // 3) IDB snap === null 且服务端 HEAD 不一致 -> snapshot_missing，保留原 headCommit 供防覆写守卫
+    const missingSnap = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: baseCp,
+      snapshotPresent: false,
+      activeHead: "commit_init_00",
+      loadedChunks: { "0,0": originChunk },
+      isPassable: () => true,
+    });
+    expect(missingSnap.mismatchKind).toBe("snapshot_missing");
+    expect(missingSnap.snapshotStale).toBe(true);
+    expect(missingSnap.preservedCheckpointHead).toBe("commit_latest_99");
+    expect(missingSnap.bannerSeverity).toBe("warn");
+
+    // 4) IDB 有快照但 HEAD 落后 -> snapshot_head_mismatch，保留原 headCommit 供防覆写守卫
+    const staleSnap = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: { ...baseCp, wx: 8 * 16, wy: -8 * 16 }, // 位于未恢复的 (0,-1) 区块
+      snapshotPresent: true,
+      activeHead: "commit_older_50",
+      loadedChunks: { "0,0": originChunk },
+      isPassable: () => true,
+    });
+    expect(staleSnap.mismatchKind).toBe("snapshot_head_mismatch");
+    expect(staleSnap.snapshotStale).toBe(true);
+    expect(staleSnap.positionRecovered).toBe(true);
+    expect(staleSnap.preservedCheckpointHead).toBe("commit_latest_99");
+    expect(staleSnap.finalWx).toBe(baseCp.safeWx);
+    expect(staleSnap.finalWy).toBe(baseCp.safeWy);
+    expect(staleSnap.bannerSeverity).toBe("warn");
+
+    // 5) HEAD 一致但存档坐标所在区块未加载 -> player_pos_unloaded
+    const posUnloaded = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: { ...baseCp, wx: 300, wy: 300 }, // 区块 (1,1) 未加载
+      snapshotPresent: true,
+      activeHead: "commit_latest_99",
+      loadedChunks: { "0,0": originChunk },
+      isPassable: () => true,
+    });
+    expect(posUnloaded.mismatchKind).toBe("player_pos_unloaded");
+    expect(posUnloaded.positionRecovered).toBe(true);
+    expect(posUnloaded.bannerSeverity).toBe("warn");
+
+    // 6) HEAD 一致且区块已加载但坐标不可通行 -> player_pos_impassable
+    const posBlocked = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: { ...baseCp, wx: 2 * 16, wy: 2 * 16, safeWx: 7.5 * 16, safeWy: 9.5 * 16 },
+      snapshotPresent: true,
+      activeHead: "commit_latest_99",
+      loadedChunks: { "0,0": originChunk },
+      isPassable: (wx, wy) => !(wx === 2 * 16 && wy === 2 * 16),
+    });
+    expect(posBlocked.mismatchKind).toBe("player_pos_impassable");
+    expect(posBlocked.positionRecovered).toBe(true);
+    expect(posBlocked.finalWx).toBe(7.5 * 16);
+    expect(posBlocked.finalWy).toBe(9.5 * 16);
+    expect(posBlocked.bannerSeverity).toBe("warn");
+  });
+
+  it("安全坐标级联回退：cp.wx/wy -> cp.safeWx/safeWy -> 博丽神社 -> 已加载区块最近可通行格", () => {
+    // 1) cp 与 safe 都失效 -> 回退至神社 (7.5*16, 9.5*16)
+    const fallbackShrine = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: { wx: 500, wy: 500, safeWx: 500, safeWy: 500, headCommit: "h1" },
+      snapshotPresent: true,
+      activeHead: "h1",
+      loadedChunks: { "0,0": originChunk },
+      isPassable: () => true,
+    });
+    expect(fallbackShrine.finalWx).toBe(7.5 * 16);
+    expect(fallbackShrine.finalWy).toBe(9.5 * 16);
+
+    // 2) cp、safe 与神社点均不可通行 -> 扫描已加载区块找到最近可通行格
+    const onlyOpenWx = (0 * 16 + 10 + 0.5) * 16;
+    const onlyOpenWy = (-1 * 16 + 12 + 0.5) * 16;
+    const fallbackNearest = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: { wx: 7.5 * 16, wy: 9.5 * 16, safeWx: 7.5 * 16, safeWy: 9.5 * 16, headCommit: "h1" },
+      snapshotPresent: true,
+      activeHead: "h1",
+      loadedChunks: { "0,-1": northChunk },
+      isPassable: (wx, wy) => Math.abs(wx - onlyOpenWx) < 1 && Math.abs(wy - onlyOpenWy) < 1,
+    });
+    expect(fallbackNearest.positionRecovered).toBe(true);
+    expect(fallbackNearest.finalWx).toBe(onlyOpenWx);
+    expect(fallbackNearest.finalWy).toBe(onlyOpenWy);
+    expect(fallbackNearest.finalSafeWx).toBe(onlyOpenWx);
+    expect(fallbackNearest.finalSafeWy).toBe(onlyOpenWy);
+  });
+
+  it("PlayerCheckpoint 往返保留 customState 与 combatModifiers", () => {
+    const store = new Map<string, string>();
+    const orig = (globalThis as Record<string, unknown>).localStorage;
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    try {
+      const cp: PlayerCheckpoint = {
+        gameId: "th06",
+        wx: 120,
+        wy: 152,
+        dir: "down",
+        character: "reimu",
+        safeWx: 120,
+        safeWy: 152,
+        headCommit: "h_custom",
+        updatedAt: 1700000000001,
+        customState: { mist_purifier: { purity: 88, level: 2 } },
+        combatModifiers: { playerDamageMultiplier: 1.5, playerSpeedMultiplier: 1.2, label: "灵力共振" },
+      };
+      saveCheckpointSync(cp);
+      const loaded = loadCheckpointSync();
+      expect(loaded?.customState).toEqual({ mist_purifier: { purity: 88, level: 2 } });
+      expect(loaded?.combatModifiers).toEqual({
+        playerDamageMultiplier: 1.5,
+        playerSpeedMultiplier: 1.2,
+        label: "灵力共振",
+      });
+    } finally {
+      if (orig === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else (globalThis as Record<string, unknown>).localStorage = orig;
+    }
+  });
+
+  it("AC-2.5：shouldSkipStaleCheckpointAutosave 在陈旧快照恢复期间完全阻断自动覆盖，新提交落地后解除守卫", () => {
+    // 1) 未激活守卫：正常允许落盘
+    expect(shouldSkipStaleCheckpointAutosave(null, "commit_1")).toEqual({ skip: false, shouldDisarm: false });
+
+    // 2) 守卫激活且当前 HEAD 仍停留在 staleRestoredHead（或为空）：跳过落盘，保留原始 wx/wy/safeWx/safeWy/headCommit
+    const guard = { preservedHeadCommit: "commit_new_99", staleRestoredHead: "commit_old_50" };
+    expect(shouldSkipStaleCheckpointAutosave(guard, "commit_old_50")).toEqual({ skip: true, shouldDisarm: false });
+    expect(shouldSkipStaleCheckpointAutosave(guard, "")).toEqual({ skip: true, shouldDisarm: false });
+    expect(shouldSkipStaleCheckpointAutosave(guard, null)).toEqual({ skip: true, shouldDisarm: false });
+
+    // 3) 真正的新提交落地（head !== staleRestoredHead）：解除守卫并恢复正常自动落盘
+    expect(shouldSkipStaleCheckpointAutosave(guard, "commit_fresh_100")).toEqual({ skip: false, shouldDisarm: true });
+
+    // 4) 当 staleRestoredHead 为 null（如本地无快照且服务端未报 HEAD）时，空 HEAD 跳过、有效 HEAD 解除
+    const nullStaleGuard = { preservedHeadCommit: "commit_new_99", staleRestoredHead: null };
+    expect(shouldSkipStaleCheckpointAutosave(nullStaleGuard, "")).toEqual({ skip: true, shouldDisarm: false });
+    expect(shouldSkipStaleCheckpointAutosave(nullStaleGuard, "commit_fresh_101")).toEqual({ skip: false, shouldDisarm: true });
+  });
+});
+
+describe("Issue #3：自由对话过期会话守卫 isDialogueSessionCurrent（AC-3.2）", () => {
+  it("严格校验 sessionId、entity.id 与 aborted 标志，同 NPC 重开会话时拒绝旧回复", () => {
+    const curSession2 = { sessionId: 2, entity: { id: "npc_marisa" } };
+
+    // 当前会话有效且未中止 -> true
+    expect(isDialogueSessionCurrent(curSession2, 2, "npc_marisa", false)).toBe(true);
+
+    // 同一 NPC 关闭后重开（sessionId 从 1 递增为 2），旧会话 1 必须返回 false！
+    expect(isDialogueSessionCurrent(curSession2, 1, "npc_marisa", false)).toBe(false);
+
+    // 请求已中止 -> false
+    expect(isDialogueSessionCurrent(curSession2, 2, "npc_marisa", true)).toBe(false);
+
+    // 对话已关闭 -> false
+    expect(isDialogueSessionCurrent(null, 2, "npc_marisa", false)).toBe(false);
+    expect(isDialogueSessionCurrent(undefined, 2, "npc_marisa", false)).toBe(false);
+
+    // 切换到其他 NPC -> false
+    expect(isDialogueSessionCurrent({ sessionId: 2, entity: { id: "npc_reimu" } }, 2, "npc_marisa", false)).toBe(false);
+  });
+});
+
+describe("Issue #6：AgentUITreeView 与 Canvas2D 安全渲染（AC-6.5 / AC-6.6）", () => {
+  type VNodeLike = {
+    type?: unknown;
+    props?: Record<string, unknown>;
+  };
+
+  function collectVNodes(vnode: unknown, out: VNodeLike[] = []): VNodeLike[] {
+    if (!vnode) return out;
+    if (Array.isArray(vnode)) {
+      for (const item of vnode) collectVNodes(item, out);
+      return out;
+    }
+    if (typeof vnode === "object" && "type" in (vnode as object)) {
+      const vn = vnode as VNodeLike;
+      out.push(vn);
+      if (vn.props && "children" in vn.props) {
+        collectVNodes(vn.props.children, out);
+      }
+    }
+    return out;
+  }
+
+  it("渲染布局、内容、交互与 canvas 节点，支持按钮/页签动作回调且零 dangerouslySetInnerHTML", () => {
+    const actions: { action: string; payload?: Record<string, unknown> }[] = [];
+    const tree: AgentUINode = {
+      type: "col",
+      gap: 8,
+      children: [
+        {
+          type: "row",
+          justify: "between",
+          children: [
+            { type: "text", text: "红雾净化仪", tone: "accent", size: "lg", bold: true },
+            { type: "badge", label: "Lv.3", color: "#fff", bg: "#842c2c" },
+          ],
+        },
+        { type: "progress", value: 75, max: 100, label: "灵力槽", showValue: true },
+        { type: "divider" },
+        {
+          type: "tabs",
+          activeTab: "radar",
+          tabs: [
+            { id: "radar", label: "雷达" },
+            { id: "log", label: "记录" },
+          ],
+          onChangeAction: "switch_tab",
+        },
+        {
+          type: "grid",
+          columns: 2,
+          children: [
+            { type: "button", label: "启动净化", action: "purify", payload: { power: 3 }, variant: "primary" },
+            { type: "input", id: "spell_name", placeholder: "符卡名", submitAction: "cast_spell" },
+          ],
+        },
+        {
+          type: "canvas",
+          width: 240,
+          height: 160,
+          onClickAction: "map_click",
+          ops: [
+            { op: "clear", color: "#120c1b" },
+            { op: "rect", x: 10, y: 10, w: 40, h: 30, fill: "#e4b65c" },
+          ],
+        },
+      ],
+    };
+
+    const rendered = AgentUITreeView({
+      node: tree,
+      onAction: (action, payload) => actions.push({ action, payload }),
+    });
+    const allNodes = collectVNodes(rendered);
+    expect(allNodes.length).toBeGreaterThan(8);
+
+    // 严禁出现 dangerouslySetInnerHTML
+    for (const vn of allNodes) {
+      expect(vn.props?.dangerouslySetInnerHTML).toBeUndefined();
+    }
+
+    // 找到 button 节点并触发 onClick
+    const purifyBtn = allNodes.find((vn) => vn.type === "button" && vn.props?.["data-agent-ui-node"] === "button");
+    expect(purifyBtn).toBeDefined();
+    (purifyBtn!.props!.onClick as () => void)();
+    expect(actions[0]).toEqual({ action: "purify", payload: { power: 3 } });
+
+    // 找到 tabs 中的第二个标签并触发切换
+    const tabsContainer = allNodes.find((vn) => vn.props?.["data-agent-ui-node"] === "tabs");
+    expect(tabsContainer).toBeDefined();
+    const tabBtns = collectVNodes(tabsContainer!.props!.children).filter((vn) => vn.type === "button");
+    expect(tabBtns).toHaveLength(2);
+    (tabBtns[1].props!.onClick as () => void)();
+    expect(actions[1]).toEqual({ action: "switch_tab", payload: { tab: "log" } });
+  });
+
+  it("严格剥离危险 CSS（position:fixed / url() / expression() / 超限 zIndex）并强制深度/节点/画布尺寸上限", () => {
+    const hostileTree = {
+      type: "box",
+      style: {
+        position: "fixed",
+        background: "url(javascript:alert(1))",
+        width: "expression(alert(1))",
+        zIndex: 99999,
+        padding: 8,
+      },
+      children: [
+        {
+          type: "canvas",
+          width: 4096,
+          height: 2048,
+          ops: [{ op: "clear", color: "#000" }],
+        },
+      ],
+    } as unknown as AgentUINode;
+
+    const rendered = AgentUITreeView({ node: hostileTree, onAction: () => {} });
+    const allNodes = collectVNodes(rendered);
+    const boxNode = allNodes.find((vn) => vn.props?.["data-agent-ui-node"] === "box");
+    expect(boxNode).toBeDefined();
+    const st = boxNode!.props!.style as Record<string, unknown>;
+    expect(st.position).toBeUndefined();
+    expect(st.background).toBeUndefined();
+    expect(st.width).toBeUndefined();
+    expect(st.zIndex).toBe(40);
+    expect(st.padding).toBe(8);
+
+    // Canvas 尺寸钳制在 <= 640 x 480
+    const canvasWrapper = allNodes.find((vn) => typeof vn.type === "function" && vn.props?.width === 640 && vn.props?.height === 480);
+    expect(canvasWrapper).toBeDefined();
+
+    // 超过深度上限 24 时被拦截截断（绝不崩溃或无限递归）
+    let deep: AgentUINode = { type: "text", text: "leaf" };
+    for (let i = 0; i < 30; i++) {
+      deep = { type: "box", children: [deep] };
+    }
+    const deepRendered = AgentUITreeView({ node: deep, onAction: () => {} });
+    const deepNodes = collectVNodes(deepRendered);
+    expect(deepNodes.some((vn) => vn.props?.["data-agent-ui-node"] === "text")).toBe(false);
+
+    // 超过 400 节点上限时严格截断
+    const huge: AgentUINode = {
+      type: "col",
+      children: Array.from({ length: 450 }, (_, i) => ({ type: "text" as const, text: `item-${i}` })),
+    };
+    const hugeRendered = AgentUITreeView({ node: huge, onAction: () => {} });
+    const textNodes = collectVNodes(hugeRendered).filter((vn) => vn.props?.["data-agent-ui-node"] === "text");
+    expect(textNodes.length).toBeLessThanOrEqual(399);
+  });
+
+  it("drawAgentCanvasOps 正确执行全部 7 种 2D 绘图原语（clear/rect/circle/line/polygon/text/pixelGrid）", () => {
+    const calls: string[] = [];
+    const mockCtx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      font: "",
+      textAlign: "left",
+      imageSmoothingEnabled: true,
+      save: () => calls.push("save"),
+      restore: () => calls.push("restore"),
+      clearRect: (x: number, y: number, w: number, h: number) => calls.push(`clearRect:${x},${y},${w},${h}`),
+      fillRect: (x: number, y: number, w: number, h: number) => calls.push(`fillRect:${x},${y},${w},${h}`),
+      strokeRect: (x: number, y: number, w: number, h: number) => calls.push(`strokeRect:${x},${y},${w},${h}`),
+      beginPath: () => calls.push("beginPath"),
+      closePath: () => calls.push("closePath"),
+      arc: () => calls.push("arc"),
+      fill: () => calls.push("fill"),
+      stroke: () => calls.push("stroke"),
+      moveTo: () => calls.push("moveTo"),
+      lineTo: () => calls.push("lineTo"),
+      fillText: (t: string) => calls.push(`fillText:${t}`),
+    } as unknown as CanvasRenderingContext2D;
+
+    drawAgentCanvasOps(
+      mockCtx,
+      [
+        { op: "clear", color: "#111" },
+        { op: "rect", x: 1, y: 2, w: 10, h: 12, fill: "#fff", stroke: "#f00" },
+        { op: "circle", x: 20, y: 20, r: 5, fill: "#0f0" },
+        { op: "line", x1: 0, y1: 0, x2: 10, y2: 10, stroke: "#00f" },
+        { op: "polygon", points: [[0, 0], [10, 0], [5, 10]], fill: "#ff0" },
+        { op: "text", x: 5, y: 15, text: "博丽神社" },
+        { op: "pixelGrid", x: 0, y: 0, pixelSize: 2, palette: { R: "#f00" }, pixels: ["R.", ".R"] },
+      ],
+      100,
+      80,
+    );
+
+    expect(calls).toContain("fillRect:0,0,100,80");
+    expect(calls).toContain("fillRect:1,2,10,12");
+    expect(calls).toContain("strokeRect:1,2,10,12");
+    expect(calls).toContain("arc");
+    expect(calls).toContain("closePath");
+    expect(calls).toContain("fillText:博丽神社");
+    expect(calls).toContain("fillRect:0,0,2,2");
+    expect(calls).toContain("fillRect:2,2,2,2");
   });
 });

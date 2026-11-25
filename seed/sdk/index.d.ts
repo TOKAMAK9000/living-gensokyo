@@ -317,6 +317,100 @@ export interface StoryConfig {
 
 export function defineStory(cfg: StoryConfig): StoryConfig;
 
+export type MechanicHookName = "onEvent" | "onDialogue" | "onChunkEnter" | "onCombatModifier";
+
+export interface CombatRuleModifiers {
+  /** 玩家攻击伤害倍率（安全钳制 0.25..4.0） */
+  playerDamageMultiplier?: number;
+  /** 玩家移动速度倍率（安全钳制 0.4..2.5） */
+  playerSpeedMultiplier?: number;
+  /** 玩家防御倍率（>1 更耐打/承伤降低，<1 更脆/承伤增加；安全钳制 0.25..3.0） */
+  playerDefenseMultiplier?: number;
+  /** 灵力回复倍率（安全钳制 0.2..4.0） */
+  spiritRegenMultiplier?: number;
+  /** 闪避冷却倍率（<1 冷却更短；安全钳制 0.3..3.0） */
+  dodgeCooldownMultiplier?: number;
+  /** 敌方弹幕速度倍率（安全钳制 0.3..2.5） */
+  enemyBulletSpeedMultiplier?: number;
+  label?: string;
+}
+
+export interface MechanicPatchResult {
+  ok?: boolean;
+  state?: Record<string, unknown>;
+  gaugeDelta?: Record<string, number>;
+  gaugeSet?: Record<string, number>;
+  flags?: Record<string, boolean>;
+  giveItems?: ItemDef[];
+  consumeItemIds?: string[];
+  addClues?: ClueDef[];
+  effects?: WorldEffect[];
+  combatModifiers?: CombatRuleModifiers;
+  logMessage?: string;
+  banner?: string;
+  error?: string;
+}
+
+export interface AgentRuntimeContext {
+  player: {
+    character: "reimu" | "marisa";
+    cx: number;
+    cy: number;
+    tx: number;
+    ty: number;
+    hp?: number;
+    maxHp?: number;
+    spirit?: number;
+    maxSpirit?: number;
+    regionId?: string;
+    regionName?: string;
+    chunkTitle?: string;
+  };
+  flags: Record<string, boolean>;
+  gauges: Record<string, number>;
+  inventory: ItemDef[];
+  clues: ClueDef[];
+  state: Record<string, unknown>;
+  allCustomState?: Record<string, Record<string, unknown>>;
+  combatModifiers?: CombatRuleModifiers;
+  world?: {
+    regions?: { id: string; name: string; biome: string; center: [number, number]; radius: number }[];
+    chunks?: { cx: number; cy: number; biome: string; region: string; title?: string; entityCount: number; explored?: boolean }[];
+    activeQuests?: {
+      id: string;
+      title: string;
+      description: string;
+      targetChunk: [number, number];
+      targetName: string;
+      completeFlag: string;
+      hint: string;
+      completed?: boolean;
+    }[];
+    nearbyEntities?: { id: string; name: string; kind: string; x: number; y: number; done?: boolean }[];
+    mechanics?: { id: string; title: string; gauges?: MechanicGaugeDef[]; actions?: { id: string; name: string; desc: string }[] }[];
+    storyTitle?: string;
+    storyPremise?: string;
+    dialogue?: { entityId: string; speaker: string; title?: string; text: string; nodeIndex: number } | null;
+    combat?: { activeEnemies: number; bossActive: boolean; hp: number; maxHp: number; spirit: number; maxSpirit: number } | null;
+  };
+  event?: {
+    type: string;
+    summary?: string;
+    cx?: number;
+    cy?: number;
+    entityId?: string;
+    speaker?: string;
+    choiceLabel?: string;
+    playerText?: string;
+    payload?: Record<string, unknown>;
+  };
+  uiEvent?: {
+    action: string;
+    payload?: Record<string, unknown>;
+  };
+  now?: number;
+}
+
 export interface MechanicGaugeDef {
   id: string;
   label: string;
@@ -336,7 +430,16 @@ export interface MechanicActionDef {
   giveItem?: ItemDef;
   setFlag?: string;
   effects?: WorldEffect[];
-  logMessage: string;
+  logMessage?: string;
+  /** 可选：真实可执行动作逻辑（运行于 QuickJS-WASM 沙箱） */
+  run?: (ctx: AgentRuntimeContext, payload?: Record<string, unknown>) => MechanicPatchResult | void;
+}
+
+export interface MechanicHooks {
+  onEvent?: (ctx: AgentRuntimeContext) => MechanicPatchResult | void;
+  onDialogue?: (ctx: AgentRuntimeContext) => MechanicPatchResult | void;
+  onChunkEnter?: (ctx: AgentRuntimeContext) => MechanicPatchResult | void;
+  onCombatModifier?: (ctx: AgentRuntimeContext) => CombatRuleModifiers | MechanicPatchResult | void;
 }
 
 export interface MechanicDef {
@@ -347,10 +450,46 @@ export interface MechanicDef {
   elementalRule?: string;
   gauges?: MechanicGaugeDef[];
   actions?: MechanicActionDef[];
+  /** 可选：自定义持久状态初始值 */
+  initialState?: Record<string, unknown>;
+  /** 可选：统一处理所有动作的执行函数（运行于 QuickJS-WASM 沙箱） */
+  onAction?: (actionId: string, ctx: AgentRuntimeContext, payload?: Record<string, unknown>) => MechanicPatchResult | void;
+  /** 可选：运行期事件/对话/入块/战斗修正钩子（运行于 QuickJS-WASM 沙箱） */
+  hooks?: MechanicHooks;
   origin?: "agent" | "seed";
 }
 
 export function defineMechanic(def: MechanicDef): MechanicDef;
+export function defineMechanic(
+  defOrId: string | MechanicDef,
+  impl: Partial<MechanicDef> | ((actionId: string, ctx: AgentRuntimeContext, payload?: Record<string, unknown>) => MechanicPatchResult | void),
+): MechanicDef;
+
+export type AgentUIStyle = Record<string, string | number>;
+
+export type AgentCanvasOp =
+  | { op: "clear"; color?: string }
+  | { op: "rect"; x: number; y: number; w: number; h: number; fill?: string; stroke?: string; lineWidth?: number }
+  | { op: "circle"; x: number; y: number; r: number; fill?: string; stroke?: string; lineWidth?: number }
+  | { op: "line"; x1: number; y1: number; x2: number; y2: number; stroke: string; lineWidth?: number }
+  | { op: "polygon"; points: [number, number][]; fill?: string; stroke?: string; lineWidth?: number }
+  | { op: "text"; x: number; y: number; text: string; color?: string; font?: string; align?: "left" | "center" | "right" }
+  | { op: "pixelGrid"; x: number; y: number; pixelSize?: number; palette: Record<string, string>; pixels: string[] };
+
+export type AgentUINode =
+  | { type: "box"; style?: AgentUIStyle; children?: AgentUINode[] }
+  | { type: "row"; gap?: number; align?: "start" | "center" | "end" | "stretch"; justify?: "start" | "center" | "end" | "between"; wrap?: boolean; style?: AgentUIStyle; children?: AgentUINode[] }
+  | { type: "col"; gap?: number; align?: "start" | "center" | "end" | "stretch"; style?: AgentUIStyle; children?: AgentUINode[] }
+  | { type: "grid"; columns?: number; gap?: number; style?: AgentUIStyle; children?: AgentUINode[] }
+  | { type: "text"; text: string; tone?: "default" | "muted" | "accent" | "warn" | "danger" | "ok"; size?: "xs" | "sm" | "md" | "lg"; bold?: boolean; style?: AgentUIStyle }
+  | { type: "badge"; label: string; color?: string; bg?: string; style?: AgentUIStyle }
+  | { type: "progress"; value: number; max?: number; label?: string; color?: string; showValue?: boolean; style?: AgentUIStyle }
+  | { type: "divider"; style?: AgentUIStyle }
+  | { type: "section"; section: UIPanelSection }
+  | { type: "button"; label: string; action: string; payload?: Record<string, unknown>; disabled?: boolean; variant?: "primary" | "secondary" | "danger" | "ghost"; style?: AgentUIStyle }
+  | { type: "input"; id: string; placeholder?: string; value?: string; submitAction: string; submitLabel?: string; style?: AgentUIStyle }
+  | { type: "tabs"; activeTab: string; tabs: { id: string; label: string }[]; onChangeAction: string; style?: AgentUIStyle }
+  | { type: "canvas"; width: number; height: number; ops: AgentCanvasOp[]; onClickAction?: string; style?: AgentUIStyle };
 
 export type UIPanelSection =
   | { kind: "banner"; title: string; text: string }
@@ -363,19 +502,28 @@ export type UIPanelSection =
 
 export interface UIPanelDef {
   id: string;
-  buttonLabel: string;
+  buttonLabel?: string;
   shortcutKey?: string;
   title: string;
   subtitle?: string;
   mechanicId?: string;
-  overrideSlot?: "minimap" | "quests";
+  overrideSlot?: "minimap" | "quests" | "hud" | "combat" | "dialogue";
+  overrideMode?: "replace" | "augment";
   minimapOverlay?: {
     title?: string;
     note?: string;
     markers?: { cx: number; cy: number; label: string; color?: string }[];
   };
-  sections: UIPanelSection[];
+  sections?: UIPanelSection[];
+  /** 可选：自定义 UI 渲染函数（运行于 QuickJS-WASM 沙箱，返回 AgentUINode 树与 2D Canvas 指令） */
+  render?: (ctx: AgentRuntimeContext) => AgentUINode;
+  /** 可选：处理自定义 UI 按钮/输入/画布点击事件（运行于 QuickJS-WASM 沙箱） */
+  onEvent?: (ev: { action: string; payload?: Record<string, unknown> }, ctx: AgentRuntimeContext) => MechanicPatchResult | void;
   origin?: "agent" | "seed";
 }
 
 export function defineUI(def: UIPanelDef): UIPanelDef;
+export function defineUI(
+  defOrId: string | UIPanelDef,
+  impl: Partial<UIPanelDef> | ((ctx: AgentRuntimeContext) => AgentUINode),
+): UIPanelDef;

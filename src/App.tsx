@@ -14,7 +14,8 @@ import { StgBattleResult, StgSnapshot } from "./engine/stgEngine";
 import { CombatHud } from "./components/CombatHud";
 import { StgBattleOverlay } from "./components/StgBattleOverlay";
 import { Minimap } from "./components/Minimap";
-import { DialogueBox, DialogueTurn, detectSpeakerRole } from "./components/DialogueBox";
+import { DialogueBox, DialogueTurn, detectSpeakerRole, isDialogueSessionCurrent } from "./components/DialogueBox";
+import { AgentUIPatchPayload, AgentUIRenderer } from "./components/AgentUIRenderer";
 import {
   GensokyoJournalDrawer, JournalTab, QuestStepWithProvenance, QuestTrackerCard,
   UNTRACKED_QUEST_ID, applyQuestProvenance, dedupeOverlappingRendezvousQuests,
@@ -24,17 +25,19 @@ import {
 import {
   PlayerCheckpoint, QuestProvenanceRecord, appendJournal, checkAndArmBootSentinel,
   clearSavedProgress, loadCheckpointSync, loadRepoSnapshotFromIDB, markBootCrashed,
-  markBootHealthy, saveCheckpointSync, saveRepoSnapshotToIDB,
+  markBootHealthy, reconcileLoadedWorldAndCheckpoint, saveCheckpointSync, saveRepoSnapshotToIDB,
+  shouldSkipStaleCheckpointAutosave,
 } from "./persistence";
 import {
-  CHUNK_SIZE, CastRelocation, ChunkData, ClueDef, CustomAssetDef, DialogueChoice, DynamicPanelId,
-  EncounterDef, ItemDef, LlmErrorNotice, MechanicActionDef, MechanicDef, MechanicId,
-  PLAYER_CHARACTERS, PlayerSnapshot, QuestStep, RegionsData, RuntimeWorldOverlay, StoryData,
-  UIPanelDef, WorldEffect, WorldEntity, WorldEventType, chunkKey,
+  CHUNK_SIZE, CastRelocation, ChunkData, ClueDef, CombatRuleModifiers, CustomAssetDef,
+  DialogueChoice, DynamicPanelId, EncounterDef, ItemDef, LlmErrorNotice, MechanicActionDef,
+  MechanicDef, MechanicId, MechanicPatchResult, PLAYER_CHARACTERS, PlayerSnapshot, QuestStep,
+  RegionsData, RuntimeWorldOverlay, StoryData, UIPanelDef, WorldEffect, WorldEntity,
+  WorldEventType, chunkKey,
 } from "../shared/world/types";
 import {
-  isEntityLive, relocationToQuestStep, resolveDialogueNodeIndex, resolveNextDialogueNodeIndex,
-  resolveQuestTarget,
+  isEntityLive, isQuestTargetNavigable, relocationToQuestStep, resolveDialogueNodeIndex,
+  resolveNextDialogueNodeIndex, resolveQuestTarget,
 } from "../shared/world/questLink";
 import { TILE_BY_ID } from "../shared/catalog/tiles";
 import { PREFAB_BY_ID } from "../shared/catalog/prefabs";
@@ -123,7 +126,7 @@ function blurActiveElement(): void {
   }
 }
 
-/** R3-5：与后端 isDirectorInitReady 对齐，仅在 Director 完成 regions + story + (0,0) 初始实体（或已有多区块）后再开放客户端预取 */
+/** 仅在 Director 完成 regions + story + (0,0) 初始实体落盘后再开放客户端边界预取，防止开局阶段抢跑无关方向 */
 function isClientDirectorInitReady(
   regionsData: RegionsData | null,
   storyData: StoryData | null,
@@ -131,7 +134,7 @@ function isClientDirectorInitReady(
 ): boolean {
   if (!regionsData || !storyData) return false;
   const originEntities = chunksMap["0,0"]?.entities?.length ?? 0;
-  return originEntities > 0 || Object.keys(chunksMap).length > 1;
+  return originEntities > 0;
 }
 
 /** 清洗首尾引号与空白，用于识别 choice.reply 与 nextNode.text 重复开头 */
@@ -179,6 +182,8 @@ export function App() {
   const [compiledEncounters, setCompiledEncounters] = useState<Record<string, EncounterDef>>({});
   const [customAssets, setCustomAssets] = useState<Record<string, CustomAssetDef>>({});
   const [gaugeValues, setGaugeValues] = useState<Record<string, number>>({});
+  const [customState, setCustomState] = useState<Record<string, Record<string, unknown>>>({});
+  const [combatModifiers, setCombatModifiers] = useState<CombatRuleModifiers | null>(null);
   const [departedEntityIds, setDepartedEntityIds] = useState<string[]>([]);
   const [castRelocations, setCastRelocations] = useState<CastRelocation[]>([]);
   const [dynamicQuests, setDynamicQuests] = useState<QuestStep[]>([]);
@@ -200,6 +205,12 @@ export function App() {
   const triggeredDialogueNodesRef = useRef<Set<string>>(new Set());
   const bootHealthyRef = useRef(false);
   const stgDebugSnapshotRef = useRef<Record<string, unknown> | null>(null);
+  const latestRepoSnapshotRef = useRef<{ snapshot: unknown; flushed: boolean } | null>(null);
+  const staleRestoreGuardRef = useRef<{ preservedHeadCommit: string; staleRestoredHead: string | null } | null>(null);
+  const freeDialogueAbortRef = useRef<{ sessionId: number; controller: AbortController } | null>(null);
+  const [useDefaultHudOverride, setUseDefaultHudOverride] = useState(false);
+  const [useDefaultCombatHud, setUseDefaultCombatHud] = useState(false);
+  const [uiRenderTick, setUiRenderTick] = useState(0);
 
   // 实体交互宿主状态（仅在 Agent 生成实体后触发）
   const [activeDialogue, setActiveDialogue] = useState<{
@@ -258,11 +269,14 @@ export function App() {
     flags,
     departedEntitySet,
   );
+  const navigableActiveQuests = activeVisibleQuests.filter((q) =>
+    isQuestTargetNavigable(resolveQuestTarget(q, chunks, regions, flags, departedEntitySet)),
+  );
   const activeQuestStep = pinnedQuestId === UNTRACKED_QUEST_ID
     ? null
-    : (pinnedQuestId ? activeVisibleQuests.find((q) => q.id === pinnedQuestId) : undefined)
-      ?? activeVisibleQuests.find((q) => (q.track ?? "main") === "main" && !isRendezvousQuest(q))
-      ?? activeVisibleQuests[0]
+    : (pinnedQuestId ? navigableActiveQuests.find((q) => q.id === pinnedQuestId) : undefined)
+      ?? navigableActiveQuests.find((q) => (q.track ?? "main") === "main" && !isRendezvousQuest(q))
+      ?? navigableActiveQuests[0]
       ?? null;
   const resolvedActiveTarget = activeQuestStep
     ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, departedEntitySet)
@@ -345,6 +359,34 @@ export function App() {
     setPinnedQuestId(UNTRACKED_QUEST_ID);
   }
 
+  function persistRepoSnapshot(snapshot: unknown) {
+    if (!snapshot) return;
+    const entry = { snapshot, flushed: false };
+    latestRepoSnapshotRef.current = entry;
+    void saveRepoSnapshotToIDB(snapshot).then((ok) => {
+      if (ok && latestRepoSnapshotRef.current === entry) {
+        entry.flushed = true;
+      }
+    });
+  }
+
+  function abortInFlightFreeDialogue() {
+    const active = freeDialogueAbortRef.current;
+    if (active) {
+      freeDialogueAbortRef.current = null;
+      active.controller.abort();
+    }
+    setFreeInputBusy(false);
+  }
+
+  function syncHeadAndDisarmStaleGuard(nextHead: string | undefined) {
+    if (!nextHead) return;
+    if (staleRestoreGuardRef.current && nextHead !== staleRestoreGuardRef.current.staleRestoredHead) {
+      staleRestoreGuardRef.current = null;
+    }
+    setHead(nextHead);
+  }
+
   function syncCustomAssets(nextAssets: Record<string, CustomAssetDef> | undefined, engine: GameCanvasEngine | null = engineRef.current) {
     if (!nextAssets) return;
     setCustomAssets(nextAssets);
@@ -412,6 +454,19 @@ export function App() {
       if (overlay.llmError) setLlmErrorDismissed(false);
     }
     if (Array.isArray(overlay.priorityTargets)) setServerPriorityTargets(overlay.priorityTargets);
+    if (overlay.customState && typeof overlay.customState === "object") {
+      if (JSON.stringify(overlay.customState) !== JSON.stringify(snapshotSourceRef.current.customState)) {
+        setCustomState(overlay.customState);
+        setUiRenderTick((t) => t + 1);
+      }
+    }
+    if (overlay.combatModifiers !== undefined) {
+      const nextMods = overlay.combatModifiers ?? null;
+      if (JSON.stringify(nextMods) !== JSON.stringify(snapshotSourceRef.current.combatModifiers)) {
+        setCombatModifiers(nextMods);
+        engine?.setRuleModifiers(nextMods);
+      }
+    }
   }
 
   // 最新玩家完整快照引用（供事件上报、遥测、SSE 回调与页面关闭前同步落盘读取最新值）
@@ -427,6 +482,12 @@ export function App() {
     inventory,
     clues,
     gaugeValues,
+    customState,
+    combatModifiers,
+    story,
+    compiledMechanics,
+    compiledPanels,
+    overworldCombatSnap,
     unlockedMechanics,
     unlockedPanels,
     dialogueLog,
@@ -460,6 +521,12 @@ export function App() {
     inventory,
     clues,
     gaugeValues,
+    customState,
+    combatModifiers,
+    story,
+    compiledMechanics,
+    compiledPanels,
+    overworldCombatSnap,
     unlockedMechanics,
     unlockedPanels,
     dialogueLog,
@@ -524,6 +591,8 @@ export function App() {
       inventory: s.inventory.map((it) => ({ id: it.id, name: it.name, kind: it.kind, desc: it.desc })),
       clues: s.clues.map((c) => ({ id: c.id, title: c.title, region: c.region, summary: c.summary })),
       gauges: { ...s.gaugeValues },
+      customState: s.customState,
+      ...(s.combatModifiers ? { combatModifiers: s.combatModifiers } : {}),
       unlockedMechanics: s.unlockedMechanics.slice(),
       unlockedPanels: s.unlockedPanels.slice(),
       inDialogueWith: s.activeDialogue
@@ -574,8 +643,244 @@ export function App() {
       .then((r) => r.json())
       .then((res) => {
         if (res?.runtimeOverlay) applyRuntimeOverlay(res.runtimeOverlay);
+        if (res?.customState && typeof res.customState === "object") {
+          if (JSON.stringify(res.customState) !== JSON.stringify(snapshotSourceRef.current.customState)) {
+            setCustomState(res.customState);
+            setUiRenderTick((t) => t + 1);
+          }
+        }
+        if (res?.combatModifiers !== undefined) {
+          const nextMods = res.combatModifiers ?? null;
+          if (JSON.stringify(nextMods) !== JSON.stringify(snapshotSourceRef.current.combatModifiers)) {
+            setCombatModifiers(nextMods);
+            engineRef.current?.setRuleModifiers(nextMods);
+          }
+        }
+        if (Array.isArray(res?.hookPatches)) {
+          for (const hp of res.hookPatches) {
+            if (!hp || typeof hp !== "object") continue;
+            const patchObj = ("patch" in hp ? (hp as { patch?: MechanicPatchResult }).patch : hp) as MechanicPatchResult | undefined;
+            const mechNs = "mechanicId" in hp && typeof (hp as { mechanicId?: unknown }).mechanicId === "string"
+              ? (hp as { mechanicId: string }).mechanicId
+              : undefined;
+            if (patchObj) {
+              applyMechanicPatch(patchObj, { namespaceId: mechNs, sourceLabel: `机制钩子 (${mechNs ?? "hook"})` });
+            }
+          }
+        }
       })
       .catch(() => {});
+  }
+
+  useEffect(() => {
+    engineRef.current?.setRuleModifiers(combatModifiers);
+  }, [combatModifiers]);
+
+  function applyMechanicPatch(
+    patch: MechanicPatchResult | undefined,
+    opts?: {
+      namespaceId?: string;
+      sourceLabel?: string;
+      customState?: Record<string, Record<string, unknown>>;
+      combatModifiers?: CombatRuleModifiers | null;
+      runtimeOverlay?: RuntimeWorldOverlay;
+    },
+  ) {
+    if (opts?.customState && typeof opts.customState === "object") {
+      setCustomState(opts.customState);
+    } else if (patch?.state && opts?.namespaceId) {
+      const ns = opts.namespaceId;
+      const mergedPatchState = patch.state;
+      setCustomState((prev) => ({
+        ...prev,
+        [ns]: { ...(prev[ns] ?? {}), ...mergedPatchState },
+      }));
+    }
+    if (opts?.combatModifiers !== undefined) {
+      const nextMods = opts.combatModifiers ?? null;
+      setCombatModifiers(nextMods);
+      engineRef.current?.setRuleModifiers(nextMods);
+    } else if (patch?.combatModifiers !== undefined) {
+      const nextMods = patch.combatModifiers ?? null;
+      setCombatModifiers(nextMods);
+      engineRef.current?.setRuleModifiers(nextMods);
+    }
+    if (patch?.gaugeDelta || patch?.gaugeSet) {
+      const gaugeDefs = new Map<string, { min?: number; max?: number; initial?: number }>();
+      for (const m of Object.values(snapshotSourceRef.current.compiledMechanics)) {
+        for (const g of m.gauges ?? []) gaugeDefs.set(g.id, g);
+      }
+      setGaugeValues((prev) => {
+        const next = { ...prev };
+        if (patch.gaugeDelta) {
+          for (const [gid, delta] of Object.entries(patch.gaugeDelta)) {
+            if (typeof delta !== "number" || !Number.isFinite(delta)) continue;
+            const def = gaugeDefs.get(gid);
+            const lo = def?.min ?? Number.NEGATIVE_INFINITY;
+            const hi = def?.max ?? Number.POSITIVE_INFINITY;
+            const cur = next[gid] ?? def?.initial ?? 0;
+            next[gid] = Math.max(lo, Math.min(hi, cur + delta));
+          }
+        }
+        if (patch.gaugeSet) {
+          for (const [gid, val] of Object.entries(patch.gaugeSet)) {
+            if (typeof val !== "number" || !Number.isFinite(val)) continue;
+            const def = gaugeDefs.get(gid);
+            const lo = def?.min ?? Number.NEGATIVE_INFINITY;
+            const hi = def?.max ?? Number.POSITIVE_INFINITY;
+            next[gid] = Math.max(lo, Math.min(hi, val));
+          }
+        }
+        return next;
+      });
+    }
+    if (patch?.giveItems && patch.giveItems.length > 0) {
+      const toGive = patch.giveItems;
+      setInventory((prev) => {
+        const next = [...prev];
+        for (const it of toGive) {
+          if (!next.some((x) => x.id === it.id)) next.push(it);
+        }
+        return next;
+      });
+    }
+    if (patch?.consumeItemIds && patch.consumeItemIds.length > 0) {
+      const dropSet = new Set(patch.consumeItemIds);
+      setInventory((prev) => prev.filter((it) => !dropSet.has(it.id)));
+    }
+    if (patch?.addClues && patch.addClues.length > 0) {
+      const toAdd = patch.addClues;
+      setClues((prev) => {
+        const next = [...prev];
+        for (const cl of toAdd) {
+          if (!next.some((x) => x.id === cl.id)) next.push(cl);
+        }
+        return next;
+      });
+    }
+    const collectedFlags: string[] = [];
+    if (patch?.effects && patch.effects.length > 0) {
+      executeWorldEffects(patch.effects, { sourceLabel: opts?.sourceLabel ?? "Agent 规则执行" }, collectedFlags);
+    }
+    if (patch?.flags || collectedFlags.length > 0) {
+      setFlags((prev) => {
+        const next = { ...prev };
+        if (patch?.flags) {
+          for (const [k, v] of Object.entries(patch.flags)) {
+            if (v) next[k] = true;
+            else delete next[k];
+          }
+        }
+        for (const f of collectedFlags) next[f] = true;
+        return next;
+      });
+    }
+    if (opts?.runtimeOverlay) {
+      applyRuntimeOverlay(opts.runtimeOverlay, engineRef.current);
+    }
+    if (patch?.banner) showBanner(patch.banner);
+    else if (patch?.logMessage) showBanner(patch.logMessage);
+    setUiRenderTick((t) => t + 1);
+  }
+
+  function buildAgentUIContext(extra?: Record<string, unknown>): Record<string, unknown> {
+    const s = snapshotSourceRef.current;
+    const snap = buildPlayerSnapshot();
+    const curCh = s.chunks[chunkKey(s.playerCoord.cx, s.playerCoord.cy)];
+    const curReg = s.regions?.regions.find((r) => r.id === curCh?.region);
+    const combat = s.overworldCombatSnap;
+    const dlg = s.activeDialogue;
+    return {
+      player: {
+        character: s.character,
+        cx: s.playerCoord.cx,
+        cy: s.playerCoord.cy,
+        tx: s.playerCoord.tx,
+        ty: s.playerCoord.ty,
+        hp: combat?.hp,
+        maxHp: combat?.maxHp,
+        spirit: combat?.spirit,
+        maxSpirit: combat?.maxSpirit,
+        regionId: curCh?.region ?? curReg?.id,
+        regionName: curReg?.name,
+        chunkTitle: curCh?.title,
+      },
+      flags: s.flags,
+      gauges: s.gaugeValues,
+      inventory: s.inventory,
+      clues: s.clues,
+      allCustomState: s.customState,
+      combatModifiers: s.combatModifiers ?? undefined,
+      world: {
+        regions: s.regions?.regions.map((r) => ({
+          id: r.id,
+          name: r.name,
+          biome: r.biome,
+          center: r.center,
+          radius: r.radius,
+        })),
+        chunks: Object.values(s.chunks).map((c) => ({
+          cx: c.cx,
+          cy: c.cy,
+          biome: c.biome,
+          region: c.region,
+          title: c.title,
+          entityCount: c.entities?.length ?? 0,
+          explored: true,
+        })),
+        activeQuests: s.activeVisibleQuests.map((q) => ({
+          id: q.id,
+          title: q.title,
+          description: q.description,
+          targetChunk: q.targetChunk,
+          targetName: q.targetName,
+          completeFlag: q.completeFlag,
+          hint: q.hint,
+          completed: Boolean(s.flags[q.completeFlag]),
+        })),
+        nearbyEntities: snap.nearbyEntities,
+        mechanics: Object.values(s.compiledMechanics).map((m) => ({
+          id: m.id,
+          title: m.title,
+          gauges: m.gauges,
+          actions: (m.actions ?? []).map((a) => ({ id: a.id, name: a.name, desc: a.desc })),
+        })),
+        storyTitle: s.story?.title,
+        storyPremise: s.story?.premise,
+        dialogue: dlg
+          ? {
+              entityId: dlg.entity.id,
+              speaker: dlg.replySpeaker ?? dlg.entity.name,
+              title: dlg.replySpeakerTitle ?? dlg.entity.title,
+              text: dlg.replyText ?? dlg.entity.dialogue[dlg.nodeIndex]?.text ?? "",
+              nodeIndex: dlg.nodeIndex,
+            }
+          : null,
+        combat: combat
+          ? {
+              activeEnemies: combat.activeEnemyCount,
+              bossActive: Boolean(s.activeBattle),
+              hp: combat.hp,
+              maxHp: combat.maxHp,
+              spirit: combat.spirit,
+              maxSpirit: combat.maxSpirit,
+            }
+          : null,
+      },
+      now: Date.now(),
+      ...(extra ?? {}),
+    };
+  }
+
+  function handleAgentUIPatch(res: AgentUIPatchPayload) {
+    const panelDef = snapshotSourceRef.current.compiledPanels[res.panelId];
+    applyMechanicPatch(res.patch, {
+      namespaceId: panelDef?.mechanicId ?? res.panelId,
+      sourceLabel: `Agent 界面交互 (${res.panelId})`,
+      customState: res.customState,
+      combatModifiers: res.combatModifiers,
+      runtimeOverlay: res.runtimeOverlay,
+    });
   }
 
   useEffect(() => {
@@ -805,6 +1110,7 @@ export function App() {
     engine.onInspectTile = (info) => setInspectInfo(info);
     engine.onInteractEntity = (entity, chunk) => {
       if (snapshotSourceRef.current.activeDialogue || snapshotSourceRef.current.activeBattle) return;
+      abortInFlightFreeDialogue();
       postPlayerEvent({
         type: "player_interact",
         summary: `与「${entity.name}」(${entity.id}) 开始交互`,
@@ -977,10 +1283,10 @@ export function App() {
         setUnlockedMechanics((prev) => Array.from(new Set([...prev, ...ready])));
       }
       if (data.commits) setCommits(data.commits);
-      if (data.head) setHead(data.head);
+      if (data.head) syncHeadAndDisarmStaleGuard(data.head);
       if (data.stable) setStable(data.stable);
       if (data.files) setRepoFiles(data.files);
-      if (data.snapshot) void saveRepoSnapshotToIDB(data.snapshot);
+      if (data.snapshot) persistRepoSnapshot(data.snapshot);
       setGeneratingChunkKeys(Array.from(engine.generatingChunks));
       if (directorReady && !noPrefetchRef.current) engine.checkFrontierPrefetch();
     });
@@ -994,6 +1300,7 @@ export function App() {
     });
 
     return () => {
+      abortInFlightFreeDialogue();
       window.removeEventListener("error", onBootError);
       es.close();
       engine.stop();
@@ -1124,6 +1431,7 @@ export function App() {
 
   /** 统一关闭对话：直到对话彻底结束那一刻，才播放被延迟的离场迈步动画与横幅提示 */
   function closeDialogue(overrideDlg?: typeof activeDialogue, opts?: { skipLogCurrent?: boolean }) {
+    abortInFlightFreeDialogue();
     const dlg = overrideDlg ?? snapshotSourceRef.current.activeDialogue;
     if (engineRef.current) {
       engineRef.current.talkingEntityId = null;
@@ -1282,6 +1590,11 @@ export function App() {
     const s = snapshotSourceRef.current;
     const engine = engineRef.current;
     if (s.inTitle || !engine) return null;
+    const guardCheck = shouldSkipStaleCheckpointAutosave(staleRestoreGuardRef.current, s.head);
+    if (guardCheck.skip) return null;
+    if (guardCheck.shouldDisarm) {
+      staleRestoreGuardRef.current = null;
+    }
     return {
       gameId: s.selectedGameId,
       wx: engine.wx,
@@ -1305,10 +1618,12 @@ export function App() {
       dynamicQuests: s.dynamicQuests,
       gaugeValues: s.gaugeValues,
       pinnedQuestId: s.pinnedQuestId,
+      customState: s.customState,
+      combatModifiers: s.combatModifiers,
     };
   }
 
-  // 持久化玩家状态（A-5：完整保存运行态覆盖层与 BotW 任务发现记录）
+  // 持久化玩家状态（A-5：完整保存运行态覆盖层与 BotW 任务发现记录；若处于陈旧快照恢复保护态，不覆写较新 headCommit）
   useEffect(() => {
     const cp = buildCurrentCheckpoint();
     if (!cp) return;
@@ -1317,15 +1632,23 @@ export function App() {
   }, [
     flags, inventory, clues, unlockedMechanics, unlockedPanels, dialogueLog,
     discoveredQuestIds, questProvenance, departedEntityIds, castRelocations, dynamicQuests, gaugeValues, pinnedQuestId,
-    playerCoord, head, inTitle, character, selectedGameId,
+    customState, combatModifiers, playerCoord, head, inTitle, character, selectedGameId,
   ]);
 
-  // 页面关闭/切出前同步落盘精确坐标、朝向、安全点与完整运行态快照，保证下次打开可从当前已提交版本继续游玩
+  // 页面关闭/切出前同步落盘精确坐标、朝向、安全点与完整运行态快照，并刷新尚未落盘的世界快照到 IDB
   useEffect(() => {
     if (inTitle) return;
     const flushCheckpointOnExit = () => {
       const cp = buildCurrentCheckpoint();
       if (cp) saveCheckpointSync(cp);
+      const pendingSnap = latestRepoSnapshotRef.current;
+      if (pendingSnap && !pendingSnap.flushed) {
+        void saveRepoSnapshotToIDB(pendingSnap.snapshot).then((ok) => {
+          if (ok && latestRepoSnapshotRef.current === pendingSnap) {
+            pendingSnap.flushed = true;
+          }
+        });
+      }
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
@@ -1350,7 +1673,7 @@ export function App() {
       if (res?.ok) {
         setStable(res.stable);
         setCommits(res.commits);
-        if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
+        if (res.snapshot) persistRepoSnapshot(res.snapshot);
       }
     }, 12_000);
     return () => clearTimeout(timer);
@@ -1395,11 +1718,12 @@ export function App() {
       setLlmErrorDismissed(false);
     }
     if (Array.isArray(s.commits)) setCommits(s.commits as CommitMeta[]);
-    if (typeof s.head === "string") setHead(s.head);
+    if (typeof s.head === "string") syncHeadAndDisarmStaleGuard(s.head);
     if (typeof s.stable === "string") setStable(s.stable);
     if (Array.isArray(s.traces)) setTraces(s.traces as TraceItem[]);
     if (Array.isArray(s.files)) setRepoFiles(s.files as string[]);
     if (s.llm) setLlmCfg(s.llm as typeof llmCfg);
+    if (s.snapshot) persistRepoSnapshot(s.snapshot);
   }
 
   async function requestChunkFromServer(cx: number, cy: number) {
@@ -1420,9 +1744,9 @@ export function App() {
         engineRef.current.mountChunk(res.chunk, "ripple");
         setChunks((prev) => ({ ...prev, [k]: res.chunk }));
         if (res.commits) setCommits(res.commits);
-        if (res.head) setHead(res.head);
+        if (res.head) syncHeadAndDisarmStaleGuard(res.head);
         if (res.files) setRepoFiles(res.files);
-        if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
+        if (res.snapshot) persistRepoSnapshot(res.snapshot);
         setGeneratingChunkKeys(Array.from(engineRef.current.generatingChunks));
         engineRef.current.checkFrontierPrefetch();
       } else if (engineRef.current) {
@@ -1492,12 +1816,18 @@ export function App() {
       return;
     }
 
+    abortInFlightFreeDialogue();
+    staleRestoreGuardRef.current = null;
+    latestRepoSnapshotRef.current = null;
     clearSavedProgress();
     setSavedCheckpoint(null);
     setFlags({});
     setInventory([]);
     setClues([]);
     setGaugeValues({});
+    setCustomState({});
+    setCombatModifiers(null);
+    engine.setRuleModifiers(null);
     setDepartedEntityIds([]);
     setCastRelocations([]);
     setDynamicQuests([]);
@@ -1531,7 +1861,7 @@ export function App() {
     setPlayerCoord({ cx: 0, cy: 0, tx: 7, ty: 9 });
 
     applyServerState(res, engine, "origin");
-    if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
+    if (res.snapshot) persistRepoSnapshot(res.snapshot);
     void appendJournal("campaign_start", { gameId: selectedGameId });
     setInTitle(false);
     // 不再在总导演规划完成前盲目预取东西南方向：等总导演提交 regions + story + c_0_0 后，
@@ -1542,6 +1872,7 @@ export function App() {
     const engine = engineRef.current;
     const cp = savedCheckpoint;
     if (!engine || !cp) return;
+    abortInFlightFreeDialogue();
     if (apiKeyInput.trim()) {
       await handleSaveLLMSettings(true);
     }
@@ -1552,33 +1883,61 @@ export function App() {
       priorityTargets: [],
       discoveredQuestIds: Array.isArray(cp.discoveredQuestIds) ? cp.discoveredQuestIds : [],
       pinnedQuestId: cp.pinnedQuestId ?? null,
+      customState: cp.customState,
+      combatModifiers: cp.combatModifiers ?? undefined,
     };
     const snap = await loadRepoSnapshotFromIDB();
-    if (snap) {
-      const res = await fetch("/api/repo/restore", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          snapshot: snap,
-          character: cp.character,
-          runtimeOverlay: restoreOverlay,
-          pauseAgents: noPrefetchRef.current,
-        }),
-      }).then((r) => r.json()).catch(() => null);
-      if (res) applyServerState(res, engine, "instant");
+    const restoreRes: Record<string, unknown> | null = await fetch("/api/repo/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...(snap ? { snapshot: snap } : {}),
+        gameId: cp.gameId,
+        character: cp.character,
+        runtimeOverlay: restoreOverlay,
+        pauseAgents: noPrefetchRef.current,
+      }),
+    }).then((r) => r.json()).catch(() => null);
+    if (restoreRes?.ok) {
+      applyServerState(restoreRes, engine, "instant");
     }
+
+    const activeHead =
+      restoreRes && typeof restoreRes.head === "string"
+        ? restoreRes.head
+        : snapshotSourceRef.current.head || null;
+    const compiledFromRes = restoreRes?.compiled as { chunks?: Record<string, ChunkData> } | undefined;
+    const loadedChunks = compiledFromRes?.chunks ?? snapshotSourceRef.current.chunks;
+
+    const reconciled = reconcileLoadedWorldAndCheckpoint({
+      checkpoint: cp,
+      snapshotPresent: Boolean(snap && restoreRes?.ok),
+      activeHead,
+      loadedChunks,
+      isPassable: (wx, wy) => engine.isPlayerBoxPassable(wx, wy),
+    });
+
+    if (reconciled.snapshotStale && reconciled.preservedCheckpointHead) {
+      staleRestoreGuardRef.current = {
+        preservedHeadCommit: reconciled.preservedCheckpointHead,
+        staleRestoredHead: activeHead,
+      };
+    } else {
+      staleRestoreGuardRef.current = null;
+    }
+
     engine.character = cp.character;
     setCharacter(cp.character);
-    engine.wx = cp.wx;
-    engine.wy = cp.wy;
-    engine.safeWx = cp.safeWx;
-    engine.safeWy = cp.safeWy;
+    engine.wx = reconciled.finalWx;
+    engine.wy = reconciled.finalWy;
+    engine.safeWx = reconciled.finalSafeWx;
+    engine.safeWy = reconciled.finalSafeWy;
     engine.dir = cp.dir;
     setPlayerCoord({
-      cx: Math.floor(cp.wx / 256),
-      cy: Math.floor(cp.wy / 256),
-      tx: Math.floor(cp.wx / 16),
-      ty: Math.floor(cp.wy / 16),
+      cx: Math.floor(reconciled.finalWx / 256),
+      cy: Math.floor(reconciled.finalWy / 256),
+      tx: Math.floor(reconciled.finalWx / 16),
+      ty: Math.floor(reconciled.finalWy / 16),
     });
     setSelectedGameId(cp.gameId);
     if (cp.flags) setFlags(cp.flags);
@@ -1587,6 +1946,11 @@ export function App() {
     if (cp.unlockedMechanics) setUnlockedMechanics(cp.unlockedMechanics);
     if (cp.unlockedPanels) setUnlockedPanels(cp.unlockedPanels);
     if (cp.gaugeValues) setGaugeValues(cp.gaugeValues);
+    if (cp.customState) setCustomState(cp.customState);
+    else setCustomState({});
+    const restoredMods = cp.combatModifiers ?? null;
+    setCombatModifiers(restoredMods);
+    engine.setRuleModifiers(restoredMods);
     if (Array.isArray(cp.departedEntityIds)) {
       setDepartedEntityIds(cp.departedEntityIds);
       engine.departedEntityIds.clear();
@@ -1626,10 +1990,18 @@ export function App() {
     if (cp.pinnedQuestId !== undefined) setPinnedQuestId(cp.pinnedQuestId);
     setDialogueLog(Array.isArray(cp.dialogueLog) ? cp.dialogueLog : []);
     setInTitle(false);
-    showBanner(`✔ 已恢复存档至区块 (${Math.floor(cp.wx / 256)}, ${Math.floor(cp.wy / 256)})`);
+    if (reconciled.bannerSeverity === "warn") {
+      showBanner(reconciled.bannerMessage);
+    } else if (restoreRes?.openingResumed === true) {
+      showBanner(`${reconciled.bannerMessage}（检测到上次开局未完成，正在后台继续生成…）`);
+    } else {
+      showBanner(reconciled.bannerMessage);
+    }
   }
 
   function handleClearSaves() {
+    staleRestoreGuardRef.current = null;
+    latestRepoSnapshotRef.current = null;
     clearSavedProgress();
     setSavedCheckpoint(null);
     showBanner("已清除本地浏览器存档");
@@ -1928,6 +2300,7 @@ export function App() {
         postBattleNextNode >= 0 &&
         sourceEntity.dialogue[postBattleNextNode]
       ) {
+        abortInFlightFreeDialogue();
         dialogueSessionSeqRef.current += 1;
         triggeredDialogueNodesRef.current.clear();
         setFreeInputText("");
@@ -1941,6 +2314,7 @@ export function App() {
           pendingDivider: `${sourceChunk.title || "幻想乡"} · ${sourceEntity.name}（战后）`,
         });
       } else if (sourceEntity.afterDialogue?.trim()) {
+        abortInFlightFreeDialogue();
         dialogueSessionSeqRef.current += 1;
         triggeredDialogueNodesRef.current.clear();
         setFreeInputText("");
@@ -2181,11 +2555,15 @@ export function App() {
       showBanner("请先配置 API Key 以使用自由对话");
       return;
     }
+    abortInFlightFreeDialogue();
+    const controller = new AbortController();
+    freeDialogueAbortRef.current = { sessionId: dlg.sessionId, controller };
     setFreeInputBusy(true);
     try {
       const res = await fetch("/api/dialogue/respond", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           cx: dlg.chunk.cx,
           cy: dlg.chunk.cy,
@@ -2194,17 +2572,24 @@ export function App() {
           history: dlg.freeHistory ?? [],
         }),
       }).then((r) => r.json()).catch(() => null);
+
+      // Issue #3 / AC-3.2：在任何状态写入之前严格校验会话归属与取消状态，杜绝旧回复污染新会话或存档
+      const cur = snapshotSourceRef.current.activeDialogue;
+      if (!isDialogueSessionCurrent(cur, dlg.sessionId, dlg.entity.id, controller.signal.aborted)) {
+        return;
+      }
+
       if (!res?.ok || !res.reply) {
         showBanner(`⚠ ${res?.error ?? "角色暂时没有回应"}`);
         return;
       }
       setFreeInputText("");
       const newFlags: string[] = [];
-      const deferredDepartures: PendingDeparture[] = [...(dlg.pendingDepartures ?? [])];
+      const deferredDepartures: PendingDeparture[] = [...(cur!.pendingDepartures ?? [])];
       if (Array.isArray(res.effects) && res.effects.length > 0) {
         executeWorldEffects(
           res.effects as WorldEffect[],
-          { entity: dlg.entity, chunk: dlg.chunk, sourceLabel: `与「${dlg.entity.name}」自由对话` },
+          { entity: cur!.entity, chunk: cur!.chunk, sourceLabel: `与「${cur!.entity.name}」自由对话` },
           newFlags,
           deferredDepartures,
         );
@@ -2218,77 +2603,75 @@ export function App() {
       }
       if (res.runtimeOverlay) {
         applyRuntimeOverlay(res.runtimeOverlay, engineRef.current, {
-          fallbackSourceNpc: { id: dlg.entity.id, name: dlg.entity.name },
+          fallbackSourceNpc: { id: cur!.entity.id, name: cur!.entity.name },
         });
       }
-      const hero = PLAYER_CHARACTERS[character];
+      const hero = PLAYER_CHARACTERS[snapshotSourceRef.current.character];
       const nextHistory = [
-        ...(dlg.freeHistory ?? []),
+        ...(cur!.freeHistory ?? []),
         { role: "player" as const, text: msg },
         { role: "npc" as const, text: String(res.reply) },
       ];
-      const cur = snapshotSourceRef.current.activeDialogue;
-      if (!cur || cur.entity.id !== dlg.entity.id) return;
 
       const nextFlagsMap: Record<string, boolean> = { ...snapshotSourceRef.current.flags };
       for (const f of newFlags) nextFlagsMap[f] = true;
       const curInv = snapshotSourceRef.current.inventory;
-      const isDone = Boolean(cur.entity.completedIfFlag && nextFlagsMap[cur.entity.completedIfFlag]);
-      const curNode = cur.entity.dialogue[cur.nodeIndex] ?? cur.entity.dialogue[0];
+      const isDone = Boolean(cur!.entity.completedIfFlag && nextFlagsMap[cur!.entity.completedIfFlag]);
+      const curNode = cur!.entity.dialogue[cur!.nodeIndex] ?? cur!.entity.dialogue[0];
       const curHasChoices =
-        !(isDone && cur.nodeIndex === 0) &&
+        !(isDone && cur!.nodeIndex === 0) &&
         (curNode?.choices ?? []).some((c) => choiceMatchesState(c, nextFlagsMap, curInv));
 
       const turnsToLog: DialogueTurn[] = [];
-      if (cur.replyText) {
-        const sp = cur.replySpeaker ?? cur.entity.name;
+      if (cur!.replyText) {
+        const sp = cur!.replySpeaker ?? cur!.entity.name;
         turnsToLog.push({
-          role: cur.replyRole ?? detectSpeakerRole(sp, cur.entity, character),
+          role: cur!.replyRole ?? detectSpeakerRole(sp, cur!.entity, snapshotSourceRef.current.character),
           speaker: sp,
-          title: cur.replySpeakerTitle,
-          text: cur.replyText,
+          title: cur!.replySpeakerTitle,
+          text: cur!.replyText,
         });
-      } else if (cur.phase === "speech") {
-        const curText = isDone && cur.entity.afterDialogue && cur.nodeIndex === 0
-          ? cur.entity.afterDialogue
+      } else if (cur!.phase === "speech") {
+        const curText = isDone && cur!.entity.afterDialogue && cur!.nodeIndex === 0
+          ? cur!.entity.afterDialogue
           : (curNode?.text ?? "");
         if (curText.trim()) {
-          const sp = curNode?.speaker ?? cur.entity.name;
+          const sp = curNode?.speaker ?? cur!.entity.name;
           turnsToLog.push({
-            role: detectSpeakerRole(sp, cur.entity, character),
+            role: detectSpeakerRole(sp, cur!.entity, snapshotSourceRef.current.character),
             speaker: sp,
-            title: curNode?.title ?? cur.entity.title,
+            title: curNode?.title ?? cur!.entity.title,
             text: curText,
           });
         }
       }
       turnsToLog.push({ role: "player", speaker: hero.name, text: msg });
-      pushDialogueLog(turnsToLog, cur.pendingDivider);
+      pushDialogueLog(turnsToLog, cur!.pendingDivider);
 
       const returnToChoices = Boolean(
-        cur.pendingReturnToChoices ||
-        cur.phase === "choices" ||
-        (!cur.replyText && curHasChoices),
+        cur!.pendingReturnToChoices ||
+        cur!.phase === "choices" ||
+        (!cur!.replyText && curHasChoices),
       );
       let nextNodeAfterReply: number | undefined;
-      if (cur.pendingNextNode !== undefined) {
-        nextNodeAfterReply = cur.pendingNextNode;
+      if (cur!.pendingNextNode !== undefined) {
+        nextNodeAfterReply = cur!.pendingNextNode;
       } else if (returnToChoices) {
-        nextNodeAfterReply = cur.nodeIndex;
+        nextNodeAfterReply = cur!.nodeIndex;
       } else {
-        const autoNext = !(isDone && cur.nodeIndex === 0)
-          ? resolveNextDialogueNodeIndex(cur.entity.dialogue, cur.nodeIndex)
+        const autoNext = !(isDone && cur!.nodeIndex === 0)
+          ? resolveNextDialogueNodeIndex(cur!.entity.dialogue, cur!.nodeIndex)
           : -1;
         nextNodeAfterReply = autoNext >= 0 ? autoNext : undefined;
       }
 
       setActiveDialogue({
-        ...cur,
+        ...cur!,
         phase: "speech",
         pendingDivider: undefined,
         replyText: String(res.reply),
-        replySpeaker: cur.entity.name,
-        replySpeakerTitle: cur.entity.title,
+        replySpeaker: cur!.entity.name,
+        replySpeakerTitle: cur!.entity.title,
         replyRole: "npc",
         pendingNextNode: nextNodeAfterReply,
         pendingReturnToChoices: returnToChoices,
@@ -2296,15 +2679,19 @@ export function App() {
         pendingDepartures: deferredDepartures,
       });
     } finally {
-      setFreeInputBusy(false);
+      if (freeDialogueAbortRef.current?.controller === controller) {
+        freeDialogueAbortRef.current = null;
+        setFreeInputBusy(false);
+      }
     }
   }
 
-  function handleExecuteMechanicAction(act: MechanicActionDef) {
+  function applyStaticMechanicActionFallback(act: MechanicActionDef) {
     if (act.gaugeDelta) {
-      // 尊重 Agent 声明的 min / max / initial，而不是写死 0..100
       const gaugeDefs = new Map<string, { min?: number; max?: number; initial?: number }>();
-      for (const m of Object.values(compiledMechanics)) for (const g of m.gauges ?? []) gaugeDefs.set(g.id, g);
+      for (const m of Object.values(snapshotSourceRef.current.compiledMechanics)) {
+        for (const g of m.gauges ?? []) gaugeDefs.set(g.id, g);
+      }
       setGaugeValues((prev) => {
         const next = { ...prev };
         for (const [gid, delta] of Object.entries(act.gaugeDelta!)) {
@@ -2333,14 +2720,62 @@ export function App() {
     }
     postPlayerEvent({
       type: "mechanic_action",
-      cx: playerCoord.cx,
-      cy: playerCoord.cy,
+      cx: snapshotSourceRef.current.playerCoord.cx,
+      cy: snapshotSourceRef.current.playerCoord.cy,
       effects: act.effects,
       extraFlags: newFlags,
       summary: `执行机制动作「${act.name}」${newFlags.length ? ` [flags:${newFlags.join(",")}]` : ""}`,
       payload: { actionId: act.id, gaugeDelta: act.gaugeDelta, flagsSet: newFlags },
     });
     showBanner(act.logMessage);
+  }
+
+  function handleExecuteMechanicAction(act: MechanicActionDef) {
+    const mechs = Object.values(snapshotSourceRef.current.compiledMechanics);
+    const ownerMech = mechs.find((m) => (m.actions ?? []).some((a) => a.id === act.id));
+    const isExecutable = Boolean(
+      ownerMech &&
+        (act.hasRun ||
+          ownerMech.executableActions?.includes(act.id) ||
+          ownerMech.executableActions?.includes("*") ||
+          ownerMech.sourcePath),
+    );
+    if (!isExecutable || !ownerMech) {
+      applyStaticMechanicActionFallback(act);
+      return;
+    }
+    void fetch("/api/mechanics/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mechanicId: ownerMech.id,
+        actionId: act.id,
+        snapshot: buildPlayerSnapshot(),
+        context: buildAgentUIContext(),
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok) {
+          applyMechanicPatch(res.patch as MechanicPatchResult | undefined, {
+            namespaceId: ownerMech.id,
+            sourceLabel: `执行机制动作「${act.name}」`,
+            customState: res.customState,
+            combatModifiers: res.combatModifiers,
+            runtimeOverlay: res.runtimeOverlay,
+          });
+          if (!res.patch?.banner && !res.patch?.logMessage && act.logMessage) {
+            showBanner(act.logMessage);
+          }
+        } else if (res?.error) {
+          showBanner(`⚠ ${String(res.error)}`);
+        } else {
+          applyStaticMechanicActionFallback(act);
+        }
+      })
+      .catch(() => {
+        applyStaticMechanicActionFallback(act);
+      });
   }
 
   async function handleInvokeAgent(mode: "replan_story" | "regenerate_chunk" | "create_growth") {
@@ -2383,17 +2818,17 @@ export function App() {
         setChunks((prev) => ({ ...prev, [chunkKey(res.chunk.cx, res.chunk.cy)]: res.chunk }));
       }
       if (res.commits) setCommits(res.commits);
-      if (res.head) setHead(res.head);
+      if (res.head) syncHeadAndDisarmStaleGuard(res.head);
       if (res.files) setRepoFiles(res.files);
-      if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
+      if (res.snapshot) persistRepoSnapshot(res.snapshot);
       if (mode === "create_growth" && res.panel) {
         setCustomGrowthPrompt("");
         if (res.panel.overrideSlot === "minimap") {
           setMapExpanded(true);
         } else if (res.panel.overrideSlot === "quests") {
-          setJournalTab("override");
+          setJournalTab(res.panel.hasRender && (res.panel.overrideMode ?? "replace") === "replace" ? "story" : "override");
           setDrawer("journal");
-        } else {
+        } else if (!res.panel.overrideSlot) {
           setDrawer(res.panel.id);
         }
         showBanner(`✔ Agent 已生成并热挂载「${res.panel.title}」`);
@@ -2414,10 +2849,16 @@ export function App() {
       body: JSON.stringify({ targetId, reason }),
     }).then((r) => r.json()).catch(() => null);
     if (res?.ok && engineRef.current) {
+      if (res.noop === true) {
+        showBanner("已处于初始版本，无可继续撤回的变更");
+        return;
+      }
       applyServerState(res, engineRef.current, "instant");
-      if (res.snapshot) void saveRepoSnapshotToIDB(res.snapshot);
+      if (res.snapshot) persistRepoSnapshot(res.snapshot);
       void appendJournal("rollback", { head: res.head, reason });
       showBanner(`↺ 已安全回滚至提交 ${String(res.head).slice(0, 8)}`);
+    } else if (res && !res.ok && res.error) {
+      showBanner(`⚠ ${String(res.error)}`);
     }
   }
 
@@ -2432,6 +2873,62 @@ export function App() {
   const curRegion = regions?.regions.find((r) => r.id === curChunk?.region);
   const lastTrace = traces[traces.length - 1];
   const canStartNew = llmCfg.hasKey || apiKeyInput.trim().length > 0;
+
+  const panelsList = Object.values(compiledPanels);
+  const hudOverridePanel = panelsList.find((p) => p.overrideSlot === "hud") ?? null;
+  const combatOverridePanel = panelsList.find((p) => p.overrideSlot === "combat") ?? null;
+  const dialogueOverridePanel = panelsList.find((p) => p.overrideSlot === "dialogue") ?? null;
+
+  const uiStateVersion = [
+    head,
+    playerCoord.cx,
+    playerCoord.cy,
+    playerCoord.tx,
+    playerCoord.ty,
+    Object.keys(flags).filter((k) => flags[k]).length,
+    inventory.length,
+    clues.length,
+    activeVisibleQuests.length,
+    activeQuestStep?.id ?? "",
+    activeDialogue ? `${activeDialogue.sessionId}:${activeDialogue.nodeIndex}:${activeDialogue.phase}` : "",
+    overworldCombatSnap ? `${Math.round(overworldCombatSnap.hp)}:${Math.round(overworldCombatSnap.spirit)}:${overworldCombatSnap.localEnemyCount}` : "",
+    uiRenderTick,
+  ].join("|");
+
+  function renderAgentUIPanel(
+    panel: UIPanelDef,
+    slot?: string,
+    opts?: { compact?: boolean; extraContext?: Record<string, unknown> },
+  ) {
+    return (
+      <AgentUIRenderer
+        panel={panel}
+        slot={slot ?? panel.overrideSlot}
+        stateVersion={uiStateVersion}
+        contextBuilder={() => buildAgentUIContext(opts?.extraContext)}
+        onPatch={handleAgentUIPatch}
+        compact={opts?.compact}
+        renderLegacySection={(sec) =>
+          renderPanelSections([sec], {
+            panel,
+            compiledMechanics,
+            gaugeValues,
+            inventory,
+            clues,
+            story,
+            dynamicQuests: combinedDynamicQuests,
+            discoveredQuestIds,
+            chunks,
+            regions,
+            departedEntityIds,
+            playerCoord,
+            flags,
+            onExecuteMechanicAction: handleExecuteMechanicAction,
+          })
+        }
+      />
+    );
+  }
 
   return (
     <div style={{ width: "100%", height: "100%", position: "relative" }}>
@@ -2619,34 +3116,89 @@ export function App() {
       {/* ───────── 游玩中极简像素 RPG HUD（90%+ 画面还给像素世界） ───────── */}
       {!inTitle && (
         <>
-          {/* 左上：无框极简地名 + BotW 单任务追踪卡（0 任务时只显示地名；对话/战斗打开时自动退让） */}
+          {/* 左上：无框极简地名 + BotW 单任务追踪卡（支持 overrideSlot: "hud" 与 "quests" 真替换/增强） */}
           {!activeDialogue && !activeBattle && (
             <div className="hud-top-left hud-minimal-left">
-              <div className="hud-location-name" data-testid="hud-location-name">
-                {curChunk?.title ?? curRegion?.name ?? ""}
-              </div>
+              {hudOverridePanel?.hasRender &&
+              (hudOverridePanel.overrideMode ?? "replace") === "replace" &&
+              !useDefaultHudOverride ? (
+                <div className="pixel-panel" data-testid="hud-agent-override" style={{ padding: "6px 8px", minWidth: 180, maxWidth: 280 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--gold)" }}>{hudOverridePanel.title}</span>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <button
+                        type="button"
+                        className="quest-board-icon-btn"
+                        onClick={() => setUseDefaultHudOverride(true)}
+                      >
+                        默认
+                      </button>
+                      <button
+                        type="button"
+                        className="quest-board-icon-btn"
+                        onClick={() => {
+                          setDrawer("trace");
+                          void handleOpenRepoFile(hudOverridePanel.sourcePath ?? `ui/${hudOverridePanel.id}.ui.ts`);
+                        }}
+                      >
+                        源码
+                      </button>
+                    </div>
+                  </div>
+                  {renderAgentUIPanel(hudOverridePanel, "hud", { compact: true })}
+                </div>
+              ) : (
+                <>
+                  <div className="hud-location-name" data-testid="hud-location-name">
+                    {curChunk?.title ?? curRegion?.name ?? ""}
+                    {hudOverridePanel?.hasRender && (hudOverridePanel.overrideMode ?? "replace") === "replace" && useDefaultHudOverride && (
+                      <button
+                        type="button"
+                        className="quest-board-icon-btn"
+                        style={{ marginLeft: 8 }}
+                        onClick={() => setUseDefaultHudOverride(false)}
+                      >
+                        Agent HUD
+                      </button>
+                    )}
+                  </div>
 
-              <QuestTrackerCard
-                story={story}
-                dynamicQuests={combinedDynamicQuests}
-                discoveredQuestIds={discoveredQuestIds}
-                questProvenance={questProvenance}
-                chunks={chunks}
-                regions={regions}
-                departedEntityIds={departedEntityIds}
-                flags={flags}
-                playerCoord={playerCoord}
-                pinnedQuestId={pinnedQuestId}
-                onPinQuest={handlePinQuest}
-                onUntrackQuest={handleUntrackQuest}
-                compiledMechanics={compiledMechanics}
-                compiledPanels={compiledPanels}
-                onOpenJournal={(tab) => {
-                  if (tab) setJournalTab(tab);
-                  setMapExpanded(false);
-                  setDrawer("journal");
-                }}
-              />
+                  <QuestTrackerCard
+                    story={story}
+                    dynamicQuests={combinedDynamicQuests}
+                    discoveredQuestIds={discoveredQuestIds}
+                    questProvenance={questProvenance}
+                    chunks={chunks}
+                    regions={regions}
+                    departedEntityIds={departedEntityIds}
+                    flags={flags}
+                    playerCoord={playerCoord}
+                    pinnedQuestId={pinnedQuestId}
+                    onPinQuest={handlePinQuest}
+                    onUntrackQuest={handleUntrackQuest}
+                    compiledMechanics={compiledMechanics}
+                    compiledPanels={compiledPanels}
+                    renderQuestOverride={(panel, opts) =>
+                      renderAgentUIPanel(panel, "quests", { compact: opts.surface === "card", extraContext: opts })
+                    }
+                    onOpenSource={(filePath) => {
+                      setDrawer("trace");
+                      void handleOpenRepoFile(filePath);
+                    }}
+                    onOpenJournal={(tab) => {
+                      if (tab) setJournalTab(tab);
+                      setMapExpanded(false);
+                      setDrawer("journal");
+                    }}
+                  />
+
+                  {hudOverridePanel?.hasRender && hudOverridePanel.overrideMode === "augment" && (
+                    <div className="pixel-panel" data-testid="hud-agent-augment" style={{ padding: "6px 8px", marginTop: 6, maxWidth: 280 }}>
+                      {renderAgentUIPanel(hudOverridePanel, "hud", { compact: true })}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
 
@@ -2827,6 +3379,17 @@ export function App() {
                 onToggleHistory={() => setShowDialogueHistory((v) => !v)}
                 onFreeInputChange={setFreeInputText}
                 onSendFreeInput={() => void handleSendFreeDialogue()}
+                dialogueOverridePanel={dialogueOverridePanel}
+                renderDialogueOverride={
+                  dialogueOverridePanel?.hasRender
+                    ? () => renderAgentUIPanel(dialogueOverridePanel, "dialogue", { compact: false })
+                    : undefined
+                }
+                onOpenOverrideSource={(filePath) => {
+                  closeDialogue();
+                  setDrawer("trace");
+                  void handleOpenRepoFile(filePath);
+                }}
               />
             );
           })()}
@@ -2859,6 +3422,9 @@ export function App() {
                 blurActiveElement();
               }}
               onExecuteMechanicAction={handleExecuteMechanicAction}
+              renderQuestOverride={(panel, opts) =>
+                renderAgentUIPanel(panel, "quests", { compact: opts.surface === "card", extraContext: opts })
+              }
               onOpenSource={(filePath) => {
                 setDrawer("trace");
                 void handleOpenRepoFile(filePath);
@@ -2913,7 +3479,13 @@ export function App() {
                   </div>
                 )}
 
-                {renderPanelSections(pDef.sections, {
+                {pDef.hasRender && (
+                  <div style={{ marginBottom: pDef.sections.length > 0 ? 8 : 0 }}>
+                    {renderAgentUIPanel(pDef, "standalone", { compact: false })}
+                  </div>
+                )}
+
+                {pDef.sections.length > 0 && renderPanelSections(pDef.sections, {
                   panel: pDef,
                   compiledMechanics,
                   gaugeValues,
@@ -3150,15 +3722,71 @@ export function App() {
               void handleOpenRepoFile(filePath);
             }}
             onExecuteMechanicAction={handleExecuteMechanicAction}
+            renderMinimapOverride={(panel, opts) =>
+              renderAgentUIPanel(panel, "minimap", { compact: !opts.expanded, extraContext: opts })
+            }
           />
 
-          {/* C-5：左下角《奇奇怪界》式大地图即时战斗轻量 HUD（对话/大地图/STG 期间自动隐退） */}
-          {overworldCombatSnap && (
-            <CombatHud
-              character={character}
-              snapshot={overworldCombatSnap}
-              visible={!activeDialogue && !activeBattle && !mapExpanded}
-            />
+          {/* C-5：左下角《奇奇怪界》式大地图即时战斗轻量 HUD（支持 overrideSlot: "combat" 真替换/增强） */}
+          {overworldCombatSnap && !activeDialogue && !activeBattle && !mapExpanded && (
+            combatOverridePanel?.hasRender &&
+            (combatOverridePanel.overrideMode ?? "replace") === "replace" &&
+            !useDefaultCombatHud ? (
+              <div className="combat-hud" data-testid="combat-hud-agent-override">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: "var(--gold)" }}>{combatOverridePanel.title}</span>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="quest-board-icon-btn"
+                      onClick={() => setUseDefaultCombatHud(true)}
+                    >
+                      默认
+                    </button>
+                    <button
+                      type="button"
+                      className="quest-board-icon-btn"
+                      onClick={() => {
+                        setDrawer("trace");
+                        void handleOpenRepoFile(combatOverridePanel.sourcePath ?? `ui/${combatOverridePanel.id}.ui.ts`);
+                      }}
+                    >
+                      源码
+                    </button>
+                  </div>
+                </div>
+                {renderAgentUIPanel(combatOverridePanel, "combat", { compact: true })}
+              </div>
+            ) : (
+              <div>
+                <CombatHud
+                  character={character}
+                  snapshot={overworldCombatSnap}
+                  visible={true}
+                />
+                {combatOverridePanel?.hasRender &&
+                  (combatOverridePanel.overrideMode ?? "replace") === "replace" &&
+                  useDefaultCombatHud && (
+                    <button
+                      type="button"
+                      className="pixel-btn"
+                      style={{ position: "fixed", left: 12, bottom: 132, fontSize: 10, padding: "2px 6px", zIndex: 15 }}
+                      onClick={() => setUseDefaultCombatHud(false)}
+                    >
+                      🤖 Agent 战斗界面
+                    </button>
+                  )}
+                {combatOverridePanel?.hasRender && combatOverridePanel.overrideMode === "augment" && (
+                  <div
+                    className="pixel-panel"
+                    data-testid="combat-hud-agent-augment"
+                    style={{ position: "fixed", left: 12, bottom: 136, maxWidth: 260, padding: "6px 8px", zIndex: 15 }}
+                  >
+                    {renderAgentUIPanel(combatOverridePanel, "combat", { compact: true })}
+                  </div>
+                )}
+              </div>
+            )
           )}
 
           {/* C-6 / C-9：东方 Project 传统纵版 Boss STG 弹幕战全屏覆盖层 */}

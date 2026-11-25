@@ -54,7 +54,8 @@ export async function generateLiveNpcReply(opts: {
   const systemPrompt = `你是《东方幻想乡生长谭》中正在与玩家面对面交谈的角色「${opts.entity.name}」${opts.entity.title ? `（${opts.entity.title}）` : ""}。
 当前来访者是玩家操控的「${hero.name}」（${hero.title}）。
 所在位置：区块 (${opts.cx},${opts.cy})「${chunk?.title ?? chunk?.region ?? "幻想乡"}」。
-当前世界已实际生成的区块：${generatedChunksSummary || "(0,0)「博丽神社」"}（切勿编造或约玩家去尚未生成的区块坐标；若聊到远方未至区域，只可作为传闻提及并用 prioritizeRegion 触发后台预热）。
+当前世界已实际生成且可步行抵达的区块：${generatedChunksSummary || "(0,0)「博丽神社」"}。
+【严格真实性铁律】：你只能指引玩家前往上述“已实际生成”的区块或当前所在区块里的地点与人物；**绝不要催促或指引玩家立刻往尚未生成的方向/区块走**（若玩家主动问到远方未生成区域，可诚实说明前路仍笼罩在结界迷雾中尚未显形，仅填入 prioritizeRegion 通知后台优先生成，绝不让玩家现在立刻动身撞墙）。
 已知世界区域（方位：北=cy减小，南=cy增大，西=cx减小，东=cx增大）：${regionsSummary || "博丽神社周边"}。
 玩家当前状态：flags=[${opts.runtime.player.flags.join(", ") || "无"}]，持有=[${opts.runtime.player.inventory.map((i) => i.name).join("、") || "无"}]。
 你原本的台词与人设参考：
