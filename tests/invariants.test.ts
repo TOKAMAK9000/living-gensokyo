@@ -11,12 +11,21 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BIOMES } from "../shared/catalog/biomes";
-import { PREFABS } from "../shared/catalog/prefabs";
-import { createFixedShrineOriginChunk } from "../shared/world/shrineOrigin";
-import { chunkDataToSourceTS, mechanicToSourceTS, uiPanelToSourceTS } from "../shared/world/serialize";
+import { PREFABS, PREFAB_BY_ID } from "../shared/catalog/prefabs";
+import { TILE_BY_ID } from "../shared/catalog/tiles";
+import { computeQuestFlow } from "../shared/world/questFlow";
+import {
+  createFixedShrineOriginChunk,
+  createSeedStarterBundle,
+  hasAgentOriginEntities,
+  isSeedEntityId,
+} from "../shared/world/shrineOrigin";
+import { chunkDataToSourceTS, customAssetToSourceTS, encounterToSourceTS, mechanicToSourceTS, uiPanelToSourceTS } from "../shared/world/serialize";
+import { OverworldCombatEngine } from "../src/engine/overworldCombat";
+import { StgEngine } from "../src/engine/stgEngine";
 import { compileAndValidateChunk, isTilePassableInChunk, validateCustomAsset, validateEncounter, validateMechanic, validateRegions, validateStory, validateUIPanel } from "../shared/world/validator";
 import { createChunkLayout } from "../shared/world/layout";
-import { CustomAssetDef, MechanicDef, QuestStep, RegionsData, StoryData, UIPanelDef } from "../shared/world/types";
+import { ChunkData, WorldEntity, CustomAssetDef, MechanicDef, QuestStep, RegionsData, StoryData, UIPanelDef } from "../shared/world/types";
 import { entityCanFulfillQuest, relocationToQuestStep, resolveDialogueNodeIndex, resolveNextDialogueNodeIndex, resolveQuestTarget } from "../shared/world/questLink";
 import { partitionVisibleQuests, pickTrackedQuestStep } from "../src/components/QuestTracker";
 import { detectSpeakerRole } from "../src/components/DialogueBox";
@@ -116,10 +125,12 @@ export default defineChunk({
 }
 
 describe("World Invariants, Seed Scope & Zero-Fallback Gate", () => {
-  it("Fixed origin shrine chunk (0,0) has zero pre-seeded entities and passes QuickJS sandbox checks", async () => {
+  it("Fixed origin shrine chunk (0,0) keeps safe-zone seed spots (0 enemies) and passes QuickJS sandbox checks", async () => {
     const origin = createFixedShrineOriginChunk();
     expect(origin.origin).toBe("seed");
-    expect(origin.entities).toEqual([]);
+    expect(origin.entities.length).toBeGreaterThanOrEqual(4);
+    expect(origin.entities.every((e) => isSeedEntityId(e.id) && e.kind !== "enemy")).toBe(true);
+    expect(hasAgentOriginEntities(origin)).toBe(false);
 
     const ts = chunkDataToSourceTS(origin);
     const ev = await evalWorldModule("map/chunks/c_0_0.chunk.ts", ts);
@@ -127,7 +138,7 @@ describe("World Invariants, Seed Scope & Zero-Fallback Gate", () => {
     const v = compileAndValidateChunk(0, 0, ev.value, testRegions, {}, "seed");
     expect(v.diagnostics).toEqual([]);
     expect(v.data).not.toBeNull();
-    expect(v.data!.entities).toEqual([]);
+    expect(v.data!.entities.length).toBe(origin.entities.length);
   });
 
   it("Protects fixed shrine (0,0) terrain/structures while allowing Agent-added entities", async () => {
@@ -213,7 +224,7 @@ describe("World Invariants, Seed Scope & Zero-Fallback Gate", () => {
   it("Keeps minimal crash/integrity checks while allowing creative freedom (light gate)", () => {
     // 1) 纯净留白草地区块不再被死板“反超平坦”硬拦截，可以正常通过
     const flatRow = ",".repeat(16);
-    const serene = compileAndValidateChunk(1, 0, {
+    const serene = compileAndValidateChunk(0, -1, {
       biome: "plains",
       ground: new Array(16).fill(flatRow),
     }, testRegions);
@@ -317,15 +328,15 @@ export default defineChunk({
     });
     const wt = repo.checkoutWorkingTree();
     wt.write("assets/scarlet_obelisk.asset.ts", customPrefabSrc);
-    wt.write("map/chunks/c_1_0.chunk.ts", chunkUsingAssetSrc);
+    wt.write("map/chunks/c_0_-1.chunk.ts", chunkUsingAssetSrc);
 
     const chk = await checkWorkingTree(wt);
     expect(chk.ok).toBe(true);
     expect(chk.compiled.assets?.["scarlet_obelisk"]?.kind).toBe("prefab");
-    expect(chk.compiled.chunks["1,0"]?.structures[0]?.prefab).toBe("scarlet_obelisk");
+    expect(chk.compiled.chunks["0,-1"]?.structures[0]?.prefab).toBe("scarlet_obelisk");
     // 自定义 prefab 的碰撞掩码必须生效
-    expect(isTilePassableInChunk(chk.compiled.chunks["1,0"]!, 5, 5, chk.compiled.assets)).toBe(false);
-    expect(isTilePassableInChunk(chk.compiled.chunks["1,0"]!, 6, 5, chk.compiled.assets)).toBe(true);
+    expect(isTilePassableInChunk(chk.compiled.chunks["0,-1"]!, 5, 5, chk.compiled.assets)).toBe(false);
+    expect(isTilePassableInChunk(chk.compiled.chunks["0,-1"]!, 6, 5, chk.compiled.assets)).toBe(true);
 
     // 非法调色板颜色必须被拦截
     const badAsset = validateCustomAsset("assets/bad.asset.ts", {
@@ -371,7 +382,7 @@ export default defineChunk({
     const baseHead = repo.head;
 
     const wt = repo.checkoutWorkingTree();
-    wt.write("map/chunks/c_1_0.chunk.ts", makeValidEastChunkSource());
+    wt.write("map/chunks/c_0_-1.chunk.ts", makeValidEastChunkSource());
 
     const customMech: MechanicDef = {
       id: "mist_purifier",
@@ -396,7 +407,7 @@ export default defineChunk({
     const chk = await checkWorkingTree(wt);
     expect(chk.diagnostics).toEqual([]);
     expect(chk.ok).toBe(true);
-    expect(chk.compiled.chunks["1,0"]?.origin).toBe("agent");
+    expect(chk.compiled.chunks["0,-1"]?.origin).toBe("agent");
     expect(chk.compiled.mechanics?.["mist_purifier"]?.id).toBe("mist_purifier");
     expect(chk.compiled.panels?.["mist_radar"]?.id).toBe("mist_radar");
 
@@ -406,7 +417,7 @@ export default defineChunk({
 
     repo.rollback(baseHead, "revert agent bundle");
     const chkAfter = await checkWorkingTree(repo.checkoutWorkingTree(repo.head));
-    expect(chkAfter.compiled.chunks["1,0"]).toBeUndefined();
+    expect(chkAfter.compiled.chunks["0,-1"]).toBeUndefined();
     expect(chkAfter.compiled.mechanics?.["mist_purifier"]).toBeUndefined();
     expect(chkAfter.compiled.panels?.["mist_radar"]).toBeUndefined();
     expect(chkAfter.compiled.chunks["0,0"]).toBeDefined();
@@ -928,10 +939,10 @@ export default defineChunk({
     // 1) resolveQuestTarget 自动通过 completeFlag 吸附到真实在场实体（即使 story.ts 没填 targetEntityId）
     const southChunk = compileAndValidateChunk(
       0,
-      1,
+      2,
       {
         biome: "plains",
-        title: "神社南参道",
+        title: "神社南参道外段",
         ground: new Array(16).fill(",,,,,,,,,,,,,,,,") ,
         entities: [
           {
@@ -979,14 +990,14 @@ export default defineChunk({
       title: "逆风而上的樱花瓣",
       description: "去南参道看看",
       targetRegion: "shrine_path",
-      targetChunk: [0, 1],
+      targetChunk: [0, 2],
       targetName: "神社南参道",
       completeFlag: "flag_entered_shrine_path",
       hint: "往南走",
     };
     const resolved = resolveQuestTarget(
       questWithoutEntityId,
-      { "0,1": southChunk.data! },
+      { "0,2": southChunk.data! },
       regions,
       {},
     );
@@ -1236,8 +1247,18 @@ export default defineChunk({
         title: "方向测试",
         premise: "测试",
         adaptation: ["测试"],
-        chapters: [{ id: "ch0", title: "序", regions: ["human_village"], summary: "s", objectives: ["o"], minutes: 5 }],
-        questChain: [{
+        chapters: [
+          { id: "ch0", title: "序", regions: ["human_village"], summary: "s", objectives: ["o"], minutes: 5 },
+          { id: "ch1", title: "破", regions: ["human_village"], summary: "s", objectives: ["o"], minutes: 5 },
+          { id: "ch2", title: "急", regions: ["human_village"], summary: "s", objectives: ["o"], minutes: 5 },
+        ],
+        questChain: [
+          ...[0, 0, 1, 1, 2, 2].map((ci, i) => ({
+            id: "m" + i, chapterIndex: ci, track: "main", title: "主线" + i, description: "d",
+            targetRegion: "human_village", targetChunk: [0, -2 - i], targetName: "t", completeFlag: "flag_m" + i,
+            autoCompleteOnEnter: true, hint: "向北",
+          })),
+          {
           id: "q_v",
           chapterIndex: 0,
           track: "side",
@@ -1390,11 +1411,11 @@ export default defineChunk({
 
     // 6) 跨区块人物分身拦截 & getPendingArrivalsForChunk 精确匹配目标区块
     const wtClone = repo.checkoutWorkingTree();
-    wtClone.write("map/chunks/c_1_0.chunk.ts", `
+    wtClone.write("map/chunks/c_1_-1.chunk.ts", `
       import { defineChunk } from "../../sdk";
       export default defineChunk({
         biome: "forest",
-        title: "东林",
+        title: "西林",
         ground: Array(16).fill(",,,,,,,,,,,,,,,="),
         entities: [{
           id: "ent_marisa_1", actorId: "marisa", kind: "npc", name: "雾雨魔理沙",
@@ -1686,8 +1707,8 @@ export default defineChunk({
   it("A-2: supports DialogueNode-level setFlag/giveItem/addClue/effects and matches them in entityCanFulfillQuest", () => {
     const origin = createFixedShrineOriginChunk();
     const res = compileAndValidateChunk(
-      1,
       0,
+      -1,
       {
         biome: "forest",
         title: "林间小路",
@@ -1729,13 +1750,13 @@ export default defineChunk({
       chapterIndex: 0,
       title: "寻访妖精",
       description: "打听红雾结晶",
-      targetChunk: [1, 0],
+      targetChunk: [0, -1],
       targetName: "线索妖精",
       completeFlag: "flag_node_clue_done",
-      hint: "向东",
+      hint: "向北",
     };
     expect(entityCanFulfillQuest(ent, q)).toBe(true);
-    const resolved = resolveQuestTarget(q, { "0,0": origin, "1,0": res.data! }, testRegions, {});
+    const resolved = resolveQuestTarget(q, { "0,0": origin, "0,-1": res.data! }, testRegions, {});
     expect(resolved.resolvedBy).toBe("complete_flag");
     expect(resolved.entity?.id).toBe("ent_node_clue");
   });
@@ -1775,6 +1796,7 @@ export default defineChunk({
               targetChunk: [0, 1],
               targetName: "宵暗林道",
               completeFlag: "flag_south_checked",
+              autoCompleteOnEnter: true,
               hint: "向南穿过鸟居",
             },
             {
@@ -1851,9 +1873,10 @@ export default defineChunk({
     expect(blockedChk.diagnostics.some((d) => d.severity === "error" && d.message.includes("activate_quest") && d.message.includes("探查雾之湖"))).toBe(true);
     expect(blockedChk.diagnostics.some((d) => d.severity === "error" && d.message.includes("activate_quest") && d.message.includes("湖畔异变传闻"))).toBe(true);
 
-    // 2) 当首站邻块 (0,1) 真实生成且可步行抵达后，指向 (0,1) 的 move_npc / questId / inline activate_quest 全部放行！
+    // 2) 当首站邻块 (0,1) 真实存在且可步行抵达后，指向 (0,1) 的 move_npc / questId / inline activate_quest 全部放行！
+    const starterBundle = createSeedStarterBundle();
     const wtSouthOk = repo.checkoutWorkingTree();
-    wtSouthOk.write("map/chunks/c_0_1.chunk.ts", chunkDataToSourceTS({ ...origin, cx: 0, cy: 1, title: "宵暗林道", structures: [], entities: [] }));
+    wtSouthOk.write("map/chunks/c_0_1.chunk.ts", chunkDataToSourceTS(starterBundle.chunks["0,1"]));
     wtSouthOk.write(
       "map/chunks/c_0_0.chunk.ts",
       chunkDataToSourceTS({
@@ -1889,7 +1912,7 @@ export default defineChunk({
         ],
       }),
     );
-    const southOkChk = await checkWorkingTree(wtSouthOk);
+    const southOkChk = await checkWorkingTree(wtSouthOk, ["map/chunks/c_0_1.chunk.ts", "map/chunks/c_0_0.chunk.ts"]);
     expect(southOkChk.ok).toBe(true);
 
     // 3) wireDialogueForAgent 同样严禁指向未生成区块的 npcGoesTo（即便只填 targetRegion），但允许 prioritizeDestination 静默预热
@@ -1947,16 +1970,17 @@ export default defineChunk({
     );
     expect(wireSilentPrefetch.ok).toBe(true);
 
-    // 4) pickBootstrapAdjacentChunk 永远精准挑出距 (0,0) 仅 1 格的首站邻块，且对话优先级高于玩家随机面朝方向！
-    expect(pickBootstrapAdjacentChunk(southOkChk.compiled)).toEqual([0, 1]);
-
-    const rtPrio = new WorldRuntimeState("reimu");
-    // 玩家在 (0,0) 仅仅往西转了个身（dir="left"），但 (0,0) 的对话里指向正南 (0,1)
-    rtPrio.updatePlayerSnapshot({ position: { cx: 0, cy: 0, tx: 6, ty: 8, lx: 6, ly: 8, dir: "left" } });
+    // 4) pickBootstrapAdjacentChunk 在仅有 (0,0) 时精准挑出距 (0,0) 仅 1 格的首站邻块 [0,1]，在 (0,1) 已存在时顺延至未生成前沿 [0,2]！
     const compiledOnlyOrigin: CompiledWorld = {
       ...southOkChk.compiled,
       chunks: { "0,0": southOkChk.compiled.chunks["0,0"] },
     };
+    expect(pickBootstrapAdjacentChunk(compiledOnlyOrigin)).toEqual([0, 1]);
+    expect(pickBootstrapAdjacentChunk(southOkChk.compiled)).toEqual([0, 2]);
+
+    const rtPrio = new WorldRuntimeState("reimu");
+    // 玩家在 (0,0) 仅仅往西转了个身（dir="left"），但 (0,0) 的对话里指向正南 (0,1)
+    rtPrio.updatePlayerSnapshot({ position: { cx: 0, cy: 0, tx: 6, ty: 8, lx: 6, ly: 8, dir: "left" } });
     rtPrio.seedPrioritiesFromCompiled(compiledOnlyOrigin);
     const picked = rtPrio.pickNextPriorityChunks(compiledOnlyOrigin, new Set(), 2);
     expect(picked.length).toBeGreaterThan(0);
@@ -2165,6 +2189,7 @@ export default defineChunk({
         id: "rumia_night",
         bossName: "露米娅",
         bossTitle: "宵暗的妖怪",
+        bossTier: "minor",
         arenaTheme: "night_forest",
         victoryFlag: "flag_rumia_stg_victory",
         onVictoryBanner: "暗符散去，宵暗的妖怪落败！",
@@ -2177,14 +2202,50 @@ export default defineChunk({
             patterns: [{ type: "aimed", count: 5, intervalMs: 900, speed: 150, color: "#ff5a7a" }],
           },
           {
+            name: "月符「月光」",
+            isSpellCard: true,
+            hp: 560,
+            durationSec: 36,
+            moveStyle: "figure8",
+            patterns: [
+              { type: "ring", count: 16, intervalMs: 1100, speed: 120, color: "#a855f7", angularVelocity: 0.35 },
+              { type: "aimed", count: 5, intervalMs: 950, speed: 155, color: "#f43f5e", burstCount: 2, burstGapMs: 120 },
+            ],
+          },
+          {
+            name: "夜符「夜雀之影」",
+            isSpellCard: true,
+            hp: 620,
+            durationSec: 38,
+            moveStyle: "orbit",
+            satellites: { count: 4, orbitRadius: 64, orbitSpeed: 1.4, color: "#c084fc" },
+            patterns: [
+              { type: "orbit_satellites", count: 3, intervalMs: 900, speed: 130, aimAtPlayer: true, color: "#c084fc" },
+              { type: "flower", count: 24, petals: 5, intervalMs: 1300, speed: 110, color: "#f472b6" },
+            ],
+          },
+          {
             name: "暗符「境界线」",
             isSpellCard: true,
             hp: 650,
             durationSec: 40,
             moveStyle: "figure8",
             patterns: [
-              { type: "ring", count: 16, intervalMs: 1100, speed: 120, color: "#a855f7" },
+              { type: "curve_laser", count: 2, intervalMs: 1500, speed: 140, angularVelocity: 0.9, doubleHelix: true, color: "#a855f7" },
               { type: "spiral", count: 8, intervalMs: 260, speed: 140, spinSpeed: 1.8, color: "#f43f5e" },
+            ],
+          },
+          {
+            name: "宵暗「暗夜吞噬」",
+            isSpellCard: true,
+            hp: 700,
+            durationSec: 45,
+            moveStyle: "waypoints",
+            waypoints: [[0.25, 0.35], [0.75, 0.35], [0.5, 0.25]],
+            enrageBelowHpRatio: 0.4,
+            patterns: [
+              { type: "polygon", sides: 5, count: 20, intervalMs: 1200, speed: 118, color: "#e879f9" },
+              { type: "ring", count: 12, intervalMs: 1400, speed: 130, bounceCount: 1, postBounceColor: "#ffd166", color: "#8b5cf6" },
             ],
           },
         ],
@@ -2258,7 +2319,8 @@ export default defineChunk({
     const chk = await checkWorkingTree(wt);
     expect(chk.ok).toBe(true);
     expect(chk.compiled.encounters?.rumia_night?.bossName).toBe("露米娅");
-    expect(chk.compiled.encounters?.rumia_night?.phases.length).toBe(2);
+    expect(chk.compiled.encounters?.rumia_night?.phases.length).toBe(5);
+    expect(chk.compiled.encounters?.rumia_night?.bossTier).toBe("minor");
     const ch = chk.compiled.chunks["0,-1"];
     expect(ch?.entities.find((e) => e.id === "enemy_fairy_01")?.combat?.pattern).toBe("spread");
     expect(ch?.entities.find((e) => e.id === "boss_rumia")?.encounterId).toBe("rumia_night");
@@ -2269,6 +2331,74 @@ export default defineChunk({
     const badEnc = validateEncounter("encounters/bad.encounter.ts", { id: "bad", bossName: "X", victoryFlag: "f", phases: [] });
     expect(badEnc.data).toBeNull();
     expect(badEnc.diagnostics.some((d) => d.severity === "error")).toBe(true);
+  });
+
+  it("enforces BossTier escalating spell card minimums (minor>=4, stage>=5, major>=6, final>=8), duration/HP/complexity hard gates, and inline start_battle validation", () => {
+    const makeSpell = (idx: number, type: "ring" | "spiral" | "flower" | "curve_laser" | "polygon" | "aimed" = idx % 2 === 0 ? "flower" : "curve_laser") => ({
+      name: `符卡「第${idx + 1}式」`,
+      isSpellCard: true,
+      hp: 560,
+      durationSec: 36,
+      patterns: [
+        { type, count: 10, intervalMs: 900, speed: 120, color: "#c084fc" },
+        { type: "aimed" as const, count: 5, intervalMs: 1100, speed: 145, color: "#ff5c8a" },
+      ],
+    });
+    const makeEnc = (tier: "minor" | "stage" | "major" | "final" | undefined, spellCount: number) => ({
+      id: `enc_${tier ?? "default"}_${spellCount}`,
+      bossName: "测试头目",
+      ...(tier ? { bossTier: tier } : {}),
+      victoryFlag: "flag_test_ok",
+      phases: Array.from({ length: spellCount }, (_, i) => makeSpell(i)),
+    });
+
+    // 1) 各等级硬校验底线：少 1 张必拒，达标必过
+    expect(validateEncounter("encounters/t.ts", makeEnc(undefined, 3)).data).toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc(undefined, 4)).data).not.toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("minor", 3)).data).toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("minor", 4)).data).not.toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("stage", 4)).data).toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("stage", 5)).data).not.toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("major", 5)).data).toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("major", 6)).data).not.toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("final", 7)).data).toBeNull();
+    expect(validateEncounter("encounters/t.ts", makeEnc("final", 8)).data).not.toBeNull();
+
+    // 2) 拒绝重复符卡名、过短时长、过低血量（但允许耐久符卡 survival: true）
+    const dupName = makeEnc("minor", 4);
+    dupName.phases[1].name = dupName.phases[0].name;
+    expect(validateEncounter("encounters/dup.ts", dupName).data).toBeNull();
+
+    const shortDur = makeEnc("minor", 4);
+    shortDur.phases[0].durationSec = 12;
+    expect(validateEncounter("encounters/short.ts", shortDur).data).toBeNull();
+
+    const lowHp = makeEnc("minor", 4);
+    lowHp.phases[0].hp = 180;
+    expect(validateEncounter("encounters/lowhp.ts", lowHp).data).toBeNull();
+
+    const survivalValid = makeEnc("minor", 4);
+    (survivalValid.phases[3] as Record<string, unknown>).survival = true;
+    survivalValid.phases[3].hp = 100;
+    expect(validateEncounter("encounters/surv.ts", survivalValid).data).not.toBeNull();
+
+    // 3) 拒绝全程单一弹幕原语的敷衍编排
+    const monotone = {
+      id: "enc_mono",
+      bossName: "敷衍怪",
+      bossTier: "minor" as const,
+      victoryFlag: "flag_mono",
+      phases: Array.from({ length: 4 }, (_, i) => ({
+        name: `单调「${i + 1}」`,
+        isSpellCard: true,
+        hp: 500,
+        durationSec: 35,
+        patterns: [{ type: "ring" as const, count: 12, intervalMs: 1000, speed: 110 }],
+      })),
+    };
+    const monoRes = validateEncounter("encounters/mono.ts", monotone);
+    expect(monoRes.data).toBeNull();
+    expect(monoRes.diagnostics.some((d) => d.message.includes("过于单一") || d.message.includes("复杂度不足"))).toBe(true);
   });
 
   it("R2-1, R2-3 & R2-4: strips static discoveredVia from story.questChain, enforces Director init gate + agentsPaused abort, and rejects empty encounter patterns", () => {
@@ -2563,5 +2693,321 @@ export default defineChunk({
       else process.env.DEEPSEEK_API_KEY = prevKey;
       fs.rmSync(campaignDir, { recursive: true, force: true });
     }
+  });
+
+  it("Validates the symmetric T-shaped shrine starter bundle (chunks, sprites, overworld enemies + elite, 4-spell STG trial, healPlayer & director opening compat)", async () => {
+    const starter = createSeedStarterBundle();
+    expect(Object.keys(starter.chunks).sort()).toEqual(["-1,0", "0,0", "0,1", "1,0"]);
+    expect(Object.keys(starter.assets).length).toBeGreaterThanOrEqual(4);
+    expect(Object.keys(starter.encounters)).toEqual(["seed_shrine_barrier_trial"]);
+
+    // 1) 全套起始片区序列化为 .ts 后通过 QuickJS 沙箱与 checkWorkingTree 完整校验（0 error）
+    const files: Record<string, string> = {};
+    for (const ch of Object.values(starter.chunks)) {
+      files[`map/chunks/c_${ch.cx}_${ch.cy}.chunk.ts`] = chunkDataToSourceTS(ch);
+    }
+    for (const asset of Object.values(starter.assets)) {
+      files[`assets/${asset.id}.asset.ts`] = customAssetToSourceTS(asset);
+    }
+    for (const enc of Object.values(starter.encounters)) {
+      files[`encounters/${enc.id}.encounter.ts`] = encounterToSourceTS(enc);
+    }
+    const repo = new WorldRepo(files, "seed starter bundle");
+    const chk = await checkWorkingTree(repo.checkoutWorkingTree());
+    expect(chk.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(chk.ok).toBe(true);
+    expect(Object.keys(chk.compiled.chunks).sort()).toEqual(["-1,0", "0,0", "0,1", "1,0"]);
+    expect(chk.compiled.encounters?.["seed_shrine_barrier_trial"]).toBeDefined();
+
+    // 2) (0,0) 为安全区 0 敌对怪；南参道与两翼共 8 只大地图敌人（含 1 只精英毛玉大王），覆盖全部 5 种弹幕习性
+    expect(starter.chunks["0,0"].entities.some((e) => e.kind === "enemy")).toBe(false);
+    const combat = new OverworldCombatEngine();
+    const chunkMap = new Map(Object.entries(starter.chunks));
+    combat.syncEnemiesFromChunks(chunkMap, {}, () => true, 1000);
+    expect(combat.enemies.size).toBe(8);
+    const patterns = new Set([...combat.enemies.values()].map((e) => e.pattern));
+    expect(patterns.size).toBe(5);
+    const king = combat.enemies.get("seed_kedama_king")!;
+    expect(king.elite).toBe(true);
+    expect(king.scale).toBe(2);
+    expect(king.patterns.length).toBe(4);
+
+    // 3) healPlayer 正确恢复体力与灵力并产生治愈粒子
+    combat.hp = 40;
+    combat.spirit = 15;
+    combat.healPlayer(2000);
+    expect(combat.hp).toBe(combat.maxHp);
+    expect(combat.spirit).toBeGreaterThanOrEqual(60);
+    expect(combat.particles.length).toBeGreaterThan(0);
+
+    // 4) 开场结界试炼 STG 通过硬校验（>= 4 符卡）且可在 StgEngine 中驱动全部 6 阶段
+    const trial = starter.encounters["seed_shrine_barrier_trial"];
+    const encCheck = validateEncounter("encounters/seed_shrine_barrier_trial.encounter.ts", trial, "seed");
+    expect(encCheck.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(trial.phases.filter((p) => p.isSpellCard).length).toBeGreaterThanOrEqual(4);
+    const stg = new StgEngine(trial, "reimu");
+    for (let p = 0; p < trial.phases.length; p++) {
+      for (let f = 0; f < 50; f++) stg.update(0.05);
+      expect(stg.bullets.length + stg.lasers.length + stg.curveLasers.length).toBeGreaterThan(0);
+      stg.bossHp = 0;
+      stg.update(0.05);
+    }
+    expect(stg.status).toBe("victory");
+
+    // 5) 起始片区 (0,1) 与 (1,0) 地形同样受保护，且开局未落盘 Agent NPC 时 isDirectorInitReady 为 false
+    const tamperedEast = { ...starter.chunks["1,0"], ground: [...starter.chunks["1,0"].ground] };
+    tamperedEast.ground[0] = "sand";
+    const evTampered = await evalWorldModule("map/chunks/c_1_0.chunk.ts", chunkDataToSourceTS(tamperedEast));
+    const resTampered = compileAndValidateChunk(1, 0, evTampered.value, testRegions, {}, "agent");
+    expect(resTampered.data).toBeNull();
+    expect(resTampered.diagnostics.some((d) => d.message.includes("不可改写"))).toBe(true);
+
+    expect(isDirectorInitReady({ regions: testRegions, story: null, chunks: starter.chunks }, false)).toBe(false);
+    expect(hasAgentOriginEntities(starter.chunks["0,0"])).toBe(false);
+  });
+});
+
+describe("Starter symmetry, quest flow & main-line gates", () => {
+  it("keeps the starter zone mirror-symmetric (origin & south self-symmetric, west wing mirrors east wing)", () => {
+    const b = createSeedStarterBundle();
+    const at = (ch: ChunkData, x: number, y: number) => ch.ground[y * 16 + x];
+    const ov = (ch: ChunkData, x: number, y: number) => ch.overlay[y * 16 + x];
+    const silhouette = (id: string | null) => (id ? (TILE_BY_ID[id]?.tall ? "tall" : id.startsWith("flowers") ? "flowers" : id) : null);
+    for (const key of ["0,0", "0,1"]) {
+      const ch = b.chunks[key];
+      for (let y = 0; y < 16; y++) {
+        for (let x = 0; x < 8; x++) {
+          expect(at(ch, x, y)).toBe(at(ch, 15 - x, y));
+          expect(silhouette(ov(ch, x, y))).toBe(silhouette(ov(ch, 15 - x, y)));
+        }
+      }
+    }
+    const east = b.chunks["1,0"];
+    const west = b.chunks["-1,0"];
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const e = at(east, x, y);
+        const w = at(west, 15 - x, y);
+        expect(w === e || (e === "grass_sakura" && w === "meadow")).toBe(true);
+        expect(silhouette(ov(east, x, y)) === null).toBe(silhouette(ov(west, 15 - x, y)) === null);
+      }
+    }
+    const footprint = (ch: ChunkData) =>
+      ch.structures.map((s) => `${s.x + (PREFAB_BY_ID[s.prefab]?.w ?? 1)}`).sort().join(",");
+    expect(west.structures.map((s) => 16 - s.x).sort().join(",")).toBe(footprint(east));
+  });
+
+  it("auto-continues the prologue and the Agent main line, and points to quest givers", () => {
+    const chunks = createSeedStarterBundle().chunks;
+    const story = {
+      gameId: "th06", title: "t", premise: "p", adaptation: [],
+      chapters: [0, 1, 2].map((i) => ({ id: `c${i}`, title: `章${i}`, regions: [], summary: "", objectives: [], minutes: 5 })),
+      questChain: [0, 0, 1, 1, 2, 2].map((ci, i) => ({
+        id: `m${i}`, chapterIndex: ci, track: "main" as const, title: `主线${i}`, description: "", targetChunk: [0, -1 - i] as [number, number],
+        targetName: "x", completeFlag: `f${i}`, hint: "",
+      })),
+    };
+    const vis = () => true;
+    // 开局：序章第一步显现；开场人物未就位时不抢先显现主线
+    let flow = computeQuestFlow({ story, flags: {}, discovered: new Set(), chunks, isEntityVisible: vis, openingReady: false });
+    expect(flow.autoDiscover).toEqual(["seed_prologue_omikuji"]);
+    // 摇签后续接晨课二
+    flow = computeQuestFlow({ story, flags: { seed_drew_omikuji: true }, discovered: new Set(["seed_prologue_omikuji"]), chunks, isEntityVisible: vis, openingReady: false });
+    expect(flow.autoDiscover).toEqual(["seed_prologue_south"]);
+    // 开场就位且无人发放第一步主线 → 直接显现
+    flow = computeQuestFlow({ story, flags: {}, discovered: new Set(["seed_prologue_omikuji"]), chunks, isEntityVisible: vis, openingReady: true });
+    expect(flow.autoDiscover).toContain("m0");
+    // 有 NPC 发放第一步主线 → 生成「与 TA 交谈」指引而不是直接显现
+    const giver: WorldEntity = {
+      id: "npc_giver", kind: "npc" as const, name: "魔理沙", x: 6, y: 9, marker: "!",
+      appearance: { hair: "#fff", outfit: "#000", accent: "#fff", hat: "witch" as const },
+      dialogue: [{ speaker: "魔理沙", text: "走吧", effects: [{ type: "activate_quest", questId: "m0" }] }],
+    };
+    const withGiver: Record<string, ChunkData> = { ...chunks, "0,0": { ...chunks["0,0"], entities: [...chunks["0,0"].entities, giver] } };
+    flow = computeQuestFlow({ story, flags: {}, discovered: new Set(), chunks: withGiver, isEntityVisible: vis, openingReady: true });
+    expect(flow.autoDiscover).not.toContain("m0");
+    expect(flow.guideSteps[0]?.targetEntityId).toBe("npc_giver");
+    expect(flow.guideSteps[0]?.track).toBe("main");
+    // 主线第 1 步完成后，第 2 步（无人发放）立即续接
+    flow = computeQuestFlow({ story, flags: { f0: true }, discovered: new Set(["m0"]), chunks, isEntityVisible: vis, openingReady: true });
+    expect(flow.autoDiscover).toContain("m1");
+    expect(flow.mainDone).toBe(1);
+    expect(flow.chapterIndex).toBe(0);
+    flow = computeQuestFlow({ story, flags: { f0: true, f1: true }, discovered: new Set(["m0", "m1"]), chunks, isEntityVisible: vis, openingReady: true });
+    expect(flow.chapterIndex).toBe(1);
+  });
+
+  it("hard-gates a thin main line and a main-step target chunk that cannot complete the step", async () => {
+    const thin = validateStory({
+      gameId: "th06", title: "t", premise: "p", adaptation: [],
+      chapters: [{ id: "c0", title: "一", regions: [], summary: "", objectives: [], minutes: 5 }],
+      questChain: [{ id: "a", chapterIndex: 0, track: "main", title: "a", description: "", targetChunk: [0, -1], targetName: "x", completeFlag: "fa", hint: "" }],
+    }, "agent", null);
+    expect(thin.diagnostics.some((d) => d.severity === "error" && d.message.includes("至少需要 3 章"))).toBe(true);
+    expect(thin.diagnostics.some((d) => d.severity === "error" && d.message.includes("至少 2 步"))).toBe(true);
+    expect(thin.data).not.toBeNull();
+
+    const b = createSeedStarterBundle();
+    const files: Record<string, string> = {};
+    for (const ch of Object.values(b.chunks)) files[`map/chunks/c_${ch.cx}_${ch.cy}.chunk.ts`] = chunkDataToSourceTS(ch);
+    files["bible/story.ts"] = `import { defineStory } from "../sdk";
+export default defineStory({
+  gameId: "th06", title: "t", premise: "p", adaptation: [],
+  chapters: [0, 1, 2].map((i) => ({ id: "c" + i, title: "章" + i, regions: [], summary: "", objectives: [], minutes: 5 })),
+  questChain: [0, 0, 1, 1, 2, 2].map((ci, i) => ({
+    id: "m" + i, chapterIndex: ci, track: "main", title: "主线" + i, description: "", targetChunk: [0, -1 - i],
+    targetName: "x", completeFlag: "flag_main_" + i, hint: "",
+  })),
+});`;
+    const repo = new WorldRepo(files, "gate test");
+    const wt = repo.checkoutWorkingTree();
+    wt.write("map/chunks/c_0_-1.chunk.ts", makeValidEastChunkSource());
+    const chk = await checkWorkingTree(wt, ["map/chunks/c_0_-1.chunk.ts"]);
+    expect(chk.ok).toBe(false);
+    expect(chk.diagnostics.some((d) => d.severity === "error" && d.message.includes("flag_main_0"))).toBe(true);
+  });
+
+  it("exempts unpopulated seed starter chunk (0,0) during Phase 1 story check, then enforces Gate 5.8 once c_0_0 is populated", async () => {
+    const b = createSeedStarterBundle();
+    const files: Record<string, string> = {};
+    for (const ch of Object.values(b.chunks)) files[`map/chunks/c_${ch.cx}_${ch.cy}.chunk.ts`] = chunkDataToSourceTS(ch);
+    for (const a of Object.values(b.assets)) files[`assets/${a.id}.asset.ts`] = customAssetToSourceTS(a);
+    for (const enc of Object.values(b.encounters)) files[`encounters/${enc.id}.encounter.ts`] = encounterToSourceTS(enc);
+
+    const repo = new WorldRepo(files, "init starter");
+    const initChk = await checkWorkingTree(repo.checkoutWorkingTree());
+    expect(initChk.ok).toBe(true);
+
+    // Phase 1 (plan_world): 仅写 map/regions.ts + bible/story.ts，其中主线第 1 步指向尚未写入开场 NPC 的起始神社 (0,0)
+    const wtPhase1 = repo.checkoutWorkingTree();
+    wtPhase1.write(
+      "map/regions.ts",
+      `import { defineRegions } from "../sdk";
+export default defineRegions({
+  start: { chunk: [0, 0], tile: [7, 9] },
+  bounds: { minX: -5, minY: -5, maxX: 5, maxY: 5 },
+  regions: [
+    { id: "hakurei_shrine", name: "博丽神社", biome: "shrine_grounds", center: [0, 0], radius: 1.2, description: "起始" },
+    { id: "misty_lake", name: "雾之湖", biome: "lake", center: [0, -2], radius: 1.5, description: "北侧湖畔" },
+  ],
+});`,
+    );
+    wtPhase1.write(
+      "bible/story.ts",
+      `import { defineStory } from "../sdk";
+export default defineStory({
+  gameId: "th06",
+  title: "红雾异变",
+  premise: "测试",
+  adaptation: ["测试"],
+  chapters: [0, 1, 2].map((i) => ({ id: "c" + i, title: "章" + i, regions: ["hakurei_shrine", "misty_lake"], summary: "s", objectives: ["o"], minutes: 5 })),
+  questChain: [
+    { id: "m0", chapterIndex: 0, track: "main", title: "境内听闻异变", description: "与魔理沙交谈", targetRegion: "hakurei_shrine", targetChunk: [0, 0], targetName: "魔理沙", completeFlag: "flag_opening_talk_done", hint: "在境内交谈" },
+    { id: "m1", chapterIndex: 0, track: "main", title: "北上调查", description: "前往雾之湖", targetRegion: "misty_lake", targetChunk: [0, -1], targetName: "路口", completeFlag: "flag_north_path", autoCompleteOnEnter: true, hint: "向北" },
+    { id: "m2", chapterIndex: 1, track: "main", title: "二章一", description: "d", targetRegion: "misty_lake", targetChunk: [0, -2], targetName: "t", completeFlag: "flag_m2", autoCompleteOnEnter: true, hint: "向北" },
+    { id: "m3", chapterIndex: 1, track: "main", title: "二章二", description: "d", targetRegion: "misty_lake", targetChunk: [0, -3], targetName: "t", completeFlag: "flag_m3", autoCompleteOnEnter: true, hint: "向北" },
+    { id: "m4", chapterIndex: 2, track: "main", title: "三章一", description: "d", targetRegion: "misty_lake", targetChunk: [0, -4], targetName: "t", completeFlag: "flag_m4", autoCompleteOnEnter: true, hint: "向北" },
+    { id: "m5", chapterIndex: 2, track: "main", title: "三章二", description: "d", targetRegion: "misty_lake", targetChunk: [0, -5], targetName: "t", completeFlag: "flag_m5", autoCompleteOnEnter: true, hint: "向北" },
+  ],
+});`,
+    );
+    const phase1Chk = await checkWorkingTree(wtPhase1, ["map/regions.ts", "bible/story.ts"], initChk.compiled);
+    expect(phase1Chk.ok).toBe(true);
+
+    repo.commitWorkingTree(wtPhase1, "phase1", "director");
+
+    // Phase 3 (populate_origin): 写入 c_0_0.chunk.ts，新增了 Agent NPC 却漏设 flag_opening_talk_done -> 必须被 Gate 5.8 拦截
+    const wtPhase3 = repo.checkoutWorkingTree();
+    const originWithNpc: ChunkData = {
+      ...createFixedShrineOriginChunk(),
+      entities: [
+        ...createFixedShrineOriginChunk().entities,
+        {
+          id: "npc_marisa_opening",
+          kind: "npc",
+          actorId: "marisa",
+          name: "雾雨魔理沙",
+          x: 6,
+          y: 9,
+          marker: "!",
+          appearance: { hair: "#f6d365", outfit: "#2b2d42", accent: "#ffffff", hat: "witch" },
+          dialogue: [{ id: "d0", speaker: "雾雨魔理沙", text: "今天天气真不错。" }],
+        },
+      ],
+    };
+    wtPhase3.write("map/chunks/c_0_0.chunk.ts", chunkDataToSourceTS(originWithNpc));
+    const phase3Fail = await checkWorkingTree(wtPhase3, ["map/chunks/c_0_0.chunk.ts"], phase1Chk.compiled);
+    expect(phase3Fail.ok).toBe(false);
+    expect(
+      phase3Fail.diagnostics.some(
+        (d) => d.severity === "error" && d.file === "map/chunks/c_0_0.chunk.ts" && d.message.includes("flag_opening_talk_done"),
+      ),
+    ).toBe(true);
+  });
+
+  it("targeted checkWorkingTree on a chunk sees newly touched encounters/*.encounter.ts for Gate 5.8", async () => {
+    const b = createSeedStarterBundle();
+    const files: Record<string, string> = {};
+    for (const ch of Object.values(b.chunks)) files[`map/chunks/c_${ch.cx}_${ch.cy}.chunk.ts`] = chunkDataToSourceTS(ch);
+    for (const a of Object.values(b.assets)) files[`assets/${a.id}.asset.ts`] = customAssetToSourceTS(a);
+    for (const enc of Object.values(b.encounters)) files[`encounters/${enc.id}.encounter.ts`] = encounterToSourceTS(enc);
+    files["bible/story.ts"] = `import { defineStory } from "../sdk";
+export default defineStory({
+  gameId: "th06",
+  title: "红雾异变",
+  premise: "测试",
+  adaptation: ["测试"],
+  chapters: [0, 1, 2].map((i) => ({ id: "c" + i, title: "章" + i, regions: [], summary: "s", objectives: ["o"], minutes: 5 })),
+  questChain: [
+    { id: "m0", chapterIndex: 0, track: "main", title: "击败北路妖精首领", description: "击败妖精首领", targetChunk: [0, -1], targetName: "林间首领", completeFlag: "flag_north_boss_cleared", hint: "向北" },
+    ...[1, 2, 3, 4, 5].map((i) => ({
+      id: "m" + i, chapterIndex: Math.floor(i / 2), track: "main", title: "主线" + i, description: "d",
+      targetChunk: [0, -1 - i], targetName: "t", completeFlag: "flag_m" + i, autoCompleteOnEnter: true, hint: "向北",
+    })),
+  ],
+});`;
+
+    const repo = new WorldRepo(files, "init with story");
+    const initChk = await checkWorkingTree(repo.checkoutWorkingTree());
+    expect(initChk.ok).toBe(true);
+
+    const wt = repo.checkoutWorkingTree();
+    const northBossEnc = {
+      ...Object.values(b.encounters)[0],
+      id: "enc_north_boss",
+      bossName: "露米娅",
+      bossTitle: "宵暗的妖怪",
+      victoryFlag: "flag_north_boss_cleared",
+      origin: "agent" as const,
+    };
+    wt.write("encounters/north_boss.encounter.ts", encounterToSourceTS(northBossEnc));
+    wt.write(
+      "map/chunks/c_0_-1.chunk.ts",
+      `import { defineChunk } from "../../sdk";
+export default defineChunk({
+  biome: "forest",
+  title: "神社北侧林道",
+  ground: Array(16).fill(",,,,,,,==,,,,,,,"),
+  entities: [
+    {
+      id: "boss_rumia_north",
+      kind: "boss",
+      actorId: "rumia",
+      name: "露米娅",
+      x: 7,
+      y: 7,
+      marker: "!",
+      appearance: { hair: "#f6d365", outfit: "#1d1e2c", accent: "#e63946", hat: "ribbon" },
+      encounterId: "enc_north_boss",
+      dialogue: [{ id: "d0", speaker: "露米娅", text: "要过去了哟？", startEncounter: "enc_north_boss" }],
+    },
+  ],
+});`,
+    );
+
+    // 仅指定校验 c_0_-1.chunk.ts 时，Step 4.5 也必须编译 wt.touched 里的 encounters/north_boss.encounter.ts，使 Gate 5.8 viaEncounter 通过
+    const chk = await checkWorkingTree(wt, ["map/chunks/c_0_-1.chunk.ts"], initChk.compiled);
+    expect(chk.ok).toBe(true);
+    expect(chk.compiled.encounters?.["enc_north_boss"]?.victoryFlag).toBe("flag_north_boss_cleared");
   });
 });

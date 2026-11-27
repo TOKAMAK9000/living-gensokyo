@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   UNTRACKED_QUEST_ID,
   applyQuestProvenance,
+  computeFrontierGuidePoint,
   dedupeOverlappingRendezvousQuests,
   formatQuestCategoryLabel,
   isRendezvousQuest,
@@ -1010,5 +1011,93 @@ describe("Issue #6：AgentUITreeView 与 Canvas2D 安全渲染（AC-6.5 / AC-6.6
     expect(calls).toContain("fillText:博丽神社");
     expect(calls).toContain("fillRect:0,0,2,2");
     expect(calls).toContain("fillRect:2,2,2,2");
+  });
+});
+
+describe("前沿未加载区块引导点计算（computeFrontierGuidePoint）", () => {
+  it("空区块集合返回 null", () => {
+    expect(computeFrontierGuidePoint([0, -1], {})).toBeNull();
+  });
+
+  it("指向前沿区块朝向目标侧的真实可通行出口中位数格，而非中心墙体", () => {
+    const ch = makeChunk(0, 0, "hakurei_shrine");
+    // 北边缘（y=0）全部设为不可通行的石墙，仅 x=2,3,4 留出一条偏西的石板路出口
+    for (let x = 0; x < 16; x++) {
+      ch.ground[x] = x >= 2 && x <= 4 ? "path_stone" : "wall_stone";
+    }
+    const pt = computeFrontierGuidePoint([0, -1], { "0,0": ch });
+    expect(pt).toEqual({
+      wx: (3 + 0.5) * 16,
+      wy: 0.5 * 16,
+    });
+  });
+
+  it("最近区块朝向目标侧完全封死时，跳过它并改选下一个有真实可通行出口的最近区块", () => {
+    const blockedCenter = makeChunk(0, 0, "hakurei_shrine");
+    for (let x = 0; x < 16; x++) {
+      blockedCenter.ground[x] = "cliff";
+    }
+    const eastWing = makeChunk(1, 0, "hakurei_shrine");
+    for (let x = 0; x < 16; x++) {
+      eastWing.ground[x] = x >= 10 && x <= 12 ? "dirt" : "cliff";
+    }
+
+    const pt = computeFrontierGuidePoint([0, -2], {
+      "0,0": blockedCenter,
+      "1,0": eastWing,
+    });
+    expect(pt).toEqual({
+      wx: (1 * 16 + 11 + 0.5) * 16,
+      wy: 0.5 * 16,
+    });
+  });
+
+  it("斜向目标优先主位移轴，主轴封死时回退到次轴开放边；全封死时回退最近区块中心", () => {
+    const ch = makeChunk(0, 0, "hakurei_shrine");
+    // 北边缘封死（主轴 dy=-2），东边缘（x=15）仅 y=11,12,13 可通行（次轴 dx=+1）
+    for (let x = 0; x < 16; x++) ch.ground[x] = "wall_stone";
+    for (let y = 0; y < 16; y++) {
+      ch.ground[y * 16 + 15] = y >= 11 && y <= 13 ? "grass" : "wall_stone";
+    }
+    const fallbackEdge = computeFrontierGuidePoint([1, -2], { "0,0": ch });
+    expect(fallbackEdge).toEqual({
+      wx: (15 + 0.5) * 16,
+      wy: (12 + 0.5) * 16,
+    });
+
+    // 当东边缘也完全封死时，退回到最近已加载区块中心
+    for (let y = 0; y < 16; y++) ch.ground[y * 16 + 15] = "wall_stone";
+    const fallbackCenter = computeFrontierGuidePoint([1, -2], { "0,0": ch });
+    expect(fallbackCenter).toEqual({
+      wx: 8 * 16,
+      wy: 8 * 16,
+    });
+  });
+
+  it("识别 customAssets 自定义建筑碰撞盒，跳过被自定义建筑挡住的边缘格", () => {
+    const ch = makeChunk(0, 0, "hakurei_shrine");
+    for (let x = 0; x < 16; x++) {
+      ch.ground[x] = x >= 6 && x <= 8 ? "path_stone" : "wall_stone";
+    }
+    // 用自定义建筑挡住 (6,0) 和 (7,0)，只剩 (8,0) 可通行
+    ch.structures.push({ prefab: "custom_gate", x: 6, y: 0 });
+    const pt = computeFrontierGuidePoint([0, -1], { "0,0": ch }, {
+      custom_gate: {
+        id: "custom_gate",
+        name: "自定义结界门",
+        kind: "prefab",
+        width: 32,
+        height: 16,
+        w: 2,
+        h: 1,
+        collision: ["XX"],
+        palette: { X: "#000" },
+        pixels: ["X".repeat(32)],
+      },
+    });
+    expect(pt).toEqual({
+      wx: (8 + 0.5) * 16,
+      wy: 0.5 * 16,
+    });
   });
 });

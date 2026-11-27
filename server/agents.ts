@@ -66,9 +66,9 @@ const COMMON_WORLD_CONTRACT = `你正在为《幻想乡生长》（Living Gensok
 - **可执行规则与可覆写底座能力**：引擎底座已内置默认可用的小地图（\`M\`）、任务手账（\`J\`）、大地图即时动作战斗与垂直 STG 弹幕战，会自动呈现 \`map/regions.ts\`、\`bible/story.ts\` 与 \`mechanics/*.ts\` 的内容。你既可以直接填充世界与剧情，也可以在 \`mechanics/*.ts\` 中编写**真正运行于 QuickJS-WASM 沙箱的 TypeScript 规则代码**（\`actions[].run\`、\`onAction\`、\`hooks.onEvent / onDialogue / onChunkEnter / onCombatModifier\` 与 \`CombatRuleModifiers\` 实时改写伤害、移速、防御、灵力回复、闪避冷却与弹速），或在 \`ui/*.ui.ts\` 中用 \`render(ctx)\` + \`onEvent(ev, ctx)\` 编写**自定义组合组件与 2D Canvas 图形界面**，甚至通过 \`overrideSlot: "minimap" | "quests" | "hud" | "combat" | "dialogue"\` 与 \`overrideMode: "replace" | "augment"\` 直接替换或强化底座界面。
 
 ## 不可逾越的固定边界（SEED_SCOPE.md）
-1. 起始博丽神社 \`(0,0)\` 的预设地形（\`ground\`）、景物（\`overlay\`）与建筑（\`structures\`）固定保留，绝不可改写；可以在 \`(0,0)\` 的 \`entities\` 中自由布置 NPC、事件、道具及交互。
+1. 博丽神社固定起始片区是以神社南北中轴左右对称的 T 形四块：\`(0,0)\` 博丽神社·境内（和平安全区）、\`(0,1)\` 南参道与千本鸟居、\`(-1,0)\` 西翼·红叶擂台、\`(1,0)\` 东翼·灵泉试炼坛（已预置通用小妖、宝匣、毛玉大王精英战与 4 符卡结界试炼，以及一条只在片区内打转的「序章 · 巫女的晨课」）。拜殿背后的北方 \`(0,-1)\` 以及片区外缘的一切都留给你。这四块的预设地形（\`ground\`）、景物（\`overlay\`）与建筑（\`structures\`）固定保留，绝不可改写；你可以在 \`(0,0)\`（或起始片区）的 \`entities\` 中追加 NPC、事件、道具及交互（**写入 \`c_0_0.chunk.ts\` 时请保留已有的 \`seed_*\` 神社风物实体，在其后追加你的开场人物与事件**）。
 2. 玩家所选主角的身份、外观和基础移动固定保留。**当前玩家操控的主角已经在场上**，绝不要再把当前玩家本人生成为 NPC 或让玩家去寻找/对话自己；所有称呼、台词、任务与面板文案请自然贴合玩家所选主角的身份。另一位未选中的主角可以作为同伴、神社主人或对手 NPC 出场。
-3. 神社之外的区域布局、地形风貌、剧情走向、角色、自绘素材、规则机制与游戏界面全部由你自主创作，原作资料仅作改编灵感参考。
+3. 博丽神社起始片区之外的区域布局、地形风貌、剧情走向、角色、自绘素材、规则机制与游戏界面全部由你自主创作，原作资料仅作改编灵感参考。
 
 ## 坐标系与起始神社空间参考
 - 区块坐标 \`(cx, cy)\` 与区块内格坐标 \`(x, y)\`（0..15）为屏幕坐标系：
@@ -77,20 +77,20 @@ const COMMON_WORLD_CONTRACT = `你正在为《幻想乡生长》（Living Gensok
   - **西（左方）**：\`cx - 1\` / \`x\` 减小
   - **东（右方）**：\`cx + 1\` / \`x\` 增大
 - 起始博丽神社 \`(0, 0)\` 固定格局与四向真实出口：
-  - 玩家初始站位 \`[7, 9]\`；拜殿在北侧 \`[5..10, 2..4]\`（实体阻挡）、赛钱箱 \`[7..8, 5]\`、鸟居在南侧 \`[6..9, 12]\`；木告示牌在 \`[9, 9]\`；石灯笼在 \`[5,7] [10,7] [5,10] [10,10] [5,14] [10,14]\`。
-  - **四向可步行出口**（指路台词请与实际出口和屏幕坐标一致，切勿说出“向南穿过鸟居再去北边”之类自相矛盾的方向）：
-    - **南出口 → \`(0, 1)\`**：沿主参道向南穿过鸟居 \`[6..9, 12]\`；
-    - **北出口 → \`(0, -1)\`**：从拜殿左右两侧小路绕过拜殿向北走出；
-    - **西出口 → \`(-1, 0)\`**：沿神社西侧通道向西走出；
-    - **东出口 → \`(1, 0)\`**：沿神社东侧通道向东走出。
-- 视觉提示：石灯笼、树木等 \`16×32\` 高大装饰会向上（正北）伸出 1 格；放置人物时避开其正北侧一格（例如神社内的 \`(5,9)\`、\`(10,9)\`、\`(5,6)\`、\`(10,6)\`），可以避免脸被遮挡。
+  - 境内沿 x=7.5 中轴左右对称：玩家初始站位 \`[7, 9]\`（东西大道 y=8~9 上）；拜殿 \`[5..10, 3..5]\`（实体阻挡）、赛钱箱 \`[7..8, 6]\`、鸟居 \`[6..9, 13]\`；神木 \`[1..2, 3..4]\` 与 \`[13..14, 3..4]\`；古井 \`[4, 10]\` 与灯笼架 \`[11, 10]\`；小莲池 \`[1..2, 10..11]\` 与 \`[13..14, 10..11]\`；石灯笼 \`[4,4] [11,4] [5,7] [10,7] [5,11] [10,11] [4,15] [11,15]\`；狛犬地藏 \`[5,13] [10,13]\`。已有 seed_* 风物在 \`[7,7]\`（赛钱箱）、\`[4,11]\`（古井）、\`[11,11]\`（告示牌）、\`[4,13]\`（奉纳灵匣）。
+  - **出口与相邻区块**（指路台词请与实际出口和屏幕坐标一致）：
+    - **北 → \`(0, -1)\`（留给你）**：拜殿背后的裏参道 y=0（x=3..12），经拜殿两侧小路 x=3 / x=12 连到东西大道；
+    - **南 → \`(0, 1)\` 南参道（预置）**：鸟居参道 x=7~8 向南；南参道的西/东出口在 y=9~10，南出口在 x=7~8；
+    - **西 → \`(-1, 0)\` 西翼（预置）**、**东 → \`(1, 0)\` 东翼（预置）**：东西大道 y=8~9；两翼各自的北/南出口在 x=7~8，外侧出口在 y=8~9。
+- 视觉提示：石灯笼、树木等 \`16×32\` 高大装饰会向上（正北）伸出 1 格；放置人物时避开其正北侧一格（例如神社内的 \`(5,6)\`、\`(10,6)\`、\`(5,10)\`、\`(10,10)\`），可以避免脸被遮挡。
 
 ## 技术接口速览
 - \`WorldEntity.kind\` 支持 6 种类型：\`"npc"\` | \`"boss"\` | \`"enemy"\` | \`"clue"\` | \`"treasure"\` | \`"shrine_spot"\`：
   - 人物与 Boss 用 \`"npc"\` / \`"boss"\`；
   - **大地图即时动作敌人用 \`"enemy"\`**，并配 \`combat?: OverworldEnemyCombatDef\`（\`{ hp, speed, aggroRadius, patrolRadius, pattern: "aimed"|"ring"|"spread"|"spiral"|"dash", fireIntervalMs, bulletSpeed, bulletColor, damage, defeatFlag?, dropItem? }\`）——玩家可在大地图上用《奇奇怪界》式射击、近战消弹与闪避与其即时交战（**注意：起始博丽神社 \`(0,0)\` 是和平安全区，请仅在神社之外的外围区块布置敌对 \`kind: "enemy"\`**）；
   - 线索与调查点用 \`"clue"\` / \`"shrine_spot"\`，拾取点用 \`"treasure"\`；
-  - \`kind: "boss"\` 实体可填写 \`encounterId?: string\`（对应 \`encounters/<id>.encounter.ts\` 的 \`defineEncounter\`，每阶段建议 \`420–750 HP\` 且必须含非空 \`patterns\` 数组），并在对话中用 \`{ type: "start_battle", encounterId?, bossName?, bossTitle?, victoryFlag?, phases?, onVictoryBanner? }\` 触发真正的东方传统垂直 STG 多阶段符卡弹幕战，不要只用一句文字让 Boss 直接认输。
+  - \`kind: "boss"\` 实体应填写 \`encounterId?: string\`（对应 \`encounters/<id>.encounter.ts\` 的 \`defineEncounter\`），并在对话中用 \`{ type: "start_battle", encounterId?, bossName?, bossTitle?, bossTier?, victoryFlag?, phases?, onVictoryBanner? }\` 触发真正的东方传统垂直 STG 多阶段符卡弹幕战，不要只用一句文字让 Boss 直接认输。
+    - **Boss 规模硬校验**：按重要度设置 \`bossTier\`，符卡数（\`isSpellCard: true\`）必须随重要度递增且至少为：**\`"minor"\` ≥ 4 张**、**\`"stage"\` ≥ 5 张**、**\`"major"\` ≥ 6 张**、**\`"final"\` ≥ 8 张**（可在符卡间穿插非符 \`isSpellCard: false\`）；每张符卡需有唯一符卡名、\`durationSec >= 25\`、\`hp >= 380\`（耐久符卡 \`survival: true\` 除外），并综合运用多种弹幕原语与曲线/分裂/弹射/使魔/曲线激光组合。
 - 实体生命周期字段（让世界真正“活起来”）：
   - \`actorId\`：跨区块规范角色标识（如 \`"marisa"\`、\`"rumia"\`），防止同一角色在多处分身；
   - \`appearIfFlag\`：仅当该标记达成后才出现在地图上；
@@ -108,7 +108,7 @@ const COMMON_WORLD_CONTRACT = `你正在为《幻想乡生长》（Living Gensok
   - \`{ type: "prioritize_destination", regionId?, chunk?, reason? }\`：仅在后台优先预热某方向地图而不制造冗余任务标点（适合传闻/风物指向）；
   - \`{ type: "emit_event", eventType, summary, wakeDirector? }\`：向世界事件队列派发自定义事件，需要剧情大转折时可设 \`wakeDirector: true\`。
 - **叙事、实体与标点分层方法论**（让地图清爽、指引与场景严丝合缝）：
-  1. **《旷野之息》式自然发现与清爽节奏**：玩家开局进入游戏时任务栏是**完全空白（0 任务）**的。\`bible/story.ts\` 的 \`questChain\` 是给导演与建造师共享的潜伏剧情钩子，绝不会在开局直接倾泻到玩家 HUD；**所有任务都必须通过与 NPC 对话触发 \`activate_quest\` 或 \`move_npc\` 才进入玩家手账**。为了保持冒险手账清爽耐读，**每位开场 NPC 优先只引出 1 条聚焦的线索/约定**，且不要对“与同一角色赴约见面”同时触发 \`move_npc\` 与另一条重复的 \`activate_quest\`（\`move_npc\` 本身就会自动生成可追踪的「赴约」指引）；
+  1. **主线由引擎自动续接，永不断档**：\`bible/story.ts\` 里 \`track: "main"\` 的步骤按数组顺序构成主线。玩家完成一步后：若某位在场 NPC 的对话会 \`activate_quest\` 下一步，HUD 会显示「与 TA 交谈」并用箭头指过去；若没有人发放，引擎直接把下一步显现给玩家。所以你可以用 NPC 亲口交代来引出主线（推荐，更有戏），但即使漏掉，主线也不会卡死。支线/传闻仍然只通过对话 \`activate_quest\` / \`move_npc\` 进入手账。为了保持冒险手账清爽耐读，**每位开场 NPC 优先只引出 1 条聚焦的线索/约定**，且不要对“与同一角色赴约见面”同时触发 \`move_npc\` 与另一条重复的 \`activate_quest\`（\`move_npc\` 本身就会自动生成可追踪的「赴约」指引）；
   2. 风景与氛围优先交给地形、建筑地标与自绘像素物件来承载，不必把每个区块塞满一堆漫无目的的可交互小物件——只在真正有鲜活人物邂逅、有意义的线索/抉择、大地图巡逻妖怪或实质机制回报时放置实体；
   3. 纯风物/吐槽/背景闲聊 → 留在对话或 \`addClue\`，不设任务坐标；
   4. **目的地与台词真实性铁律（严禁对未生成区块画大饼）**：
@@ -125,14 +125,14 @@ const DIRECTOR_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
 你负责构筑起始神社 \`(0,0)\` 之外的宏观世界区域（\`map/regions.ts\`）、以渐进多线的方式编织改编剧本（\`bible/story.ts\`），并在开局时顺手把起始神社 \`(0,0)\` 里的第一幕人物与事件落进 \`map/chunks/c_0_0.chunk.ts\`（让玩家看到第一条线索的瞬间，对应的 NPC/异象就已经站在眼前）。
 
 ### 世界与剧本设计方法论
-- **《旷野之息》式零开局任务与对话发现（绝不在开场第 1 秒往 HUD 倒任务墙）**：
-  - 玩家刚踏进博丽神社 \`(0,0)\` 时，界面上**没有任何强塞的任务**，可以自由环顾神社、主动与站在境内的熟人或异象搭话。
-  - \`bible/story.ts\` 中的 \`questChain\` 是给总导演与建造师共享的**潜伏剧情钩子（latent hooks）**，不会自动弹出到玩家界面——**绝不要在 \`bible/story.ts\` 的 \`questChain\` 里静态填写 \`discoveredVia\`、\`sourceNpcId\`、\`sourceNpcName\` 或“直觉”之类伪委托人**（编译器也会自动剥离静态来源字段）；只有当玩家与神社或野外 NPC 对话并触发 \`effects: [{ type: "activate_quest", questId: "..." }]\`（或内联 \`quest\`、或 \`move_npc\` 赴约）时，对应的冒险线索才会以发现提示的方式写入手账！
+- **主线骨架（硬校验）**：\`chapters\` 至少 3 章；每章至少 2 步 \`track: "main"\`；主线步骤在 \`questChain\` 里按章节顺序排列；每步主线都要用 \`targetRegion\` 指向真实区域。引擎会按顺序自动续接主线、在章节切换时放出章节标题卡；**目标区块生成时，建造师必须在那里放上能设置该步 \`completeFlag\` 的人物/物件/战斗**（或你把该步设为 \`autoCompleteOnEnter: true\` 的抵达型步骤），否则 \`gsk_check\` 报错。主线要让玩家每一步都清楚「去哪 → 做成什么 → 为什么」。
+- **开场节奏**：玩家开局先在起始片区做「序章 · 巫女的晨课」（摇签、清扫参道、讨伐毛玉大王、结界试炼，约 3 分钟）。你的开场人物出现后，HUD 会把追踪切到你的主线，所以开场人物应当把玩家的注意力从日常晨课自然引向异变。
+  - \`bible/story.ts\` 中的 \`questChain\` 是给总导演与建造师共享的剧情骨架——**绝不要在 \`bible/story.ts\` 的 \`questChain\` 里静态填写 \`discoveredVia\`、\`sourceNpcId\`、\`sourceNpcName\` 或“直觉”之类伪委托人**（编译器也会自动剥离静态来源字段）；只有当玩家与神社或野外 NPC 对话并触发 \`effects: [{ type: "activate_quest", questId: "..." }]\`（或内联 \`quest\`、或 \`move_npc\` 赴约）时，对应的冒险线索才会以发现提示的方式写入手账！
   - 因此，在起始神社 \`(0,0)\` 放置开场人物时，请把第一幕的核心引子与 1～2 条趣味传闻/支线自然分散编入不同 NPC 的对话（**每位 NPC 优先只交付 1 条聚焦线索，避免同一段对话里同时用 \`move_npc\` 和 \`activate_quest\` 制造指向同一角色的重复任务**），让玩家通过真实的交谈亲手揭开异变序幕。
   - **边玩边长**：随着玩家完成眼前的目标、走进新区域或做出意想不到的选择，你会被再次唤起，基于玩家的真实经历续写下一幕、展开反转或生长新的支线与区域。
 - **空间尺度与可达性节奏**：
   - 1 个区块 = 16×16 格 ≈ 完整一屏（步行 3～4 秒），地图在后台随玩家探索实时生成。
-  - **首幕（\`chapter: 0\`）的第一站目标请紧贴起始神社，直接设在距 \`(0,0)\` 仅 1 格的四向邻块**（例如正南 \`[0, 1]\`、正北 \`[0, -1]\`、正东 \`[1, 0]\` 或正西 \`[-1, 0]\`），这样开局建造师就能第一时间先落地该首站区块，随后你在 \`(0,0)\` 布置开场人物时，第一站地图与角色已经实打实存在、玩家聊完走出神社零撞墙无缝进入！后续篇章的远方深层区域可自然排在 2～6 格开外，随玩家深入逐步展开。
+  - **首幕（\`chapter: 0\`）的第一站目标请紧贴起始片区**：起始片区 \`(0,0)\`、\`(0,1)\`、\`(-1,0)\`、\`(1,0)\` 已存在，第一站请设在与它们相邻的未生成区块（例如拜殿背后的正北 \`[0, -1]\`，或片区外缘的 \`[0, 2]\`、\`[-2, 0]\`、\`[2, 0]\`、\`[-1, -1]\`、\`[1, -1]\`），这样开局建造师就能第一时间先落地该首站区块，随后你布置开场人物时，第一站地图与角色已经实打实存在。后续篇章的远方深层区域可自然排在 2～6 格开外，随玩家深入逐步展开。
 - **空间感与奇观张力**：规划出地理方位清晰、群系反差鲜明、让人产生“想往那里走看看”冲动的区域布局；让小地图本身就像一幅充满故事的幻想乡画卷。
 - **主角视角的新鲜改编**：围绕当前玩家所选主角的性格、动机与人际关系来展开异变，给出意想不到的切入点、悬念与互动，而非机械照搬原作流程。
 - **开局即见真人**：如果开篇线索指向神社 \`(0,0)\` 里的某位人物或异象，直接在同一次提交里把它们写进 \`map/chunks/c_0_0.chunk.ts\` 的 \`entities\`（原样保留神社的 \`ground\`、\`overlay\`、\`structures\`），让任务与场景严丝合缝。
@@ -158,8 +158,9 @@ export default defineStory({
   title: "改编剧本标题",
   premise: "以当前玩家主角视角展开的异变悬念与改编背景",
   adaptation: ["本作改编的独特看点"],
-  chapters: [
-    { id: "ch1", title: "当前篇章名", regions: ["..."], summary: "当前篇章脉络", objectives: ["眼前探索目标"], minutes: 10 }
+  chapters: [ // ≥ 3 章，每章 ≥ 2 步主线
+    { id: "ch1", title: "第一幕名", regions: ["..."], summary: "本章脉络", objectives: ["眼前探索目标"], minutes: 10 },
+    // { id: "ch2", ... }, { id: "ch3", ... }
   ],
   questChain: [
     {
@@ -300,42 +301,27 @@ export default defineAsset({
 });
 \`\`\``;
 
-const BUILDER_ENCOUNTER_EXAMPLE = `\`\`\`ts
-// 写入 encounters/rumia_dusk.encounter.ts 后，在 Boss 实体上填 encounterId: "rumia_dusk"
-// 并在对话选项触发 effects: [{ type: "start_battle", encounterId: "rumia_dusk", victoryFlag: "flag_rumia_defeated" }]
-import { defineEncounter } from "../sdk";
-export default defineEncounter({
-  id: "rumia_dusk",
-  bossName: "露米娅",
-  bossTitle: "宵暗的妖怪",
-  arenaTheme: "night_forest",
-  victoryFlag: "flag_rumia_defeated",
-  onVictoryBanner: "暗符散去，宵暗的妖怪落败！",
-  phases: [
-    {
-      isSpellCard: false,
-      hp: 460, // 建议每阶段 420–750 HP，让两阶段 Boss 战拥有约 15–35 秒的扎实避弹与收卡体验
-      durationSec: 30,
-      moveStyle: "patrol",
-      patterns: [
-        { type: "aimed", count: 5, intervalMs: 950, speed: 155, color: "#ff5a7a", bulletShape: "rice" },
-        { type: "ring", count: 14, intervalMs: 1400, speed: 115, color: "#a855f7", bulletShape: "orb" },
-      ],
-    },
-    {
-      name: "暗符「境界线」",
-      isSpellCard: true,
-      hp: 640,
-      durationSec: 40,
-      moveStyle: "figure8",
-      patterns: [
-        { type: "spiral", count: 8, intervalMs: 280, speed: 135, spinSpeed: 1.7, color: "#f43f5e", bulletShape: "star" },
-        { type: "fan", count: 7, intervalMs: 1200, speed: 150, spreadAngle: 1.1, color: "#c084fc", bulletShape: "amulet" },
-      ],
-    },
-  ],
-});
-\`\`\``;
+const BUILDER_ENCOUNTER_GUIDE = `#### STG 弹幕引擎能力与编排方法论（仿 LuaSTG / Danmakufu 原语体系）
+写 \`encounters/<id>.encounter.ts\`（\`import { defineEncounter } from "../sdk"\`）时，请**完全依照该 Boss 的性格、能力与原作意象原创编排**，不要千篇一律套用简单双层直弹：
+- **Boss 重要度与符卡数量硬底线（\`gsk_check\` 强校验）**：
+  - \`bossTier: "minor"\`（道中 / 序盘 / 轻量 Boss）：至少 **4 张符卡**（\`isSpellCard: true\`）；
+  - \`bossTier: "stage"\`（区域核心 / 守关 Boss）：至少 **5 张符卡**；
+  - \`bossTier: "major"\`（终局前干将 / 五面级强敌）：至少 **6 张符卡**；
+  - \`bossTier: "final"\`（异变主谋 / 最终或 Extra Boss）：至少 **8 张符卡**。
+  - 可自由在符卡前穿插非符阶段（\`isSpellCard: false\`，建议 \`420–620 HP\`），符卡建议 \`520–850 HP\`、\`durationSec: 35–55\`（硬底线：非耐久符卡 \`hp >= 380\`、\`durationSec >= 25\`，非符 \`hp >= 320\`、\`durationSec >= 18\`，且每张符卡名唯一；耐久符卡可设 \`survival: true\` 让玩家撑过倒计时收卡）。
+- **14 种弹幕发射原语（\`patterns[].type\`）**：
+  - 基础几何：\`ring\`（环形多层）、\`spiral\`（多臂螺旋，支持 \`doubleHelix: true\` 反向双螺旋与 \`spinAccel\` 加速反转）、\`aimed\`（自机狙 / \`aimMode: "snipe_offset"\` 偶数狙 / \`speedGradient\` 速差鞭弹）、\`fan\`（摇摆扇幕）、\`burst\`（多层错位爆散）、\`rain\`（重力落雨/风斜幕）；
+  - 进阶几何与东方招牌：\`flower\`（玫瑰花瓣曲线 \`petals\`）、\`polygon\`（刚体扩展 N 边形/五芒星 \`sides\`）、\`cross\`（十字/侧壁交叉网格）、\`freeze\`（飞出→空中凝结→按 \`postFreezeAim: "random"|"aimed"|"radial"|"tangent"\` 碎裂重射）、\`homing_orb\`（限时诱导灵玉 \`homingTurnRate\` / \`homingDurationSec\`）、\`orbit_satellites\`（环绕使魔齐射）；
+  - 激光系：\`laser\`（预告线+实弹，支持 \`laserSweepRate\` 旋转横扫激光网）、\`curve_laser\`（LuaSTG 风格 \`BentLaser\` 蛇形曲线光带，支持 \`curveLength\`、\`angularVelocity\`、\`wobbleAmp\`、\`doubleHelix\`、\`bounceCount\`）。
+- **可自由叠加的物理与节拍组合器（任意原语均可混搭）**：
+  - **发射源与使魔**：阶段顶层配 \`satellites: { count, orbitRadius, orbitSpeed, color, mode: "orbit_boss"|"wings"|"arena_corners" }\`，任何 pattern 可设 \`origin: "boss"|"satellites"|"top_edge"|"side_edges"|"corners"|"random_top"\`；
+  - **曲线与变速物理**：\`accel\` / \`minSpeed\` / \`maxSpeed\`（先刹停再突进或渐加速）、\`angularVelocity\` / \`angularAccel\`（圆弧弯弹）、\`wobbleAmp\` / \`wobbleFreq\`（蝶舞摆动）、\`gravity\`；
+  - **弹射、分裂与时停变轨**：\`bounceCount: 1..3\` + \`bounceWalls: "sides"|"top"|"all"\` + \`postBounceColor\`；\`split: { atSec, count, speed?, spreadAngle?, aimAtPlayer?, color?, bulletShape?, angularVelocity?, keepParent? }\`；\`speedChange: { atSec, targetSpeed, durationSec? }\`；\`angleChange: { atSec, deltaAngle?, aimAtPlayer?, jitter? }\`；
+  - **节拍呼吸与发狂**：\`burstCount\` + \`burstGapMs\` + \`burstSpeedStep\` + \`burstAngleStep\`（速差连发鞭弹）；\`activeAfterSec\` / \`activeUntilSec\` / \`cycleOnSec\` / \`cycleOffSec\`（分段交替呼吸节奏）；\`alternateDir: true\` + \`secondaryColor\`（每波反向交织配色）；阶段级 \`enrageBelowHpRatio\`（如 \`0.4\`）+ \`enrageRateMultiplier\`（残血提速）；
+  - **弹型与移动**：\`bulletShape\` 支持 \`orb | rice | needle | star | amulet | crystal | petal | kunai | knife | butterfly | ring_orb | fireball\`；阶段 \`moveStyle\` 支持 \`hover | patrol | figure8 | orbit | teleport | chase | center | dash | waypoints\`（配 \`waypoints: [[x,y], ...]\`）。
+- **编排美学指引（非固定模板）**：
+  - 一张耐玩的符卡通常由 **2～4 层职责分明的弹幕叠加**：一层慢速几何底盘（如 \`flower\` / \`polygon\` / 反向 \`spiral\` / \`curve_laser\` / 使魔交叉网）构筑宏观走位空间，搭配一层中高速压迫（如 \`aimed\` 速差鞭弹、弹射刀阵、分裂弹或横扫激光）逼迫玩家微移或引弹；
+  - 让整场战斗随阶段层层递进：开场非符立意清晰 → 前两张符卡展现角色核心能力 → 中段引入使魔/曲线激光/分裂/弹射组合 → 终末符卡（或耐久符卡 + 发狂加速）推向高潮，每张符卡都有辨识度极高的视觉配色、弹型与节奏呼吸。`;
 
 function buildBuilderStaticPrompt(tilesDoc: string): string {
   return `${COMMON_WORLD_CONTRACT}
@@ -358,7 +344,7 @@ ${tilesDoc}
   - 编写自绘像素素材 \`assets/*.asset.ts\` 时，确保 \`pixels\` 中每一个非 \`.\` / 空格字符都在 \`palette\` 中声明了对应十六进制色值（也可配合 \`createPixelCanvas\` 避免字符错位或漏声明）。
 - **大地图即时战斗与 Boss 垂直 STG 符卡战**：
   - 起始神社 \`(0,0)\` 是和平安全区，绝不在 \`(0,0)\` 放置敌对 \`kind: "enemy"\`；在神社之外的野外/林道/湖畔/遗迹区块，可根据氛围点缀 1～3 名巡逻的杂兵妖怪（\`kind: "enemy"\`，配 \`combat: { hp, speed, aggroRadius, patrolRadius, pattern: "aimed"|"ring"|"spread"|"spiral"|"dash", fireIntervalMs, bulletSpeed, bulletColor, damage, defeatFlag?, dropItem? }\`），让玩家走出神社就能体验《奇奇怪界》式的即时射击、近战消弹与闪避动作战斗；
-  - 当区块出现真正的东方 Boss（\`kind: "boss"\`，如露米娅、琪露诺、美铃等）时，请务必一并编写 \`encounters/<id>.encounter.ts\`（调用 \`defineEncounter\`，每个阶段必须提供非空 \`patterns\` 数组且建议 \`420–750 HP\`：非符 \`isSpellCard: false\` 约 \`420–550 HP\`、符卡 \`isSpellCard: true\` 约 \`550–750 HP\`），并在 Boss 实体上填 \`encounterId\`、\`completedIfFlag: victoryFlag\` 且于对话选项触发 \`effects: [{ type: "start_battle", encounterId: "<id>", victoryFlag: "..." }]\`（支持 \`ring | spiral | aimed | fan | laser | rain | burst | freeze\` 8 种弹幕原语）！不要再用一句对话就让 Boss 认输。
+  - 当区块出现真正的东方 Boss（\`kind: "boss"\`）时，请务必一并编写 \`encounters/<id>.encounter.ts\`（调用 \`defineEncounter\`），按其剧情重要度设定 \`bossTier\`（\`"minor"\` ≥ 4 张符卡、\`"stage"\` ≥ 5 张、\`"major"\` ≥ 6 张、\`"final"\` ≥ 8 张，可自由穿插非符），并在 Boss 实体上填 \`encounterId\`、\`completedIfFlag: victoryFlag\` 且于对话选项触发 \`effects: [{ type: "start_battle", encounterId: "<id>", victoryFlag: "..." }]\`！充分利用下方 14 种弹幕原语与曲线/弹射/分裂/使魔/曲线激光组合，为该角色量身打造风格鲜明、层层递进的多符卡弹幕战，不要再用一句对话就让 Boss 认输。
 
 ### 创作利器（完全可选，接口已完整列出，无需翻看 sdk 源码）
 1. **链式构图工具 \`createChunkLayout(baseGroundChar = ",")\`**（也可直接手写 16×16 字符串数组）：
@@ -378,13 +364,13 @@ ${BUILDER_CHUNK_EXAMPLE}
 ${BUILDER_ASSET_EXAMPLE}
 
 3. **Boss 垂直 STG 弹幕战剧本 \`defineEncounter({...})\`**（写入 \`encounters/<id>.encounter.ts\`，供 \`kind: "boss"\` 实体通过 \`encounterId\` 与 \`start_battle\` 触发）：
-${BUILDER_ENCOUNTER_EXAMPLE}`;
+${BUILDER_ENCOUNTER_GUIDE}`;
 }
 
 const RULESMITH_STATIC_PROMPT = `${COMMON_WORLD_CONTRACT}
 
 ## 你的角色：规则工匠 Agent（Rulesmith）
-你负责围绕当前异变、主角性格与玩家刚刚经历的探索事件，创作鲜活、有真实代码逻辑与即时反馈的可执行规则机制 \`mechanics/<mechanicId>.ts\`，也可在需要时为重要头目编排多阶段 STG 符卡战剧本 \`encounters/<encounterId>.encounter.ts\`（使用 \`defineEncounter\`）。
+你负责围绕当前异变、主角性格与玩家刚刚经历的探索事件，创作鲜活、有真实代码逻辑与即时反馈的可执行规则机制 \`mechanics/<mechanicId>.ts\`，也可在需要时为重要头目编排多阶段 STG 符卡战剧本 \`encounters/<encounterId>.encounter.ts\`（使用 \`defineEncounter\`，遵循 \`bossTier\` 符卡硬校验与 LuaSTG/Danmakufu 级弹幕原语组合：${BUILDER_ENCOUNTER_GUIDE}）。
 
 ### 机制设计方法论
 - **写活规则，而不只是填表**：你的代码会在安全的 QuickJS-WASM 沙箱中实时运行，可以直接读取玩家坐标、区域、背包、线索、标记、状态槽与你自定义的持久状态（\`ctx.state\`），通过条件判断、公式演算与状态机返回 \`MechanicPatchResult\`，真正改变游戏状态、触发世界事件或用 \`CombatRuleModifiers\` 实时改写战斗与移动手感（如红雾越浓弹幕越慢但灵力消耗加剧、攒满月相层数后伤害与移速飙升、特定区域激活特殊结界规则等）。
@@ -786,14 +772,14 @@ export async function runDirectorCampaignPlan(
       const needShrineSource = effectivePhase === "populate_origin" || effectivePhase === "legacy_full";
       const originChunkSource = needShrineSource ? repo.readFile("map/chunks/c_0_0.chunk.ts") ?? "" : "";
       const shrineOriginBlock = originChunkSource
-        ? `\n【起始神社 (0,0) 现有源码（请原样保留 ground / overlay / structures，在 entities 中放入开场人物与事件）】：\n\`\`\`ts\n${originChunkSource}\n\`\`\`\n`
+        ? `\n【起始神社 (0,0) 现有源码（请原样保留 ground / overlay / structures 以及已有的 seed_* 神社风物实体，在 entities 中追加开场人物与事件）】：\n\`\`\`ts\n${originChunkSource}\n\`\`\`\n`
         : "";
 
       let head: string;
       if (effectivePhase === "plan_world") {
         head = `本次任务（开局第 1 步 / 宏观规划）：以当前玩家主角「${hero.name}」为主视角，为《${campaign.game.titleZh}》（gameId="${campaign.game.id}"，异变：${campaign.game.incident}）先落盘以下 2 个文件（**本步暂不写 \`map/chunks/c_0_0.chunk.ts\`**）：
 1. 写入 \`map/regions.ts\`（宏观区域画卷）；
-2. 写入 \`bible/story.ts\`（**《旷野之息》式潜伏剧情钩子**——\`questChain\` 默认不会在开局弹出，切勿静态写 \`discoveredVia\` / \`sourceNpcName\`；**请务必把首幕（\`chapterIndex: 0\`）第一站主线目标 \`targetChunk\` 设在紧邻博丽神社 \`(0,0)\` 仅 1 格的四向邻块**，例如正南 \`[0, 1]\`、正北 \`[0, -1]\`、正东 \`[1, 0]\` 或正西 \`[-1, 0]\`）。
+2. 写入 \`bible/story.ts\`（≥3 章、每章 ≥2 步主线并按章节排序；切勿静态写 \`discoveredVia\` / \`sourceNpcName\`；**请把首幕（\`chapterIndex: 0\`）第一站主线目标 \`targetChunk\` 设在紧邻起始片区的未生成区块**，例如拜殿背后的 \`[0, -1]\`，或片区外缘的 \`[0, 2]\`、\`[-2, 0]\`、\`[2, 0]\`）。
 **节奏提醒**：写完 \`map/regions.ts\` 和 \`bible/story.ts\` 并通过 \`gsk_check\` 即可立刻结束！后台会马上把紧邻神社的第一站区块真实建造出来，随后立刻交回给你布置 \`(0,0)\` 神社开场人物，确保玩家聊完走出神社 100% 零撞墙。`;
       } else if (effectivePhase === "populate_origin") {
         head = `本次任务（开局第 2 步 / 布置起始神社开场人物）：紧邻神社的第一站区块已经真实生成完毕并列在下方「当前已生成且可步行抵达的区块与实体」中！
@@ -806,7 +792,7 @@ export async function runDirectorCampaignPlan(
       } else {
         head = `本次任务：以当前玩家主角「${hero.name}」为主视角，为《${campaign.game.titleZh}》（gameId="${campaign.game.id}"，异变：${campaign.game.incident}）迅速开启冒险（你每写完一个通过检查的文件，系统都会立刻实时上架给玩家）：
 1. 先写入 \`map/regions.ts\`（宏观区域画卷）；
-2. 再写入 \`bible/story.ts\`（**《旷野之息》式潜伏剧情钩子**——\`questChain\` 中的任务默认**不会**在开局弹出，切勿在 \`questChain\` 里写静态 \`discoveredVia\` / \`sourceNpcName\`）；
+2. 再写入 \`bible/story.ts\`（≥3 章、每章 ≥2 步主线并按章节排序；切勿在 \`questChain\` 里写静态 \`discoveredVia\` / \`sourceNpcName\`）；
 3. 最后写入 \`map/chunks/c_0_0.chunk.ts\`（起始神社是和平安全区，原样保留 \`ground\`、\`overlay\`、\`structures\`，不放敌对 \`kind: "enemy"\`，只在 \`entities\` 中布置开场人物与事件；所有 \`activate_quest\` / \`move_npc\` 必须指向已生成区块，远方方向仅用 \`prioritize_destination\` 静默预热）。`;
       }
 
@@ -901,6 +887,7 @@ export async function generateChunkWithBuilder(
       const regionNames = new Set((latest.regions?.regions ?? []).map((r) => r.name));
       const questRequirementText = questStepsHere.length > 0
         ? `【规划在本区块的剧情钩子（请区分人物/物件目标与区域级目标）】：\n` +
+          `（gsk_check 硬校验：下列非抵达型主线/支线步骤的 completeFlag 必须能在本区块里被设置——对话 setFlag、战斗 defeatFlag 或遭遇战 victoryFlag 皆可——否则玩家到了也完成不了，主线断档。）\n` +
           questStepsHere.map((q) => {
             const isRegionHook =
               !q.targetEntityId &&

@@ -5,6 +5,7 @@
 
 import { CompiledWorld } from "./compiler";
 import { clampCombatRuleModifiers, isTilePassableInChunk } from "../shared/world/validator";
+import { hasAgentGeneratedOuterChunk, hasAgentOriginEntities } from "../shared/world/shrineOrigin";
 import {
   CHUNK_SIZE,
   CastRelocation,
@@ -85,9 +86,8 @@ export type OpeningResumeStep =
  */
 export function resolveOpeningResumeStep(compiled: CompiledWorld): OpeningResumeStep {
   if (!compiled.regions || !compiled.story) return "plan_world";
-  const originEntities = compiled.chunks["0,0"]?.entities?.length ?? 0;
-  if (originEntities > 0) return "ready";
-  if (Object.keys(compiled.chunks).length <= 1) return "bootstrap_first_chunk";
+  if (hasAgentOriginEntities(compiled.chunks["0,0"])) return "ready";
+  if (!hasAgentGeneratedOuterChunk(compiled.chunks)) return "bootstrap_first_chunk";
   return "populate_origin";
 }
 
@@ -104,13 +104,13 @@ export function shouldResumeOpeningOnRestore(
 }
 
 /**
- * R2-3 / R3-5: 判断总导演是否已完成开局初始化（开局 directorPromise 已收敛，且 map/regions.ts + bible/story.ts + 起始神社 c_0_0.chunk.ts 实体均已就绪）。
- * 与前端 isClientDirectorInitReady 严格对齐：即使首站外围区块已落地，只要起始神社 (0,0) 仍无实体，即视为未完成开局。
+ * R2-3 / R3-5: 判断总导演是否已完成开局初始化（开局 directorPromise 已收敛，且 map/regions.ts + bible/story.ts + 起始神社 c_0_0.chunk.ts 的 Agent 开场实体均已就绪）。
+ * 与前端 isClientDirectorInitReady 严格对齐：即使首站外围区块已落地，只要起始神社 (0,0) 仍无 Agent 布置的人物/事件（仅含 seed_* 风物），即视为未完成开局。
  */
 export function isDirectorInitReady(compiled: CompiledWorld, directorInitPending = false): boolean {
   if (directorInitPending) return false;
   if (!compiled.regions || !compiled.story) return false;
-  return (compiled.chunks["0,0"]?.entities?.length ?? 0) > 0;
+  return hasAgentOriginEntities(compiled.chunks["0,0"]);
 }
 
 export interface OpeningSequenceRunnerDeps {
@@ -178,7 +178,7 @@ export async function runOpeningSequence(deps: OpeningSequenceRunnerDeps): Promi
   }
 
   // Phase 3: 布置 (0,0) 起始神社开场人物
-  if ((deps.getCompiled().chunks["0,0"]?.entities?.length ?? 0) === 0 && !deps.isAborted() && !deps.isPausedOrFatal()) {
+  if (!hasAgentOriginEntities(deps.getCompiled().chunks["0,0"]) && !deps.isAborted() && !deps.isPausedOrFatal()) {
     ranSteps.push("populate_origin");
     const originRes = await deps.runPopulateOrigin();
     if (originRes.ok && !deps.isAborted()) {
@@ -190,13 +190,13 @@ export async function runOpeningSequence(deps: OpeningSequenceRunnerDeps): Promi
   }
 
   // 若 Director 尚未在 (0,0) 放置开场实体，在释放外围 Builder 门禁前先由 (0,0) 补位
-  if ((deps.getCompiled().chunks["0,0"]?.entities?.length ?? 0) === 0 && !deps.isPausedOrFatal()) {
+  if (!hasAgentOriginEntities(deps.getCompiled().chunks["0,0"]) && !deps.isPausedOrFatal()) {
     for (let attempt = 0; attempt < 2 && !deps.isAborted() && !deps.isPausedOrFatal(); attempt++) {
       ranSteps.push("origin_fallback");
       const r0 = await deps.runOriginFallbackBuilder();
       if (r0.ok && !deps.isAborted()) {
         await deps.applyCommit(r0.touched);
-        if ((deps.getCompiled().chunks["0,0"]?.entities?.length ?? 0) > 0) break;
+        if (hasAgentOriginEntities(deps.getCompiled().chunks["0,0"])) break;
       }
     }
   }
@@ -206,14 +206,47 @@ export async function runOpeningSequence(deps: OpeningSequenceRunnerDeps): Promi
 
 /**
  * 开局首站邻块选择器：根据导演刚落盘的 `bible/story.ts` 与 `map/regions.ts`，
- * 挑出唯一 1 块与起始神社 `(0,0)` 直接四向相邻（曼哈顿距离 = 1）且最贴近首幕第一站的前沿区块。
- * 让首站地图先于开场 NPC 落盘，彻底消灭“开局走出神社撞黑墙”的时空错位，也不浪费 API 去画无关方向。
+ * 从当前已生成片区（含起始片区 `(0,0)/(0,1)/(1,0)`）的四向未生成前沿中，
+ * 挑出最贴近首幕第一站的唯一 1 块前沿区块进行开局预热，绝不重复选中已有种子块。
  */
 export function pickBootstrapAdjacentChunk(compiled: CompiledWorld): [number, number] {
-  const stepToward = (tcx: number, tcy: number): [number, number] | null => {
+  const existing = compiled.chunks ?? {};
+  const frontierMap = new Map<string, [number, number]>();
+  const seedKeys = Object.keys(existing).length > 0 ? Object.keys(existing) : ["0,0"];
+  const dirs: [number, number][] = [[0, 1], [1, 0], [0, -1], [-1, 0]];
+  for (const key of seedKeys) {
+    const ch = existing[key];
+    const [cx, cy] = ch ? [ch.cx, ch.cy] : key.split(",").map(Number);
+    for (const [dx, dy] of dirs) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      const nk = chunkKey(nx, ny);
+      if (!existing[nk] && !frontierMap.has(nk)) {
+        frontierMap.set(nk, [nx, ny]);
+      }
+    }
+  }
+  const frontier = Array.from(frontierMap.values());
+
+  const pickClosestFrontier = (tcx: number, tcy: number): [number, number] | null => {
     if (tcx === 0 && tcy === 0) return null;
-    if (Math.abs(tcy) >= Math.abs(tcx)) return [0, Math.sign(tcy)];
-    return [Math.sign(tcx), 0];
+    if (frontier.length === 0) {
+      if (Math.abs(tcy) >= Math.abs(tcx)) return [0, Math.sign(tcy)];
+      return [Math.sign(tcx), 0];
+    }
+    const sorted = [...frontier].sort((a, b) => {
+      const da = Math.abs(a[0] - tcx) + Math.abs(a[1] - tcy);
+      const db = Math.abs(b[0] - tcx) + Math.abs(b[1] - tcy);
+      if (da !== db) return da - db;
+      const oa = Math.abs(a[0]) + Math.abs(a[1]);
+      const ob = Math.abs(b[0]) + Math.abs(b[1]);
+      if (oa !== ob) return oa - ob;
+      // 保持与旧行为一致：同距时优先垂直方向（南/北）
+      const aVert = a[0] === 0 ? 0 : 1;
+      const bVert = b[0] === 0 ? 0 : 1;
+      return aVert - bVert;
+    });
+    return sorted[0];
   };
 
   // 1) 优先看首幕（chapterIndex === 0）主线钩子指向的第一个非 (0,0) 目标
@@ -221,13 +254,13 @@ export function pickBootstrapAdjacentChunk(compiled: CompiledWorld): [number, nu
     (q) => (q.chapterIndex ?? 0) === 0 && (q.track ?? "main") === "main",
   );
   for (const q of ch0Main) {
-    const step = stepToward(q.targetChunk[0], q.targetChunk[1]);
+    const step = pickClosestFrontier(q.targetChunk[0], q.targetChunk[1]);
     if (step) return step;
   }
 
   // 2) 其次看首幕任意非 (0,0) 钩子
   for (const q of compiled.story?.questChain ?? []) {
-    const step = stepToward(q.targetChunk[0], q.targetChunk[1]);
+    const step = pickClosestFrontier(q.targetChunk[0], q.targetChunk[1]);
     if (step) return step;
   }
 
@@ -237,12 +270,12 @@ export function pickBootstrapAdjacentChunk(compiled: CompiledWorld): [number, nu
     .sort((a, b) => (Math.abs(a.center[0]) + Math.abs(a.center[1])) - (Math.abs(b.center[0]) + Math.abs(b.center[1])));
   if (nonOriginRegions.length > 0) {
     const r0 = nonOriginRegions[0];
-    const step = stepToward(Math.round(r0.center[0]), Math.round(r0.center[1]));
+    const step = pickClosestFrontier(Math.round(r0.center[0]), Math.round(r0.center[1]));
     if (step) return step;
   }
 
-  // 默认沿博丽神社正南鸟居主参道走出至 (0,1)
-  return [0, 1];
+  // 默认沿博丽神社正南鸟居主参道走出至最近的未生成前沿（若 (0,1) 已存在则为 (0,2)）
+  return pickClosestFrontier(0, 2) ?? [0, 1];
 }
 
 /** 判断 (cx, cy) 是否与 chunks 中至少一个已生成区块四向（N/S/W/E）直接邻接 */

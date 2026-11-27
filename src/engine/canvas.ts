@@ -176,6 +176,8 @@ export class GameCanvasEngine {
   /** 当前小地图/任务卡追踪的真实在场实体 ID 与标签（主画布同步呈现醒目金色指引标牌） */
   public trackedTargetEntityId: string | null = null;
   public trackedTargetLabel: string | null = null;
+  /** 当前追踪目标的世界像素坐标：画面外时在屏幕边缘画方向箭头，画面内时在目标头顶画跳动标记 */
+  public guideTarget: { wx: number; wy: number; label: string; main: boolean } | null = null;
   /** 是否允许客户端主动预取相邻区块（需等总导演完成世界布局后再开启，避免盲猜错误方向抢占 Builder 槽位） */
   public prefetchEnabled = false;
   /** 由 Agent 通过 defineAsset 自绘的像素素材 */
@@ -470,6 +472,11 @@ export class GameCanvasEngine {
 
   public getRuleModifiers(): CombatRuleModifiers {
     return { ...this.ruleModifiers };
+  }
+
+  /** 对话中的歇脚/治愈交互：恢复玩家大地图体力与灵力 */
+  public healPlayer(): void {
+    this.combat.healPlayer(performance.now());
   }
 
   private clearPendingInputs(): void {
@@ -1380,12 +1387,15 @@ export class GameCanvasEngine {
       this.departingAnims = stillActive;
     }
 
-    // 1.6) 大地图实时战斗敌机（仅限 Agent 放置并由 combat 管理的敌机）加入 Y-sort
+    // 1.6) 大地图实时战斗敌机（含自定义 customSprite 像素图）加入 Y-sort
     for (const enemy of this.combat.enemies.values()) {
       if (enemy.defeated) continue;
+      const spriteCanvas = enemy.entity.appearance.customSprite
+        ? this.getCustomAssetCanvas(enemy.entity.appearance.customSprite)
+        : null;
       ySortedDrawables.push({
         sortY: enemy.wy,
-        draw: () => this.combat.renderEnemy(ctx, enemy, now),
+        draw: () => this.combat.renderEnemy(ctx, enemy, now, spriteCanvas),
       });
     }
 
@@ -1443,6 +1453,90 @@ export class GameCanvasEngine {
       }
     }
 
+    ctx.restore();
+
+    // 5) 屏幕空间：追踪目标指引（画面外 → 边缘箭头 + 距离；画面内 → 头顶跳动菱形）
+    if (this.guideTarget && !this.paused) {
+      this.drawGuideIndicator(ctx, now, W, H, viewLeft, viewTop, z);
+    }
+  }
+
+  private drawGuideIndicator(
+    ctx: CanvasRenderingContext2D,
+    now: number,
+    W: number,
+    H: number,
+    viewLeft: number,
+    viewTop: number,
+    z: number,
+  ): void {
+    const gt = this.guideTarget!;
+    const sx = (gt.wx - Math.floor(viewLeft)) * z;
+    const sy = (gt.wy - Math.floor(viewTop)) * z;
+    const color = gt.main ? "#ffd166" : "#7ee8fa";
+    const distTiles = Math.round(Math.hypot(gt.wx - this.wx, gt.wy - this.wy) / 16);
+    const marginL = 28, marginR = 28, marginT = 172, marginB = 40;
+    const onScreen = sx >= marginL && sx <= W - marginR && sy >= 40 && sy <= H - marginB;
+    ctx.save();
+    if (onScreen) {
+      if (distTiles <= 1) {
+        ctx.restore();
+        return;
+      }
+      const bob = Math.sin(now / 200) * 4;
+      const cy = sy - 34 * Math.min(z, 3) / 3 - 22 + bob;
+      ctx.translate(Math.round(sx), Math.round(cy));
+      ctx.fillStyle = "rgba(20, 12, 32, 0.75)";
+      ctx.beginPath();
+      ctx.moveTo(0, 10); ctx.lineTo(-9, -2); ctx.lineTo(0, -12); ctx.lineTo(9, -2); ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(0, 7); ctx.lineTo(-6, -2); ctx.lineTo(0, -9); ctx.lineTo(6, -2); ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+    // 画面外：把箭头钳制在屏幕边缘，指向目标方向
+    const cxs = W / 2, cys = H / 2;
+    const ang = Math.atan2(sy - cys, sx - cxs);
+    const halfW = W / 2 - Math.max(marginL, marginR) - 6;
+    const topLimit = cys - marginT;
+    const botLimit = H / 2 - marginB - 6;
+    const dx = Math.cos(ang), dy = Math.sin(ang);
+    const tx = Math.abs(dx) > 1e-6 ? halfW / Math.abs(dx) : Infinity;
+    const ty = dy < 0 ? topLimit / Math.max(1e-6, -dy) : botLimit / Math.max(1e-6, dy);
+    const t = Math.min(tx, ty);
+    const ax = cxs + dx * t;
+    const ay = cys + dy * t;
+    const pulse = 0.75 + 0.25 * Math.sin(now / 180);
+    ctx.translate(Math.round(ax), Math.round(ay));
+    ctx.save();
+    ctx.rotate(ang);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = "rgba(20, 12, 32, 0.85)";
+    ctx.beginPath();
+    ctx.moveTo(17, 0); ctx.lineTo(-9, -12); ctx.lineTo(-4, 0); ctx.lineTo(-9, 12); ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(13, 0); ctx.lineTo(-6, -8); ctx.lineTo(-2, 0); ctx.lineTo(-6, 8); ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    // 标签：任务名 + 距离（放在箭头内侧，避免出屏）
+    const label = `${gt.label.length > 12 ? gt.label.slice(0, 12) + "…" : gt.label} · ${distTiles}格`;
+    ctx.font = "12px sans-serif";
+    const tw = ctx.measureText(label).width + 12;
+    let lx = -dx * 26 - tw / 2;
+    const ly = -dy * 26 - 8;
+    lx = Math.max(-ax + 6, Math.min(W - ax - tw - 6, lx));
+    ctx.fillStyle = "rgba(20, 12, 32, 0.82)";
+    ctx.fillRect(Math.round(lx), Math.round(ly), Math.round(tw), 17);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(Math.round(lx) + 0.5, Math.round(ly) + 0.5, Math.round(tw) - 1, 16);
+    ctx.fillStyle = "#fff6dc";
+    ctx.fillText(label, Math.round(lx + 6), Math.round(ly + 13));
     ctx.restore();
   }
 

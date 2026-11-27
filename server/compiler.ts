@@ -17,6 +17,7 @@ import {
   renderUIInSandbox,
 } from "./sandbox";
 import { WorkingTree } from "./repo";
+import { isSeedEntityId, isSeedStarterChunk } from "../shared/world/shrineOrigin";
 import { resolveDestinationChunk } from "./worldRuntime";
 import {
   AgentRuntimeContext,
@@ -127,6 +128,7 @@ export async function checkWorkingTree(
   }
 
   // 2) bible/story.ts
+  let storyCrossCheckData: StoryData | null = null;
   if (wt.read("bible/story.ts") && (shouldCheck("bible/story.ts") || !story)) {
     markChecked("bible/story.ts");
     const ev = await evalWorldModule("bible/story.ts", wt.read("bible/story.ts")!);
@@ -174,6 +176,8 @@ export async function checkWorkingTree(
           }
         }
       }
+      // 主线步骤 completeFlag 跨文件校验推迟到 Step 5 区块/遭遇战/机制全部编译完之后再执行（Step 5.9）
+      if (v.data && shouldCheck("bible/story.ts")) storyCrossCheckData = v.data;
       if (v.data) story = v.data;
     }
   }
@@ -263,12 +267,13 @@ function createSmokeTestContext(
 }
 
   // 4) mechanics/*.ts（先于区块编译，便于区块里 blocksPassageUntilFlag 核对关联机制能否设置解除标记）
-  const mechFiles = wt.list("mechanics").filter((f) => f.endsWith(".ts") && shouldCheck(f));
+  const mechFiles = wt.list("mechanics").filter((f) => f.endsWith(".ts") && (shouldCheck(f) || wt.touched.has(f)));
   for (const file of mechFiles) {
+    const report = shouldCheck(file);
     markChecked(file);
     const srcCode = wt.read(file)!;
     const ev = await evalWorldModuleWithMeta(file, srcCode);
-    diagnostics.push(...ev.diagnostics);
+    if (report) diagnostics.push(...ev.diagnostics);
     if (!ev.value) continue;
     const v = validateMechanic(file, ev.value, "agent", {
       sourcePath: file,
@@ -276,7 +281,7 @@ function createSmokeTestContext(
       hooks: ev.meta.hooks,
       hasOnAction: ev.meta.hasOnAction,
     });
-    diagnostics.push(...v.diagnostics);
+    if (report) diagnostics.push(...v.diagnostics);
     if (!v.data) continue;
     if (ev.meta.hooks.includes("onCombatModifier")) {
       const initGauges: Record<string, number> = {};
@@ -284,11 +289,13 @@ function createSmokeTestContext(
       const mockCtx = createSmokeTestContext(regions, story, chunks, mechanics, initGauges, v.data.initialState);
       const smoke = await invokeMechanicHookInSandbox(file, srcCode, "onCombatModifier", mockCtx);
       if (!smoke.ok) {
-        diagnostics.push({
-          severity: "error",
-          file,
-          message: `hooks.onCombatModifier 试运行失败: ${smoke.error ?? "未知错误"}`,
-        });
+        if (report) {
+          diagnostics.push({
+            severity: "error",
+            file,
+            message: `hooks.onCombatModifier 试运行失败: ${smoke.error ?? "未知错误"}`,
+          });
+        }
         continue;
       }
     }
@@ -296,14 +303,15 @@ function createSmokeTestContext(
   }
 
   // 4.5) encounters/*.ts（Boss 垂直 STG 弹幕战剧本定义）
-  const encounterFiles = wt.list("encounters").filter((f) => f.endsWith(".ts") && shouldCheck(f));
+  const encounterFiles = wt.list("encounters").filter((f) => f.endsWith(".ts") && (shouldCheck(f) || wt.touched.has(f)));
   for (const file of encounterFiles) {
+    const report = shouldCheck(file);
     markChecked(file);
     const ev = await evalWorldModule(file, wt.read(file)!);
-    diagnostics.push(...ev.diagnostics);
+    if (report) diagnostics.push(...ev.diagnostics);
     if (!ev.value) continue;
     const v = validateEncounter(file, ev.value, "agent");
-    diagnostics.push(...v.diagnostics);
+    if (report) diagnostics.push(...v.diagnostics);
     if (v.data) encounters[v.data.id] = v.data;
   }
 
@@ -333,10 +341,9 @@ function createSmokeTestContext(
       if (nb) neighbors[dir] = nb;
     }
     const rawEntities = (ev.value as { entities?: unknown[] } | null)?.entities;
-    const chunkOrigin: "agent" | "seed" =
-      cx === 0 && cy === 0 && (!Array.isArray(rawEntities) || rawEntities.length === 0)
-        ? "seed"
-        : "agent";
+    // 起始片区区块若只含种子自带的 seed_* 实体，仍视为种子区块（不会被误判为 Agent 已生成的外围区块）
+    const onlySeedEntities = !Array.isArray(rawEntities) || rawEntities.every((e) => isSeedEntityId((e as { id?: string } | null)?.id));
+    const chunkOrigin: "agent" | "seed" = isSeedStarterChunk(cx, cy) && onlySeedEntities ? "seed" : "agent";
     const res = compileAndValidateChunk(cx, cy, ev.value, regions, neighbors, chunkOrigin, assets, mechanics);
     diagnostics.push(...res.diagnostics);
     if (res.data) {
@@ -651,6 +658,64 @@ function createSmokeTestContext(
           }
         }
       }
+    }
+  }
+
+  // 5.8) 任务完成点硬闸门：story.questChain 中指向本区块的主线/支线步骤（非抵达型），
+  // 本区块（或其引用的遭遇战 / 任一机制脚本）必须真的能设置该步骤的 completeFlag，
+  // 否则玩家走到目标处却永远完成不了，主线就此断档。
+  if (story?.questChain?.length && checkedChunkCoords.length > 0) {
+    const mechanicSources = wt.list("mechanics").map((f) => wt.read(f) ?? "");
+    for (const item of checkedChunkCoords) {
+      const curChunk = chunks[chunkKey(item.cx, item.cy)];
+      if (!curChunk) continue;
+      const src = wt.read(item.file) ?? "";
+      for (const q of story.questChain) {
+        if (!q || q.autoCompleteOnEnter) continue;
+        if ((q.track ?? "main") === "rumor") continue;
+        if (!Array.isArray(q.targetChunk) || q.targetChunk[0] !== item.cx || q.targetChunk[1] !== item.cy) continue;
+        const flag = q.completeFlag;
+        const inChunk = src.includes(flag) || (src.includes("complete_quest") && src.includes(q.id));
+        const viaEncounter = Object.values(encounters).some((enc) => enc.victoryFlag === flag && src.includes(enc.id));
+        const viaMechanic = mechanicSources.some((m) => m.includes(flag));
+        if (inChunk || viaEncounter || viaMechanic) continue;
+        diagnostics.push({
+          severity: "error",
+          file: item.file,
+          message: `本区块是任务「${q.title}」(${q.id}, ${(q.track ?? "main") === "main" ? "主线" : "支线"}) 的目标区块，但区块里没有任何东西能设置它的完成标记 completeFlag="${flag}"——玩家走到这里将永远无法完成这一步，主线会断档。请让目标人物/物件的对话选项 setFlag: "${flag}"、或战斗 defeatFlag、或在此放置 victoryFlag 为 "${flag}" 的遭遇战（encounterId），或改为在 bible/story.ts 中把该步骤设为 autoCompleteOnEnter: true 的抵达型步骤。`,
+        });
+      }
+    }
+  }
+
+  // 5.9) bible/story.ts 主线步骤 completeFlag 跨文件校验（在区块、遭遇战、机制全部编译后执行）：
+  // 已生成的目标区块里必须真的能完成对应主线步骤；
+  // 但 Phase 1 (plan_world) 只写入 map/regions.ts + bible/story.ts，起始区块 c_0_0 要到 Phase 3 (populate_origin) 才写入开场 NPC，
+  // 因此仅含 seed_* 实体且本轮未被写入/修改的起始片区区块予以豁免（待 Phase 3 写入时由 5.8 闸门硬校验）。
+  if (storyCrossCheckData) {
+    const mechanicSources = wt.list("mechanics").map((f) => wt.read(f) ?? "");
+    for (const q of storyCrossCheckData.questChain ?? []) {
+      if (!q || q.autoCompleteOnEnter || (q.track ?? "main") !== "main") continue;
+      const [tcx, tcy] = q.targetChunk;
+      const target = chunks[chunkKey(tcx, tcy)];
+      if (!target) continue;
+      const targetChunkFile = `map/chunks/c_${tcx}_${tcy}.chunk.ts`;
+      if (
+        isSeedStarterChunk(tcx, tcy) &&
+        !wt.touched.has(targetChunkFile) &&
+        (target.entities ?? []).every((e) => isSeedEntityId(e.id))
+      ) {
+        continue;
+      }
+      const chunkSrc = wt.read(targetChunkFile) ?? JSON.stringify(target);
+      const viaEncounter = Object.values(encounters).some((enc) => enc.victoryFlag === q.completeFlag && chunkSrc.includes(enc.id));
+      const viaMechanic = mechanicSources.some((m) => m.includes(q.completeFlag));
+      if (chunkSrc.includes(q.completeFlag) || viaEncounter || viaMechanic) continue;
+      diagnostics.push({
+        severity: "error",
+        file: "bible/story.ts",
+        message: `主线步骤「${q.title}」(${q.id}) 指向已生成的区块 (${tcx},${tcy})，但那里没有任何东西会设置 completeFlag="${q.completeFlag}"，玩家到了也完成不了。请改成 autoCompleteOnEnter: true 的抵达型步骤，或在该区块的实体对话/战斗中设置这个标记。`,
+      });
     }
   }
 

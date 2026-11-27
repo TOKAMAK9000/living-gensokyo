@@ -18,8 +18,8 @@ import { DialogueBox, DialogueTurn, detectSpeakerRole, isDialogueSessionCurrent 
 import { AgentUIPatchPayload, AgentUIRenderer } from "./components/AgentUIRenderer";
 import {
   GensokyoJournalDrawer, JournalTab, QuestStepWithProvenance, QuestTrackerCard,
-  UNTRACKED_QUEST_ID, applyQuestProvenance, dedupeOverlappingRendezvousQuests,
-  formatQuestCategoryLabel, isRendezvousQuest, mergeQuestSteps, partitionVisibleQuests,
+  UNTRACKED_QUEST_ID, applyQuestProvenance, computeFrontierGuidePoint, dedupeOverlappingRendezvousQuests,
+  formatQuestCategoryLabel, isRendezvousQuest, mergeQuestSteps, partitionVisibleQuests, pickHudQuestStep,
   renderPanelSections,
 } from "./components/QuestTracker";
 import {
@@ -39,6 +39,9 @@ import {
   isEntityLive, isQuestTargetNavigable, relocationToQuestStep, resolveDialogueNodeIndex,
   resolveNextDialogueNodeIndex, resolveQuestTarget,
 } from "../shared/world/questLink";
+import { hasAgentOriginEntities } from "../shared/world/shrineOrigin";
+import { SEED_PROLOGUE_QUESTS } from "../shared/world/seedQuests";
+import { computeQuestFlow } from "../shared/world/questFlow";
 import { TILE_BY_ID } from "../shared/catalog/tiles";
 import { PREFAB_BY_ID } from "../shared/catalog/prefabs";
 
@@ -81,6 +84,14 @@ interface PendingDeparture {
   dir?: "n" | "s" | "w" | "e";
   partingLabel?: string;
   bannerMessage?: string;
+}
+
+interface TitleCardState {
+  key: string;
+  kind: "chapter" | "region";
+  kicker?: string;
+  title: string;
+  sub?: string;
 }
 
 interface QuestDiscoveryToastItem {
@@ -126,15 +137,14 @@ function blurActiveElement(): void {
   }
 }
 
-/** 仅在 Director 完成 regions + story + (0,0) 初始实体落盘后再开放客户端边界预取，防止开局阶段抢跑无关方向 */
+/** 仅在 Director 完成 regions + story + (0,0) Agent 开场人物落盘后再开放客户端边界预取，防止开局阶段抢跑无关方向 */
 function isClientDirectorInitReady(
   regionsData: RegionsData | null,
   storyData: StoryData | null,
   chunksMap: Record<string, ChunkData>,
 ): boolean {
   if (!regionsData || !storyData) return false;
-  const originEntities = chunksMap["0,0"]?.entities?.length ?? 0;
-  return originEntities > 0;
+  return hasAgentOriginEntities(chunksMap["0,0"]);
 }
 
 /** 清洗首尾引号与空白，用于识别 choice.reply 与 nextNode.text 重复开头 */
@@ -190,6 +200,7 @@ export function App() {
   const [discoveredQuestIds, setDiscoveredQuestIds] = useState<string[]>([]);
   const [questProvenance, setQuestProvenance] = useState<Record<string, QuestProvenanceRecord>>({});
   const [questToasts, setQuestToasts] = useState<QuestDiscoveryToastItem[]>([]);
+  const [titleCard, setTitleCard] = useState<TitleCardState | null>(null);
   const [serverPriorityTargets, setServerPriorityTargets] = useState<[number, number][]>([]);
   const [customGrowthPrompt, setCustomGrowthPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
@@ -256,12 +267,28 @@ export function App() {
       sourceNpcName: r.name,
       discoveredVia: "rendezvous" as const,
     }));
+  const departedEntitySet = new Set(departedEntityIds);
+  // 任务流：序章自动续接 + 主线断档时自动显现下一步 / 指向发放人（见 shared/world/questFlow.ts）
+  const questFlow = computeQuestFlow({
+    story,
+    flags,
+    discovered: new Set(discoveredQuestIds),
+    chunks,
+    isEntityVisible: (ent) => isEntityLive(ent, flags, departedEntitySet),
+    openingReady: hasAgentOriginEntities(chunks["0,0"]),
+    playerChunk: [playerCoord.cx, playerCoord.cy],
+  });
+  const effectiveDiscoveredQuestIds = questFlow.guideSteps.length > 0
+    ? [...discoveredQuestIds, ...questFlow.guideSteps.map((g) => g.id)]
+    : discoveredQuestIds;
   const enrichedStoryQuests: QuestStepWithProvenance[] = applyQuestProvenance(story?.questChain ?? [], questProvenance);
   const enrichedDynamicQuests: QuestStepWithProvenance[] = applyQuestProvenance(dynamicQuests, questProvenance);
-  const combinedDynamicQuests = mergeQuestSteps(enrichedDynamicQuests, rendezvousQuests);
+  const combinedDynamicQuests = mergeQuestSteps(
+    questFlow.guideSteps,
+    mergeQuestSteps(mergeQuestSteps(enrichedDynamicQuests, rendezvousQuests), SEED_PROLOGUE_QUESTS),
+  );
   const allQuestSteps = mergeQuestSteps(enrichedStoryQuests, combinedDynamicQuests);
-  const departedEntitySet = new Set(departedEntityIds);
-  const rawActiveVisibleQuests = partitionVisibleQuests(allQuestSteps, flags, discoveredQuestIds).active;
+  const rawActiveVisibleQuests = partitionVisibleQuests(allQuestSteps, flags, effectiveDiscoveredQuestIds).active;
   const activeVisibleQuests = dedupeOverlappingRendezvousQuests(
     rawActiveVisibleQuests,
     chunks,
@@ -272,12 +299,10 @@ export function App() {
   const navigableActiveQuests = activeVisibleQuests.filter((q) =>
     isQuestTargetNavigable(resolveQuestTarget(q, chunks, regions, flags, departedEntitySet)),
   );
-  const activeQuestStep = pinnedQuestId === UNTRACKED_QUEST_ID
-    ? null
-    : (pinnedQuestId ? navigableActiveQuests.find((q) => q.id === pinnedQuestId) : undefined)
-      ?? navigableActiveQuests.find((q) => (q.track ?? "main") === "main" && !isRendezvousQuest(q))
-      ?? navigableActiveQuests[0]
-      ?? null;
+  const pendingMainQuests = activeVisibleQuests.filter((q) =>
+    !navigableActiveQuests.includes(q) && (q.track ?? "main") === "main" && !isRendezvousQuest(q),
+  );
+  const activeQuestStep = pickHudQuestStep(navigableActiveQuests, pendingMainQuests, pinnedQuestId);
   const resolvedActiveTarget = activeQuestStep
     ? resolveQuestTarget(activeQuestStep, chunks, regions, flags, departedEntitySet)
     : null;
@@ -901,6 +926,29 @@ export function App() {
     eng.priorityTargetChunk = resolvedActiveTarget?.chunk ?? activeQuestStep?.targetChunk ?? null;
     eng.trackedTargetEntityId = resolvedActiveTarget?.entity?.id ?? null;
     eng.trackedTargetLabel = resolvedActiveTarget?.displayTargetName ?? null;
+    if (activeQuestStep && resolvedActiveTarget) {
+      if (resolvedActiveTarget.chunkLoaded) {
+        eng.guideTarget = {
+          wx: (resolvedActiveTarget.chunk[0] * CHUNK_SIZE + resolvedActiveTarget.tile[0] + 0.5) * 16,
+          wy: (resolvedActiveTarget.chunk[1] * CHUNK_SIZE + resolvedActiveTarget.tile[1] + 0.5) * 16,
+          label: activeQuestStep.title,
+          main: (activeQuestStep.track ?? "main") === "main",
+        };
+      } else {
+        // 目标尚未生成：指向离目标最近的已生成区块（前沿）的真实可通行出口边缘，玩家走过去就会触发生成
+        const frontierPt = computeFrontierGuidePoint(resolvedActiveTarget.chunk, chunks, customAssets);
+        eng.guideTarget = frontierPt
+          ? {
+              wx: frontierPt.wx,
+              wy: frontierPt.wy,
+              label: `${activeQuestStep.title}（前方生成中）`,
+              main: (activeQuestStep.track ?? "main") === "main",
+            }
+          : null;
+      }
+    } else {
+      eng.guideTarget = null;
+    }
 
     // 汇总高优先级目标：当前追踪目标 → 已发现的主线目标 → 约定等待中的 NPC 目的地 → 服务端调度目标
     const targets: [number, number][] = [];
@@ -935,6 +983,10 @@ export function App() {
     resolvedActiveTarget?.entity?.id,
     resolvedActiveTarget?.chunk?.[0],
     resolvedActiveTarget?.chunk?.[1],
+    resolvedActiveTarget?.tile?.[0],
+    resolvedActiveTarget?.tile?.[1],
+    resolvedActiveTarget?.chunkLoaded,
+    customAssets,
     activeVisibleQuests.length,
     castRelocations.length,
     serverPriorityTargets.length,
@@ -975,6 +1027,79 @@ export function App() {
       });
     }
   }, [playerCoord.cx, playerCoord.cy, chunks, allQuestSteps, flags, discoveredQuestIds, inTitle]);
+
+  // 任务流续接：序章下一步 / 主线下一步（无人发放时）自动显现，玩家永远知道下一步去哪
+  const autoDiscoverKey = questFlow.autoDiscover.join("|");
+  useEffect(() => {
+    if (inTitle || !autoDiscoverKey) return;
+    for (const qid of questFlow.autoDiscover) {
+      const step = allQuestSteps.find((q) => q.id === qid);
+      registerDiscoveredQuest(qid, { step });
+      if (step && (step.track ?? "main") === "main") {
+        setPinnedQuestId(qid);
+        postPlayerEvent({
+          type: "quest_tracked",
+          importance: "normal",
+          summary: `主线自动续接到「${step.title}」→ (${step.targetChunk[0]},${step.targetChunk[1]})`,
+          payload: { questId: step.id, title: step.title, targetRegion: step.targetRegion, targetChunk: step.targetChunk },
+        });
+      }
+    }
+  }, [autoDiscoverKey, inTitle]);
+
+  // 主线指引首次出现（Director 已布置好会发放主线的人物）：置顶追踪并提示
+  const seenGuideIdsRef = useRef<Set<string>>(new Set());
+  const guideKey = questFlow.guideSteps.map((g) => g.id).join("|");
+  useEffect(() => {
+    if (inTitle) return;
+    for (const g of questFlow.guideSteps) {
+      if (seenGuideIdsRef.current.has(g.id)) continue;
+      seenGuideIdsRef.current.add(g.id);
+      setPinnedQuestId(g.id);
+      pushQuestDiscoveryToast({ ...g }, undefined);
+    }
+  }, [guideKey, inTitle]);
+
+  // 主线达成横幅
+  const mainDoneRef = useRef<{ storyTitle: string; done: number } | null>(null);
+  useEffect(() => {
+    if (inTitle || !story) return;
+    const prev = mainDoneRef.current;
+    mainDoneRef.current = { storyTitle: story.title, done: questFlow.mainDone };
+    if (!prev || prev.storyTitle !== story.title || questFlow.mainDone <= prev.done) return;
+    const mains = (story.questChain ?? []).filter((q) => (q.track ?? "main") === "main");
+    const justDone = mains.filter((q) => flags[q.completeFlag]).pop();
+    if (justDone) showBanner(`✦ 主线达成：${justDone.title}（${questFlow.mainDone}/${questFlow.mainTotal}）`);
+  }, [questFlow.mainDone, story?.title, inTitle]);
+
+  // 章节标题卡 & 区域标题卡
+  const lastChapterKeyRef = useRef<string | null>(null);
+  const lastRegionKeyRef = useRef<string | null>(null);
+  function showTitleCard(card: Omit<TitleCardState, "key">, ms: number) {
+    const key = `${card.kind}:${card.title}:${Date.now()}`;
+    setTitleCard({ ...card, key });
+    setTimeout(() => setTitleCard((cur) => (cur?.key === key ? null : cur)), ms);
+  }
+  useEffect(() => {
+    if (inTitle || !story || questFlow.chapterIndex === null) return;
+    const key = `${story.title}#${questFlow.chapterIndex}`;
+    if (lastChapterKeyRef.current === key) return;
+    lastChapterKeyRef.current = key;
+    const ch = story.chapters[questFlow.chapterIndex];
+    if (!ch) return;
+    showTitleCard({ kind: "chapter", kicker: story.title, title: ch.title, sub: ch.summary }, 6500);
+  }, [inTitle, story?.title, questFlow.chapterIndex]);
+  const curRegionKey = chunks[chunkKey(playerCoord.cx, playerCoord.cy)]?.region ?? null;
+  useEffect(() => {
+    if (inTitle || !curRegionKey) return;
+    const prev = lastRegionKeyRef.current;
+    lastRegionKeyRef.current = curRegionKey;
+    if (prev === null || prev === curRegionKey) return;
+    if (titleCard?.kind === "chapter") return;
+    const reg = regions?.regions.find((r) => r.id === curRegionKey);
+    const ch = chunks[chunkKey(playerCoord.cx, playerCoord.cy)];
+    showTitleCard({ kind: "region", title: reg?.name ?? ch?.title ?? "", sub: reg?.description }, 3600);
+  }, [curRegionKey, inTitle]);
 
   // PT-2 / PT-4：打开标题页、对话、大地图、抽屉或 Boss STG 时冻结主画布移动与战斗输入
   useEffect(() => {
@@ -1042,8 +1167,12 @@ export function App() {
                 sourceNpcName: s.activeQuestStep.sourceNpcName ?? null,
                 targetChunk: s.resolvedActiveTarget?.chunk ?? s.activeQuestStep.targetChunk,
                 targetName: s.resolvedActiveTarget?.displayTargetName ?? s.activeQuestStep.targetName,
+                targetTile: s.resolvedActiveTarget?.tile ?? null,
+                targetEntityId: s.resolvedActiveTarget?.entity?.id ?? null,
+                targetLoaded: s.resolvedActiveTarget?.chunkLoaded ?? false,
               })
             : null,
+          guideTarget: eng?.guideTarget ? Object.freeze({ ...eng.guideTarget }) : null,
           activeDialogue: s.activeDialogue
             ? Object.freeze({
                 entityId: s.activeDialogue.entity.id,
@@ -1296,6 +1425,9 @@ export function App() {
     });
     es.addEventListener("world-reset", (e) => {
       const data = JSON.parse((e as MessageEvent).data);
+      lastChapterKeyRef.current = null;
+      lastRegionKeyRef.current = null;
+      setTitleCard(null);
       applyServerState(data, engine, "instant");
     });
 
@@ -1832,6 +1964,11 @@ export function App() {
     setCastRelocations([]);
     setDynamicQuests([]);
     discoveredQuestIdsRef.current.clear();
+    seenGuideIdsRef.current.clear();
+    lastChapterKeyRef.current = null;
+    lastRegionKeyRef.current = null;
+    mainDoneRef.current = null;
+    setTitleCard(null);
     setDiscoveredQuestIds([]);
     setQuestProvenance({});
     setQuestToasts([]);
@@ -1901,6 +2038,9 @@ export function App() {
     if (restoreRes?.ok) {
       applyServerState(restoreRes, engine, "instant");
     }
+    lastChapterKeyRef.current = null;
+    lastRegionKeyRef.current = null;
+    setTitleCard(null);
 
     const activeHead =
       restoreRes && typeof restoreRes.head === "string"
@@ -2445,6 +2585,10 @@ export function App() {
       },
     });
 
+    if (choice.heal) {
+      engineRef.current?.healPlayer();
+      showBanner("✦ 体力与灵力已恢复");
+    }
     if (choice.unlockMechanic) {
       const mid = choice.unlockMechanic;
       if (compiledMechanics[mid]) {
@@ -2968,6 +3112,15 @@ export function App() {
         </div>
       )}
 
+      {/* 章节 / 区域标题卡（纯展示，不拦截输入） */}
+      {titleCard && !inTitle && !mapExpanded && !drawer && !activeBattle && (
+        <div key={titleCard.key} className={`scene-title-card scene-title-card-${titleCard.kind}`} data-testid="title-card">
+          {titleCard.kicker && <div className="scene-title-card-kicker">{titleCard.kicker}</div>}
+          <div className="scene-title-card-title">{titleCard.title}</div>
+          {titleCard.sub && <div className="scene-title-card-sub">{titleCard.sub}</div>}
+        </div>
+      )}
+
       {/* PT-5：后台 LLM 401/402 等致命鉴权/余额错误时给出清晰克制的非阻塞提示（遵守 SEED_SCOPE.md §6） */}
       {llmError && !llmErrorDismissed && (
         <div className="llm-fatal-banner" role="alert" data-testid="llm-fatal-banner">
@@ -3166,7 +3319,7 @@ export function App() {
                   <QuestTrackerCard
                     story={story}
                     dynamicQuests={combinedDynamicQuests}
-                    discoveredQuestIds={discoveredQuestIds}
+                    discoveredQuestIds={effectiveDiscoveredQuestIds}
                     questProvenance={questProvenance}
                     chunks={chunks}
                     regions={regions}
@@ -3399,7 +3552,7 @@ export function App() {
             <GensokyoJournalDrawer
               story={story}
               dynamicQuests={combinedDynamicQuests}
-              discoveredQuestIds={discoveredQuestIds}
+              discoveredQuestIds={effectiveDiscoveredQuestIds}
               questProvenance={questProvenance}
               chunks={chunks}
               regions={regions}
@@ -3493,7 +3646,7 @@ export function App() {
                   clues,
                   story,
                   dynamicQuests: combinedDynamicQuests,
-                  discoveredQuestIds,
+                  discoveredQuestIds: effectiveDiscoveredQuestIds,
                   chunks,
                   regions,
                   departedEntityIds,
@@ -3695,7 +3848,7 @@ export function App() {
             playerCoord={playerCoord}
             activeQuestStep={activeQuestStep}
             activeQuests={activeVisibleQuests}
-            discoveredQuestIds={discoveredQuestIds}
+            discoveredQuestIds={effectiveDiscoveredQuestIds}
             dynamicQuests={combinedDynamicQuests}
             onPinQuest={handlePinQuest}
             onUntrackQuest={handleUntrackQuest}
@@ -3794,6 +3947,7 @@ export function App() {
             <StgBattleOverlay
               encounter={activeBattle.encounter}
               character={character}
+              combatModifiers={combatModifiers}
               onVictory={handleBattleVictory}
               onRetreat={handleBattleRetreat}
               onSnapshotChange={(snap: StgSnapshot) => {

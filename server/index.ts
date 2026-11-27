@@ -39,8 +39,8 @@ import {
   invokeUIEventInSandbox,
   renderUIInSandbox,
 } from "./sandbox";
-import { createFixedShrineOriginChunk } from "../shared/world/shrineOrigin";
-import { chunkDataToSourceTS } from "../shared/world/serialize";
+import { createSeedStarterBundle } from "../shared/world/shrineOrigin";
+import { chunkDataToSourceTS, customAssetToSourceTS, encounterToSourceTS } from "../shared/world/serialize";
 import {
   AgentRuntimeContext,
   AgentUINode,
@@ -368,8 +368,8 @@ function pushTrace(ev: TraceEvent) {
 }
 
 /**
- * 初始化固定开场种子：仅挂载 (0,0) 博丽神社固定地形与建筑（零预置实体），
- * 以及只读 seed/ 参考资料。绝不预设外部区域布局、剧本、任务或兜底内容。
+ * 初始化固定开场种子：挂载博丽神社精品起始片区（(0,0) 境内 + (0,1) 南参道 + (1,0) 东麓灵泉与 4 符卡结界试炼坛）
+ * 及只读 seed/ 参考资料。绝不预设特定原作异变主线、原作引导 NPC 或片区之外的世界布局。
  */
 function initWorldForGame(gameId: string, character: PlayerCharacterId = "reimu") {
   campaignSeq += 1;
@@ -383,18 +383,26 @@ function initWorldForGame(gameId: string, character: PlayerCharacterId = "reimu"
   rotateCampaignSession(currentGameId, currentCharacter);
 
   const files = loadSeedFiles();
-  const originChunk = createFixedShrineOriginChunk();
-  files["map/chunks/c_0_0.chunk.ts"] = chunkDataToSourceTS(originChunk);
+  const starter = createSeedStarterBundle();
+  for (const ch of Object.values(starter.chunks)) {
+    files[`map/chunks/c_${ch.cx}_${ch.cy}.chunk.ts`] = chunkDataToSourceTS(ch);
+  }
+  for (const asset of Object.values(starter.assets)) {
+    files[`assets/${asset.id}.asset.ts`] = customAssetToSourceTS(asset);
+  }
+  for (const enc of Object.values(starter.encounters)) {
+    files[`encounters/${enc.id}.encounter.ts`] = encounterToSourceTS(enc);
+  }
 
-  repo = new WorldRepo(files, `init(${currentGameId}/${currentCharacter}): 固定起始神社`);
+  repo = new WorldRepo(files, `init(${currentGameId}/${currentCharacter}): 博丽神社起始片区`);
   compiled = {
     regions: null,
     story: null,
-    chunks: { "0,0": originChunk },
+    chunks: { ...starter.chunks },
     mechanics: {},
     panels: {},
-    assets: {},
-    encounters: {},
+    assets: { ...starter.assets },
+    encounters: { ...starter.encounters },
   };
   inFlightChunks.clear();
   inFlightGrowth.clear();
@@ -414,7 +422,7 @@ function initWorldForGame(gameId: string, character: PlayerCharacterId = "reimu"
     ts: Date.now(),
     agent: "system",
     action: `初始化固定开场（${game.titleZh} · 主角：${hero.name}）`,
-    detail: `仅挂载固定起始博丽神社 (0,0)（无预置 NPC、任务或外部地图），玩家主角为「${hero.name}」，其余全部交由 Agent 实时生成`,
+    detail: `已挂载博丽神社精品起始片区（(0,0) 境内 / (0,1) 南参道 / (-1,0) 西翼红叶擂台 / (1,0) 东翼灵泉试炼坛），主角「${hero.name}」，外部世界与异变主线由 Agent 实时生成`,
     status: "ok",
   });
 }

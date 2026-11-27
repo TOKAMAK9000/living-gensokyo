@@ -11,9 +11,10 @@
 import { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
-  ChunkData, ClueDef, ItemDef, MechanicActionDef, MechanicDef,
+  CHUNK_SIZE, ChunkData, ClueDef, CustomAssetDef, ItemDef, MechanicActionDef, MechanicDef,
   QuestStep, RegionsData, StoryData, UIPanelDef, UIPanelSection,
 } from "../../shared/world/types";
+import { isTilePassableInChunk } from "../../shared/world/validator";
 import { isQuestTargetNavigable, resolveQuestTarget } from "../../shared/world/questLink";
 import type { DialogueTurn } from "./DialogueBox";
 
@@ -114,6 +115,24 @@ export function partitionVisibleQuests(
   return { active, completed };
 }
 
+/**
+ * HUD 追踪目标选择：玩家置顶 > 已生成的主线 > 生成中的主线 > 其他已生成任务。
+ * 主线目标区块尚未生成时依然追踪它（箭头指向最近的已生成前沿），避免「主线断档、不知道玩什么」。
+ */
+export function pickHudQuestStep(
+  navigable: QuestStepWithProvenance[],
+  pendingMain: QuestStepWithProvenance[],
+  pinnedId: string | null,
+): QuestStepWithProvenance | null {
+  if (pinnedId === UNTRACKED_QUEST_ID) return null;
+  const isMain = (s: QuestStepWithProvenance) => (s.track ?? "main") === "main" && !isRendezvousQuest(s);
+  if (pinnedId) {
+    const pinned = navigable.find((s) => s.id === pinnedId) ?? pendingMain.find((s) => s.id === pinnedId);
+    if (pinned) return pinned;
+  }
+  return navigable.find(isMain) ?? pendingMain[0] ?? navigable[0] ?? null;
+}
+
 export function pickTrackedQuestStep(
   steps: QuestStepWithProvenance[],
   flags: Record<string, boolean>,
@@ -128,6 +147,96 @@ export function pickTrackedQuestStep(
     if (found) return found;
   }
   return active.find((s) => (s.track ?? "main") === "main" && !isRendezvousQuest(s)) ?? active[0];
+}
+
+/**
+ * 当目标区块尚未生成时，从已加载区块中选取离目标曼哈顿距离最近、且朝向目标一侧确实存在可通行边缘地块的区块，
+ * 返回该真实出口边缘的中位数可通行地块中心 `{ wx, wy }`，避免盲目指向墙体或悬崖。
+ * 优先主位移轴朝向边，其次另一朝向目标的开放边；若全被阻挡则退回最近已加载区块中心。
+ */
+export function computeFrontierGuidePoint(
+  targetChunk: [number, number],
+  chunks: Record<string, ChunkData>,
+  customAssets?: Record<string, CustomAssetDef>,
+): { wx: number; wy: number } | null {
+  const loaded = Object.values(chunks);
+  if (loaded.length === 0) return null;
+
+  const [tcx, tcy] = targetChunk;
+
+  const collectPassableBorderPoints = (
+    ch: ChunkData,
+    axis: "n" | "s" | "w" | "e",
+  ): { wx: number; wy: number }[] => {
+    const pts: { wx: number; wy: number }[] = [];
+    if (axis === "n" || axis === "s") {
+      const ly = axis === "n" ? 0 : CHUNK_SIZE - 1;
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        if (isTilePassableInChunk(ch, lx, ly, customAssets)) {
+          pts.push({
+            wx: (ch.cx * CHUNK_SIZE + lx + 0.5) * 16,
+            wy: (ch.cy * CHUNK_SIZE + ly + 0.5) * 16,
+          });
+        }
+      }
+    } else {
+      const lx = axis === "w" ? 0 : CHUNK_SIZE - 1;
+      for (let ly = 0; ly < CHUNK_SIZE; ly++) {
+        if (isTilePassableInChunk(ch, lx, ly, customAssets)) {
+          pts.push({
+            wx: (ch.cx * CHUNK_SIZE + lx + 0.5) * 16,
+            wy: (ch.cy * CHUNK_SIZE + ly + 0.5) * 16,
+          });
+        }
+      }
+    }
+    return pts;
+  };
+
+  interface Candidate {
+    ch: ChunkData;
+    dist: number;
+    primaryPts: { wx: number; wy: number }[];
+    secondaryPts: { wx: number; wy: number }[];
+  }
+
+  const candidates: Candidate[] = [];
+  for (const ch of loaded) {
+    const dx = tcx - ch.cx;
+    const dy = tcy - ch.cy;
+    const dist = Math.abs(dx) + Math.abs(dy);
+
+    const vEdge: "n" | "s" | null = dy < 0 ? "n" : dy > 0 ? "s" : null;
+    const hEdge: "w" | "e" | null = dx < 0 ? "w" : dx > 0 ? "e" : null;
+
+    const primaryEdge = Math.abs(dy) >= Math.abs(dx) ? (vEdge ?? hEdge) : (hEdge ?? vEdge);
+    const secondaryEdge = primaryEdge === vEdge ? hEdge : vEdge;
+
+    const primaryPts = primaryEdge ? collectPassableBorderPoints(ch, primaryEdge) : [];
+    const secondaryPts = secondaryEdge ? collectPassableBorderPoints(ch, secondaryEdge) : [];
+    candidates.push({ ch, dist, primaryPts, secondaryPts });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.dist !== b.dist) return a.dist - b.dist;
+    const aHasPrimary = a.primaryPts.length > 0 ? 0 : 1;
+    const bHasPrimary = b.primaryPts.length > 0 ? 0 : 1;
+    if (aHasPrimary !== bHasPrimary) return aHasPrimary - bHasPrimary;
+    return a.ch.cy - b.ch.cy || a.ch.cx - b.ch.cx;
+  });
+
+  for (const cand of candidates) {
+    const pts = cand.primaryPts.length > 0 ? cand.primaryPts : cand.secondaryPts;
+    if (pts.length > 0) {
+      return pts[Math.floor(pts.length / 2)];
+    }
+  }
+
+  const closest = candidates[0].ch;
+  return {
+    wx: (closest.cx * CHUNK_SIZE + CHUNK_SIZE / 2) * 16,
+    wy: (closest.cy * CHUNK_SIZE + CHUNK_SIZE / 2) * 16,
+  };
 }
 
 function questMatchesActorNameOrId(
@@ -476,16 +585,13 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
   const departedSet = new Set(departedEntityIds);
   const { active: rawActive } = partitionVisibleQuests(questChain, flags, discoveredQuestIds);
   const allActive = dedupeOverlappingRendezvousQuests(rawActive, chunks, regions, flags, departedSet);
-  // 双保险：HUD 追踪卡只导航“目标区块已实际生成加载”的任务，绝不把玩家指去未生成黑墙
-  const active = allActive.filter((s) =>
+  // 已生成目标优先；主线目标尚未生成时也照样展示（标注「前方境域生成中」），主线永不从 HUD 消失
+  const navigable = allActive.filter((s) =>
     isQuestTargetNavigable(resolveQuestTarget(s, chunks, regions, flags, departedSet)),
   );
-  const activeStep = pinnedQuestId === UNTRACKED_QUEST_ID
-    ? null
-    : (pinnedQuestId ? active.find((s) => s.id === pinnedQuestId) : undefined)
-      ?? active.find((s) => (s.track ?? "main") === "main" && !isRendezvousQuest(s))
-      ?? active[0]
-      ?? null;
+  const pendingMain = allActive.filter((s) => !navigable.includes(s) && (s.track ?? "main") === "main" && !isRendezvousQuest(s));
+  const active = [...navigable, ...pendingMain];
+  const activeStep = pickHudQuestStep(navigable, pendingMain, pinnedQuestId);
 
   // B-1 / B-4：0 个已发现进行中任务时，左上角仅保留地名，绝不渲染空任务框或剧透任务！
   if (active.length === 0) {
@@ -522,6 +628,7 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
   }
 
   const resolvedActive = resolveQuestTarget(activeStep, chunks, regions, flags, departedSet);
+  const targetPending = !resolvedActive.chunkLoaded;
   const activeDirShort = formatShortDirection(playerCoord.cx, playerCoord.cy, resolvedActive.chunk);
   const activeDirLong = formatChunkDirection(playerCoord.cx, playerCoord.cy, resolvedActive.chunk);
   const isRendezvous = isRendezvousQuest(activeStep);
@@ -603,7 +710,7 @@ export function QuestTrackerCard(props: QuestTrackerCardProps) {
 
       <div className="quest-pin-meta">
         <span className="quest-pin-target">→ {targetDisplay}</span>
-        <span className="quest-pin-dir">🧭 {activeDirLong}</span>
+        <span className="quest-pin-dir">🧭 {activeDirLong}{targetPending ? " · 前方境域生成中" : ""}</span>
       </div>
 
       {activeStep.sourceNpcName && (

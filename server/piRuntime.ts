@@ -46,7 +46,7 @@ import type { LlmErrorNotice } from "../shared/world/types";
 
 export const DEFAULT_MAX_IDENTICAL_ERRORS = 3;
 export const DEFAULT_MAX_NUDGES = 4;
-export const DEFAULT_MAX_TOOL_CALLS = 28;
+export const DEFAULT_MAX_TOOL_CALLS = 40;
 export const BUILDER_ROTATE_TOKEN_THRESHOLD = 32_000;
 export const BUILDER_ROTATE_MAX_TASKS = 5;
 

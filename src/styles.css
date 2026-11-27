@@ -1470,3 +1470,66 @@ canvas {
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* ───────── 章节 / 区域标题卡 ───────── */
+.scene-title-card {
+  position: absolute;
+  left: 50%;
+  top: 22%;
+  transform: translateX(-50%);
+  z-index: 40;
+  pointer-events: none;
+  text-align: center;
+  max-width: min(720px, 86vw);
+  padding: 18px 42px 20px;
+  background: radial-gradient(ellipse at center, rgba(14, 8, 24, 0.82) 0%, rgba(14, 8, 24, 0.55) 60%, rgba(14, 8, 24, 0) 100%);
+  animation: scene-title-card-life 6.5s ease-in-out forwards;
+}
+.scene-title-card-region {
+  top: 16%;
+  animation-duration: 3.6s;
+}
+.scene-title-card-kicker {
+  font-size: 13px;
+  letter-spacing: 0.3em;
+  color: rgba(255, 214, 140, 0.8);
+  margin-bottom: 6px;
+}
+.scene-title-card-title {
+  font-size: 34px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: #ffe6a8;
+  text-shadow: 0 0 14px rgba(255, 170, 60, 0.55), 0 3px 0 #3a1720;
+}
+.scene-title-card-region .scene-title-card-title {
+  font-size: 26px;
+  color: #f4f0ff;
+  text-shadow: 0 0 12px rgba(160, 120, 255, 0.55), 0 2px 0 #1a1030;
+}
+.scene-title-card-title::before,
+.scene-title-card-title::after {
+  content: "";
+  display: inline-block;
+  width: 56px;
+  height: 2px;
+  margin: 0 16px;
+  vertical-align: middle;
+  background: linear-gradient(90deg, rgba(255, 214, 140, 0), rgba(255, 214, 140, 0.9));
+}
+.scene-title-card-title::after {
+  background: linear-gradient(90deg, rgba(255, 214, 140, 0.9), rgba(255, 214, 140, 0));
+}
+.scene-title-card-sub {
+  margin-top: 10px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: rgba(244, 236, 220, 0.92);
+  text-shadow: 0 1px 2px #000;
+}
+@keyframes scene-title-card-life {
+  0% { opacity: 0; transform: translateX(-50%) translateY(10px); }
+  12% { opacity: 1; transform: translateX(-50%) translateY(0); }
+  82% { opacity: 1; }
+  100% { opacity: 0; transform: translateX(-50%) translateY(-6px); }
+}
