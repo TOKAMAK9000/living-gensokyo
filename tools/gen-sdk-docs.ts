@@ -106,9 +106,84 @@ export interface OverworldEnemyCombatDef {
   damage: number;
   defeatFlag?: string;
   dropItem?: ItemDef;
+  /** 可选：多段弹幕循环（每次开火依次切换，组合出精英怪/中 Boss 的连段） */
+  patterns?: OverworldEnemyPattern[];
+  /** 可选：体型缩放 1~3（同时放大受击判定与接触判定） */
+  scale?: number;
+  /** 可选：精英/中 Boss —— 头顶显示名字与加长血条，血量低于一半时射速提升 */
+  elite?: boolean;
 }
 
-export type DanmakuPatternType = "ring" | "spiral" | "aimed" | "fan" | "laser" | "rain" | "burst" | "freeze";
+export type BossTier = "minor" | "stage" | "major" | "final";
+
+export type DanmakuPatternType =
+  | "ring"
+  | "spiral"
+  | "aimed"
+  | "fan"
+  | "laser"
+  | "curve_laser"
+  | "rain"
+  | "burst"
+  | "freeze"
+  | "flower"
+  | "polygon"
+  | "cross"
+  | "orbit_satellites"
+  | "homing_orb";
+
+export type DanmakuBulletShape =
+  | "orb"
+  | "rice"
+  | "needle"
+  | "star"
+  | "amulet"
+  | "crystal"
+  | "petal"
+  | "kunai"
+  | "knife"
+  | "butterfly"
+  | "ring_orb"
+  | "fireball"
+  | "laser";
+
+export type DanmakuOriginMode = "boss" | "satellites" | "top_edge" | "side_edges" | "corners" | "random_top";
+export type DanmakuAimMode = "fixed" | "aimed" | "snipe_offset" | "sweep" | "random";
+
+export interface DanmakuSplitDef {
+  atSec: number;
+  count: number;
+  speed?: number;
+  spreadAngle?: number;
+  aimAtPlayer?: boolean;
+  color?: string;
+  bulletShape?: DanmakuBulletShape;
+  bulletRadius?: number;
+  angularVelocity?: number;
+  accel?: number;
+  keepParent?: boolean;
+}
+
+export interface DanmakuSpeedChangeDef {
+  atSec: number;
+  targetSpeed: number;
+  durationSec?: number;
+}
+
+export interface DanmakuAngleChangeDef {
+  atSec: number;
+  deltaAngle?: number;
+  aimAtPlayer?: boolean;
+  jitter?: number;
+}
+
+export interface StgSatelliteDef {
+  count: number;
+  orbitRadius: number;
+  orbitSpeed: number;
+  color?: string;
+  mode?: "orbit_boss" | "wings" | "arena_corners";
+}
 
 export interface DanmakuPatternDef {
   type: DanmakuPatternType;
@@ -116,27 +191,85 @@ export interface DanmakuPatternDef {
   intervalMs?: number;
   speed?: number;
   color?: string;
-  bulletShape?: "orb" | "rice" | "needle" | "star" | "amulet" | "laser";
+  secondaryColor?: string;
+  bulletShape?: DanmakuBulletShape;
   bulletRadius?: number;
   spreadAngle?: number;
   spinSpeed?: number;
+  spinAccel?: number;
   layers?: number;
   delayMs?: number;
+  origin?: DanmakuOriginMode;
+  offsetX?: number;
+  offsetY?: number;
+  aimMode?: DanmakuAimMode;
+  aimAtPlayer?: boolean;
+  baseAngle?: number;
+  angleOffset?: number;
+  alternateDir?: boolean;
+  doubleHelix?: boolean;
+  sweepAmp?: number;
+  sweepFreq?: number;
+  petals?: number;
+  sides?: number;
+  speedGradient?: number;
+  burstCount?: number;
+  burstGapMs?: number;
+  burstSpeedStep?: number;
+  burstAngleStep?: number;
+  activeAfterSec?: number;
+  activeUntilSec?: number;
+  cycleOnSec?: number;
+  cycleOffSec?: number;
+  accel?: number;
+  minSpeed?: number;
+  maxSpeed?: number;
+  gravity?: number;
+  angularVelocity?: number;
+  angularAccel?: number;
+  wobbleAmp?: number;
+  wobbleFreq?: number;
+  homingTurnRate?: number;
+  homingDurationSec?: number;
+  bounceCount?: number;
+  bounceWalls?: "sides" | "top" | "all";
+  postBounceColor?: string;
+  split?: DanmakuSplitDef;
+  speedChange?: DanmakuSpeedChangeDef;
+  angleChange?: DanmakuAngleChangeDef;
+  freezeAt?: number;
+  unfreezeAt?: number;
+  postFreezeSpeed?: number;
+  postFreezeAim?: "random" | "aimed" | "radial" | "tangent";
+  laserWidth?: number;
+  laserLength?: number;
+  telegraphSec?: number;
+  activeSec?: number;
+  laserSweepRate?: number;
+  curveLength?: number;
 }
 
 export interface SpellCardPhaseDef {
   name?: string;
   isSpellCard: boolean;
+  survival?: boolean;
   hp: number;
   durationSec: number;
   patterns: DanmakuPatternDef[];
-  moveStyle?: "hover" | "patrol" | "figure8" | "teleport" | "chase" | "center";
+  satellites?: StgSatelliteDef;
+  moveStyle?: "hover" | "patrol" | "figure8" | "orbit" | "teleport" | "chase" | "center" | "dash" | "waypoints";
+  waypoints?: [number, number][];
+  enrageBelowHpRatio?: number;
+  enrageRateMultiplier?: number;
+  flavorText?: string;
 }
 
 export interface EncounterDef {
   id: string;
   bossName: string;
   bossTitle?: string;
+  /** Boss 重要度等级，决定硬校验的最少符卡数量：minor>=4, stage>=5, major>=6, final>=8 */
+  bossTier?: BossTier;
   bossAppearance?: WorldEntity["appearance"];
   arenaTheme?: string;
   phases: SpellCardPhaseDef[];
@@ -179,6 +312,7 @@ export type WorldEffect =
       encounterId?: string;
       bossName?: string;
       bossTitle?: string;
+      bossTier?: BossTier;
       bossAppearance?: WorldEntity["appearance"];
       victoryFlag?: string;
       phases?: SpellCardPhaseDef[];

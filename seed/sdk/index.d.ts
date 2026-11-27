@@ -37,9 +37,84 @@ export interface OverworldEnemyCombatDef {
   damage: number;
   defeatFlag?: string;
   dropItem?: ItemDef;
+  /** 可选：多段弹幕循环（每次开火依次切换，组合出精英怪/中 Boss 的连段） */
+  patterns?: OverworldEnemyPattern[];
+  /** 可选：体型缩放 1~3（同时放大受击判定与接触判定） */
+  scale?: number;
+  /** 可选：精英/中 Boss —— 头顶显示名字与加长血条，血量低于一半时射速提升 */
+  elite?: boolean;
 }
 
-export type DanmakuPatternType = "ring" | "spiral" | "aimed" | "fan" | "laser" | "rain" | "burst" | "freeze";
+export type BossTier = "minor" | "stage" | "major" | "final";
+
+export type DanmakuPatternType =
+  | "ring"
+  | "spiral"
+  | "aimed"
+  | "fan"
+  | "laser"
+  | "curve_laser"
+  | "rain"
+  | "burst"
+  | "freeze"
+  | "flower"
+  | "polygon"
+  | "cross"
+  | "orbit_satellites"
+  | "homing_orb";
+
+export type DanmakuBulletShape =
+  | "orb"
+  | "rice"
+  | "needle"
+  | "star"
+  | "amulet"
+  | "crystal"
+  | "petal"
+  | "kunai"
+  | "knife"
+  | "butterfly"
+  | "ring_orb"
+  | "fireball"
+  | "laser";
+
+export type DanmakuOriginMode = "boss" | "satellites" | "top_edge" | "side_edges" | "corners" | "random_top";
+export type DanmakuAimMode = "fixed" | "aimed" | "snipe_offset" | "sweep" | "random";
+
+export interface DanmakuSplitDef {
+  atSec: number;
+  count: number;
+  speed?: number;
+  spreadAngle?: number;
+  aimAtPlayer?: boolean;
+  color?: string;
+  bulletShape?: DanmakuBulletShape;
+  bulletRadius?: number;
+  angularVelocity?: number;
+  accel?: number;
+  keepParent?: boolean;
+}
+
+export interface DanmakuSpeedChangeDef {
+  atSec: number;
+  targetSpeed: number;
+  durationSec?: number;
+}
+
+export interface DanmakuAngleChangeDef {
+  atSec: number;
+  deltaAngle?: number;
+  aimAtPlayer?: boolean;
+  jitter?: number;
+}
+
+export interface StgSatelliteDef {
+  count: number;
+  orbitRadius: number;
+  orbitSpeed: number;
+  color?: string;
+  mode?: "orbit_boss" | "wings" | "arena_corners";
+}
 
 export interface DanmakuPatternDef {
   type: DanmakuPatternType;
@@ -47,27 +122,85 @@ export interface DanmakuPatternDef {
   intervalMs?: number;
   speed?: number;
   color?: string;
-  bulletShape?: "orb" | "rice" | "needle" | "star" | "amulet" | "laser";
+  secondaryColor?: string;
+  bulletShape?: DanmakuBulletShape;
   bulletRadius?: number;
   spreadAngle?: number;
   spinSpeed?: number;
+  spinAccel?: number;
   layers?: number;
   delayMs?: number;
+  origin?: DanmakuOriginMode;
+  offsetX?: number;
+  offsetY?: number;
+  aimMode?: DanmakuAimMode;
+  aimAtPlayer?: boolean;
+  baseAngle?: number;
+  angleOffset?: number;
+  alternateDir?: boolean;
+  doubleHelix?: boolean;
+  sweepAmp?: number;
+  sweepFreq?: number;
+  petals?: number;
+  sides?: number;
+  speedGradient?: number;
+  burstCount?: number;
+  burstGapMs?: number;
+  burstSpeedStep?: number;
+  burstAngleStep?: number;
+  activeAfterSec?: number;
+  activeUntilSec?: number;
+  cycleOnSec?: number;
+  cycleOffSec?: number;
+  accel?: number;
+  minSpeed?: number;
+  maxSpeed?: number;
+  gravity?: number;
+  angularVelocity?: number;
+  angularAccel?: number;
+  wobbleAmp?: number;
+  wobbleFreq?: number;
+  homingTurnRate?: number;
+  homingDurationSec?: number;
+  bounceCount?: number;
+  bounceWalls?: "sides" | "top" | "all";
+  postBounceColor?: string;
+  split?: DanmakuSplitDef;
+  speedChange?: DanmakuSpeedChangeDef;
+  angleChange?: DanmakuAngleChangeDef;
+  freezeAt?: number;
+  unfreezeAt?: number;
+  postFreezeSpeed?: number;
+  postFreezeAim?: "random" | "aimed" | "radial" | "tangent";
+  laserWidth?: number;
+  laserLength?: number;
+  telegraphSec?: number;
+  activeSec?: number;
+  laserSweepRate?: number;
+  curveLength?: number;
 }
 
 export interface SpellCardPhaseDef {
   name?: string;
   isSpellCard: boolean;
+  survival?: boolean;
   hp: number;
   durationSec: number;
   patterns: DanmakuPatternDef[];
-  moveStyle?: "hover" | "patrol" | "figure8" | "teleport" | "chase" | "center";
+  satellites?: StgSatelliteDef;
+  moveStyle?: "hover" | "patrol" | "figure8" | "orbit" | "teleport" | "chase" | "center" | "dash" | "waypoints";
+  waypoints?: [number, number][];
+  enrageBelowHpRatio?: number;
+  enrageRateMultiplier?: number;
+  flavorText?: string;
 }
 
 export interface EncounterDef {
   id: string;
   bossName: string;
   bossTitle?: string;
+  /** Boss 重要度等级，决定硬校验的最少符卡数量：minor>=4, stage>=5, major>=6, final>=8 */
+  bossTier?: BossTier;
   bossAppearance?: WorldEntity["appearance"];
   arenaTheme?: string;
   phases: SpellCardPhaseDef[];
@@ -110,6 +243,7 @@ export type WorldEffect =
       encounterId?: string;
       bossName?: string;
       bossTitle?: string;
+      bossTier?: BossTier;
       bossAppearance?: WorldEntity["appearance"];
       victoryFlag?: string;
       phases?: SpellCardPhaseDef[];
@@ -141,20 +275,14 @@ export interface DialogueNode {
   speaker: string;
   title?: string;
   text: string;
-  /** 可选：进入/推进该节点时自动执行的标记、道具、线索与世界效果 */
-  setFlag?: string;
-  giveItem?: ItemDef;
-  addClue?: ClueDef;
-  effects?: WorldEffect[];
   choices?: DialogueChoice[];
-  nextNode?: number | string | null;
 }
 
 export interface WorldEntity {
   id: string;
   /** 可选：跨区块角色规范标识（如 "marisa"），用于人物迁移追踪 */
   actorId?: string;
-  kind: "npc" | "boss" | "enemy" | "clue" | "treasure" | "shrine_spot";
+  kind: "npc" | "boss" | "clue" | "treasure" | "shrine_spot";
   name: string;
   title?: string;
   /** 区块内格坐标 0..15 */
@@ -172,10 +300,6 @@ export interface WorldEntity {
     accent: string;
     hat?: "ribbon" | "witch" | "beret" | "crown" | "maid" | "wings" | "none";
   };
-  /** 可选：大地图即时动作战斗敌人的行为与弹幕参数（kind: "enemy"） */
-  combat?: OverworldEnemyCombatDef;
-  /** 可选：关联的垂直 STG Boss 战剧本 id（对应 encounters/<id>.encounter.ts） */
-  encounterId?: string;
   /** 可选：仅当该 flag 为 true 时出现 */
   appearIfFlag?: string;
   /** 可选：当该 flag 达成后离场/消失（人物离开、物品拾走、异象散去） */
@@ -292,9 +416,6 @@ export interface QuestStep {
   completeFlag: string;
   /** 可选：设为 true 时，玩家踏入目标区块或目标区域即自动完成该抵达步骤 */
   autoCompleteOnEnter?: boolean;
-  sourceNpcId?: string;
-  sourceNpcName?: string;
-  discoveredVia?: "npc_dialogue" | "rendezvous";
   hint: string;
 }
 
@@ -431,7 +552,6 @@ export interface MechanicActionDef {
   setFlag?: string;
   effects?: WorldEffect[];
   logMessage?: string;
-  /** 可选：真实可执行动作逻辑（运行于 QuickJS-WASM 沙箱） */
   run?: (ctx: AgentRuntimeContext, payload?: Record<string, unknown>) => MechanicPatchResult | void;
 }
 
@@ -450,11 +570,8 @@ export interface MechanicDef {
   elementalRule?: string;
   gauges?: MechanicGaugeDef[];
   actions?: MechanicActionDef[];
-  /** 可选：自定义持久状态初始值 */
   initialState?: Record<string, unknown>;
-  /** 可选：统一处理所有动作的执行函数（运行于 QuickJS-WASM 沙箱） */
   onAction?: (actionId: string, ctx: AgentRuntimeContext, payload?: Record<string, unknown>) => MechanicPatchResult | void;
-  /** 可选：运行期事件/对话/入块/战斗修正钩子（运行于 QuickJS-WASM 沙箱） */
   hooks?: MechanicHooks;
   origin?: "agent" | "seed";
 }
@@ -515,9 +632,7 @@ export interface UIPanelDef {
     markers?: { cx: number; cy: number; label: string; color?: string }[];
   };
   sections?: UIPanelSection[];
-  /** 可选：自定义 UI 渲染函数（运行于 QuickJS-WASM 沙箱，返回 AgentUINode 树与 2D Canvas 指令） */
   render?: (ctx: AgentRuntimeContext) => AgentUINode;
-  /** 可选：处理自定义 UI 按钮/输入/画布点击事件（运行于 QuickJS-WASM 沙箱） */
   onEvent?: (ev: { action: string; payload?: Record<string, unknown> }, ctx: AgentRuntimeContext) => MechanicPatchResult | void;
   origin?: "agent" | "seed";
 }

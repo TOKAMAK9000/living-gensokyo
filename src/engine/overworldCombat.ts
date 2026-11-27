@@ -39,6 +39,12 @@ export interface ActiveOverworldEnemy {
   aggroRadiusPx: number;
   patrolRadiusPx: number;
   pattern: OverworldEnemyPattern;
+  /** 多段弹幕循环序列（长度 ≤1 时只用 pattern） */
+  patterns: OverworldEnemyPattern[];
+  patternIdx: number;
+  /** 体型缩放（影响绘制、受击与接触判定） */
+  scale: number;
+  elite: boolean;
   fireIntervalMs: number;
   bulletSpeed: number;
   bulletColor: string;
@@ -237,6 +243,15 @@ export class OverworldCombatEngine {
     this.spiritOrbs = [];
   }
 
+  /** 神社古井/茶棚/石碑等对话治愈选项：恢复体力与灵力并绽放柔和治愈粒子 */
+  public healPlayer(now = performance.now(), hpRatio = 1, spiritBonus = 45): void {
+    const targetHp = Math.min(this.maxHp, Math.max(this.hp, Math.round(this.maxHp * hpRatio)));
+    this.hp = targetHp;
+    this.spirit = Math.min(this.maxSpirit, this.spirit + spiritBonus);
+    this.spawnParticles(this.lastPlayerWx, this.lastPlayerWy - 6, "#88f7b2", 14, now, 52, 460);
+    this.spawnParticles(this.lastPlayerWx, this.lastPlayerWy - 8, "#fff6c8", 8, now, 36, 380);
+  }
+
   public clearRuntimeEntities(): void {
     this.enemies.clear();
     this.projectiles = [];
@@ -296,6 +311,10 @@ export class OverworldCombatEngine {
           aggroRadiusPx: Math.max(48, (combatCfg?.aggroRadius ?? 7) * 16),
           patrolRadiusPx: Math.max(12, (combatCfg?.patrolRadius ?? 2.2) * 16),
           pattern: combatCfg?.pattern ?? "aimed",
+          patterns: Array.isArray(combatCfg?.patterns) ? combatCfg!.patterns!.slice(0, 6) : [],
+          patternIdx: 0,
+          scale: Math.max(1, Math.min(3, combatCfg?.scale ?? 1)),
+          elite: combatCfg?.elite === true,
           fireIntervalMs: Math.max(450, combatCfg?.fireIntervalMs ?? 1500),
           bulletSpeed: Math.max(45, Math.min(200, combatCfg?.bulletSpeed ?? 88)),
           bulletColor: combatCfg?.bulletColor ?? ent.appearance.accent ?? "#ff5e7a",
@@ -457,15 +476,16 @@ export class OverworldCombatEngine {
     for (const enemy of this.enemies.values()) {
       if (enemy.defeated || swing.hitEnemyIds.has(enemy.entityId)) continue;
       const dx = enemy.wx - swing.wx;
-      const dy = (enemy.wy - 6) - swing.wy;
+      const dy = (enemy.wy - 6 * enemy.scale) - swing.wy;
       const dist = Math.hypot(dx, dy);
       const angDiff = Math.abs(normalizeAngle(Math.atan2(dy, dx) - swing.angle));
-      if (dist <= swing.radius + 8 && (dist <= 18 || angDiff <= swing.arcHalfRad)) {
+      if (dist <= swing.radius + 8 * enemy.scale && (dist <= 18 * enemy.scale || angDiff <= swing.arcHalfRad)) {
         swing.hitEnemyIds.add(enemy.entityId);
         hitEnemies += 1;
         const pushAng = dist > 0.5 ? Math.atan2(dy, dx) : swing.angle;
-        enemy.knockbackVx = Math.cos(pushAng) * 145;
-        enemy.knockbackVy = Math.sin(pushAng) * 145;
+        const knock = enemy.elite ? 60 : 145;
+        enemy.knockbackVx = Math.cos(pushAng) * knock;
+        enemy.knockbackVy = Math.sin(pushAng) * knock;
         enemy.knockbackUntil = now + 170;
         const dmgMult = this.ruleModifiers.playerDamageMultiplier ?? 1;
         const meleeDamage = Math.max(1, Math.round(24 * dmgMult * 10) / 10);
@@ -776,13 +796,19 @@ export class OverworldCombatEngine {
 
       // 敌机发射弹幕（玩家位于 (0,0) 安全区或敌机回巢期间绝不开火）
       if (enemy.aggroed && !enemy.leashing && !playerInShrine && now >= enemy.nextFireAt) {
-        const interval = enemy.pattern === "spiral" ? Math.max(340, enemy.fireIntervalMs * 0.42) : enemy.fireIntervalMs;
+        if (enemy.patterns.length > 1) {
+          enemy.pattern = enemy.patterns[enemy.patternIdx % enemy.patterns.length];
+          enemy.patternIdx++;
+        }
+        const enraged = enemy.elite && enemy.hp <= enemy.maxHp * 0.5;
+        const baseInterval = enemy.pattern === "spiral" ? Math.max(340, enemy.fireIntervalMs * 0.42) : enemy.fireIntervalMs;
+        const interval = enraged ? Math.max(260, baseInterval * 0.68) : baseInterval;
         enemy.nextFireAt = now + interval;
         this.fireEnemyPattern(enemy, playerState.wx, playerState.wy, now);
       }
 
       // 贴身接触判定
-      if (!playerInShrine && distToPlayer <= 11 && now >= this.invulnUntil) {
+      if (!playerInShrine && distToPlayer <= 11 * enemy.scale && now >= this.invulnUntil) {
         this.damagePlayer(Math.max(6, Math.round(enemy.damage * 0.8)), playerState.wx, playerState.wy, now, callbacks);
       }
     }
@@ -824,8 +850,8 @@ export class OverworldCombatEngine {
         let hit = false;
         for (const enemy of this.enemies.values()) {
           if (enemy.defeated) continue;
-          const dist = Math.hypot(proj.wx - enemy.wx, proj.wy - (enemy.wy - 6));
-          if (dist <= proj.radius + 9) {
+          const dist = Math.hypot(proj.wx - enemy.wx, proj.wy - (enemy.wy - 6 * enemy.scale));
+          if (dist <= proj.radius + 9 * enemy.scale) {
             this.damageEnemy(enemy, proj.damage, now, callbacks);
             hit = true;
             break;
@@ -1027,8 +1053,13 @@ export class OverworldCombatEngine {
     }
   }
 
-  /** 绘制单只实时敌机（含血条、受击闪白与索敌光环） */
-  public renderEnemy(ctx: CanvasRenderingContext2D, enemy: ActiveOverworldEnemy, now: number): void {
+  /** 绘制单只实时敌机（含 customSprite 像素图、血条、受击闪白与索敌光环） */
+  public renderEnemy(
+    ctx: CanvasRenderingContext2D,
+    enemy: ActiveOverworldEnemy,
+    now: number,
+    customSpriteCanvas?: HTMLCanvasElement | null,
+  ): void {
     const bob = Math.round(Math.sin(now / 180 + enemy.homeWx * 0.1) * 1.4);
     const ex = Math.round(enemy.wx);
     const ey = Math.round(enemy.wy);
@@ -1036,41 +1067,81 @@ export class OverworldCombatEngine {
     const app = enemy.entity.appearance;
 
     ctx.save();
+    if (enemy.scale !== 1) {
+      ctx.translate(ex, ey);
+      ctx.scale(enemy.scale, enemy.scale);
+      ctx.translate(-ex, -ey);
+    }
     // 脚下阴影与敌意光环
     ctx.fillStyle = enemy.aggroed ? "rgba(235, 68, 90, 0.34)" : "rgba(0, 0, 0, 0.32)";
     ctx.beginPath();
     ctx.ellipse(ex, ey, enemy.aggroed ? 9 : 7, enemy.aggroed ? 4.5 : 3.2, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Q 版妖精/妖怪像素小人（含翅膀）
-    const x = ex - 8;
-    const y = ey - 19 + bob;
-    if (app.hat === "wings" || enemy.pattern === "spiral" || enemy.pattern === "ring") {
-      ctx.fillStyle = flash ? "#ffffff" : "rgba(215, 240, 255, 0.85)";
-      ctx.fillRect(x, y + 7, 3, 6);
-      ctx.fillRect(x + 13, y + 7, 3, 6);
+    let topY = ey - 19 + bob;
+    if (customSpriteCanvas) {
+      const drawX = Math.round(ex - customSpriteCanvas.width / 2);
+      const drawY = Math.round(ey - customSpriteCanvas.height + 2 + bob);
+      topY = drawY;
+      ctx.drawImage(customSpriteCanvas, drawX, drawY);
+      if (flash) {
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = 0.7;
+        ctx.drawImage(customSpriteCanvas, drawX, drawY);
+        ctx.restore();
+      }
+    } else {
+      // Q 版妖精/妖怪像素小人（含翅膀）
+      const x = ex - 8;
+      const y = ey - 19 + bob;
+      if (app.hat === "wings" || enemy.pattern === "spiral" || enemy.pattern === "ring") {
+        ctx.fillStyle = flash ? "#ffffff" : "rgba(215, 240, 255, 0.85)";
+        ctx.fillRect(x, y + 7, 3, 6);
+        ctx.fillRect(x + 13, y + 7, 3, 6);
+      }
+      ctx.fillStyle = flash ? "#ffffff" : "#1c1226";
+      ctx.fillRect(x + 3, y + 2, 10, 16);
+      ctx.fillStyle = flash ? "#ffffff" : (app.outfit || "#6c3ba8");
+      ctx.fillRect(x + 4, y + 9, 8, 8);
+      ctx.fillStyle = flash ? "#fff0a6" : (app.accent || enemy.bulletColor);
+      ctx.fillRect(x + 6, y + 10, 4, 5);
+      ctx.fillStyle = flash ? "#ffffff" : "#f7dcc4";
+      ctx.fillRect(x + 5, y + 4, 6, 5);
+      ctx.fillStyle = flash ? "#ffffff" : (app.hair || "#4a90e2");
+      ctx.fillRect(x + 4, y + 2, 8, 3);
+      ctx.fillRect(x + 4, y + 5, 1, 3);
+      ctx.fillRect(x + 11, y + 5, 1, 3);
+      ctx.fillStyle = "#1c1226";
+      ctx.fillRect(x + 6, y + 6, 1, 2);
+      ctx.fillRect(x + 9, y + 6, 1, 2);
     }
-    ctx.fillStyle = flash ? "#ffffff" : "#1c1226";
-    ctx.fillRect(x + 3, y + 2, 10, 16);
-    ctx.fillStyle = flash ? "#ffffff" : (app.outfit || "#6c3ba8");
-    ctx.fillRect(x + 4, y + 9, 8, 8);
-    ctx.fillStyle = flash ? "#fff0a6" : (app.accent || enemy.bulletColor);
-    ctx.fillRect(x + 6, y + 10, 4, 5);
-    ctx.fillStyle = flash ? "#ffffff" : "#f7dcc4";
-    ctx.fillRect(x + 5, y + 4, 6, 5);
-    ctx.fillStyle = flash ? "#ffffff" : (app.hair || "#4a90e2");
-    ctx.fillRect(x + 4, y + 2, 8, 3);
-    ctx.fillRect(x + 4, y + 5, 1, 3);
-    ctx.fillRect(x + 11, y + 5, 1, 3);
-    ctx.fillStyle = "#1c1226";
-    ctx.fillRect(x + 6, y + 6, 1, 2);
-    ctx.fillRect(x + 9, y + 6, 1, 2);
 
+    // 精英/中 Boss：头顶名字 + 加长血条（不随体型缩放，保持清晰）
+    if (enemy.elite) {
+      ctx.restore();
+      ctx.save();
+      const scaledTop = ey - (ey - topY) * enemy.scale;
+      const bw = 40;
+      const bx = Math.round(ex - bw / 2);
+      const by = Math.round(scaledTop - 7);
+      ctx.fillStyle = "rgba(15, 9, 22, 0.9)";
+      ctx.fillRect(bx - 1, by - 1, bw + 2, 5);
+      ctx.fillStyle = enemy.hp <= enemy.maxHp * 0.5 ? "#ff7a3d" : "#e34c50";
+      ctx.fillRect(bx, by, Math.max(1, Math.round((enemy.hp / enemy.maxHp) * bw)), 3);
+      ctx.font = "6px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#ffe08a";
+      ctx.fillText(enemy.entity.name.slice(0, 10), ex, by - 2);
+      ctx.textAlign = "start";
+      ctx.restore();
+      return;
+    }
     // 迷你血条（受伤或索敌时显示）
     if (enemy.aggroed || enemy.hp < enemy.maxHp) {
       const bw = 18;
       const bx = ex - bw / 2;
-      const by = y - 5;
+      const by = topY - 5;
       ctx.fillStyle = "rgba(15, 9, 22, 0.85)";
       ctx.fillRect(bx - 1, by - 1, bw + 2, 4);
       ctx.fillStyle = "#e34c50";

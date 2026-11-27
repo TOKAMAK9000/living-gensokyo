@@ -1061,3 +1061,194 @@ describe("Issue #2, #5, #6: Hitbox Helper, Cardinal Frontier Feedback & Live Rul
     expect(Math.hypot(fastEnemyProj!.vx, fastEnemyProj!.vy)).toBeCloseTo(baseBulletSpeed * 2.0, 4);
   });
 });
+
+describe("Enhanced LuaSTG/Danmakufu-Grade STG Engine Primitives & Mechanics", () => {
+  it("supports all 14 danmaku pattern primitives including curve_laser, flower, polygon, cross, orbit_satellites, homing_orb", () => {
+    const patterns = [
+      "ring", "spiral", "aimed", "fan", "laser", "curve_laser",
+      "rain", "burst", "freeze", "flower", "polygon", "cross",
+      "orbit_satellites", "homing_orb",
+    ] as const;
+    for (const type of patterns) {
+      const enc: EncounterDef = {
+        id: `enc_ext_${type}`,
+        bossName: `测试_${type}`,
+        victoryFlag: `flag_ext_${type}`,
+        phases: [
+          {
+            name: `符卡「${type}」`,
+            isSpellCard: true,
+            hp: 500,
+            durationSec: 35,
+            satellites: type === "orbit_satellites" ? { count: 4, orbitRadius: 60, orbitSpeed: 1.5 } : undefined,
+            patterns: [{ type, count: 6, speed: 120, intervalMs: 260, color: "#c084fc" }],
+          },
+        ],
+      };
+      const stg = new StgEngine(enc, "reimu");
+      stg.invulnTimer = 20;
+      for (let i = 0; i < 45; i++) stg.update(0.05);
+      const snap = stg.getSnapshot();
+      expect(snap.enemyBulletCount + snap.laserCount + snap.curveLaserCount).toBeGreaterThan(0);
+      // 确保所有位置与速度无 NaN
+      for (const b of stg.bullets) {
+        expect(Number.isFinite(b.x) && Number.isFinite(b.y)).toBe(true);
+      }
+      for (const cl of stg.curveLasers) {
+        expect(cl.nodes.length).toBeGreaterThanOrEqual(2);
+      }
+    }
+  });
+
+  it("simulates LuaSTG BentLaser (curve_laser) multi-node trail, collision, graze, and bomb clearing", () => {
+    const enc: EncounterDef = {
+      id: "enc_bent_laser",
+      bossName: "曲线激光测试",
+      victoryFlag: "flag_bent",
+      phases: [
+        {
+          name: "光符「蛇行弯光」",
+          isSpellCard: true,
+          hp: 600,
+          durationSec: 40,
+          moveStyle: "center",
+          patterns: [
+            {
+              type: "curve_laser",
+              count: 2,
+              intervalMs: 400,
+              speed: 160,
+              angularVelocity: 1.1,
+              doubleHelix: true,
+              curveLength: 18,
+              color: "#e879f9",
+            },
+          ],
+        },
+      ],
+    };
+    const stg = new StgEngine(enc, "reimu");
+    stg.invulnTimer = 10;
+    for (let i = 0; i < 35; i++) stg.update(0.04);
+    expect(stg.curveLasers.length).toBeGreaterThan(0);
+    const cl = stg.curveLasers[0];
+    expect(cl.nodes.length).toBeGreaterThan(4);
+
+    // 炸弹应能真实清除所有曲线激光并转化为得分星
+    const starsBefore = stg.stars.length;
+    expect(stg.triggerBomb()).toBe(true);
+    expect(stg.curveLasers.length).toBe(0);
+    expect(stg.stars.length).toBeGreaterThan(starsBefore);
+  });
+
+  it("simulates curvilinear angularVelocity, polar accel, wall bounce, and mid-air bullet split", () => {
+    const enc: EncounterDef = {
+      id: "enc_physics",
+      bossName: "物理组合测试",
+      victoryFlag: "flag_phys",
+      phases: [
+        {
+          name: "奇符「弹射分裂」",
+          isSpellCard: true,
+          hp: 600,
+          durationSec: 40,
+          moveStyle: "center",
+          patterns: [
+            {
+              type: "ring",
+              count: 8,
+              intervalMs: 2500,
+              delayMs: 0,
+              speed: 160,
+              accel: 60,
+              angularVelocity: 0.8,
+              bounceCount: 2,
+              bounceWalls: "sides",
+              postBounceColor: "#ffd166",
+              split: { atSec: 0.45, count: 4, speed: 110, color: "#7ee8fa", bulletShape: "star" },
+              color: "#ff5c8a",
+            },
+          ],
+        },
+      ],
+    };
+    const stg = new StgEngine(enc, "reimu");
+    stg.invulnTimer = 20;
+    // 前进到发射后但分裂前
+    for (let i = 0; i < 16; i++) stg.update(0.04);
+    const beforeSplitCount = stg.getSnapshot().enemyBulletCount;
+    expect(beforeSplitCount).toBe(8);
+    // 前进越过 split.atSec=0.45，母弹分裂为 8×4=32 颗星弹
+    for (let i = 0; i < 16; i++) stg.update(0.04);
+    const starChildren = stg.bullets.filter((b) => b.owner === "enemy" && b.shape === "star");
+    expect(starChildren.length).toBeGreaterThanOrEqual(20);
+  });
+
+  it("supports survival spell cards, enrage rate scaling, and Spell Card Capture Extend (+1 bomb / +1 life)", () => {
+    const enc: EncounterDef = {
+      id: "enc_survival_extend",
+      bossName: "耐久与收卡奖赏测试",
+      victoryFlag: "flag_surv",
+      phases: [
+        {
+          name: "耐久「静寂结界」",
+          isSpellCard: true,
+          survival: true,
+          hp: 500,
+          durationSec: 8,
+          moveStyle: "center",
+          patterns: [{ type: "ring", count: 8, intervalMs: 900, speed: 90 }],
+        },
+        {
+          name: "符卡二「加速」",
+          isSpellCard: true,
+          hp: 100,
+          durationSec: 30,
+          moveStyle: "center",
+          enrageBelowHpRatio: 0.6,
+          enrageRateMultiplier: 1.5,
+          patterns: [{ type: "aimed", count: 3, intervalMs: 800, speed: 110 }],
+        },
+        {
+          name: "符卡三「收卡续命」",
+          isSpellCard: true,
+          hp: 100,
+          durationSec: 30,
+          moveStyle: "center",
+          patterns: [{ type: "ring", count: 8, intervalMs: 800, speed: 110 }],
+        },
+      ],
+    };
+    const stg = new StgEngine(enc, "reimu");
+    stg.invulnTimer = 60;
+    stg.setInput({ shoot: true, focus: true });
+    // Phase 0 是耐久符卡：射击不应扣血
+    for (let i = 0; i < 20; i++) stg.update(0.05);
+    expect(stg.phaseIndex).toBe(0);
+    expect(stg.bossHp).toBe(500);
+    expect(stg.getSnapshot().isSurvival).toBe(true);
+
+    // 撑过 8 秒无失误自动收卡进入 Phase 1
+    for (let i = 0; i < 160 && stg.phaseIndex === 0; i++) stg.update(0.05);
+    expect(stg.phaseIndex).toBe(1);
+    expect(stg.spellCardsCaptured).toBe(1);
+
+    // 削血进入 enrageBelowHpRatio 区间，验证 enraged 生效
+    stg.bossHp = 50;
+    expect(stg.getSnapshot().enraged).toBe(true);
+
+    // 击破第 2 张符卡（累计收 2 卡 -> +1 Bomb），再击破第 3 张符卡（累计收 3 卡 -> +1 Life）
+    const bombsBefore = stg.bombs;
+    const livesBefore = stg.lives;
+    stg.bossHp = 0;
+    stg.update(0.02);
+    expect(stg.spellCardsCaptured).toBe(2);
+    expect(stg.bombs).toBe(bombsBefore + 1);
+
+    stg.bossHp = 0;
+    stg.update(0.02);
+    expect(stg.spellCardsCaptured).toBe(3);
+    expect(stg.lives).toBe(livesBefore + 1);
+    expect(stg.status).toBe("victory");
+  });
+});

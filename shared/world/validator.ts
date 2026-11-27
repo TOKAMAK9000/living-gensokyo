@@ -8,10 +8,10 @@ import {
   UIPanelDef, UIPanelOverrideSlot, UIPanelOverrideMode, UIPanelSection,
   AgentUINode, AgentUIStyle, AgentCanvasOp,
   WorldEntity, CustomAssetDef, ItemDef, ClueDef,
-  EncounterDef, OverworldEnemyCombatDef, OverworldEnemyPattern,
+  EncounterDef, BossTier, MIN_SPELL_CARDS_BY_TIER, OverworldEnemyCombatDef, OverworldEnemyPattern,
   SpellCardPhaseDef, DanmakuPatternDef, DanmakuPatternType, WorldEffect,
 } from "./types";
-import { diffFixedShrineTerrain } from "./shrineOrigin";
+import { diffFixedShrineTerrain, isSeedStarterChunk } from "./shrineOrigin";
 import { resolveDialogueNodeIndex, resolveNextDialogueNodeIndex } from "./questLink";
 
 function resolvePrefabFootprint(
@@ -301,6 +301,23 @@ export function compileAndValidateChunk(
           if (ef.type === "start_battle" && ef.victoryFlag) {
             flagsSetByEntity.add(ef.victoryFlag);
           }
+          if (ef.type === "start_battle" && Array.isArray(ef.phases) && ef.phases.length > 0 && !ef.encounterId) {
+            const inlineRes = validateEncounter(
+              file,
+              {
+                id: `inline_${raw.id}`,
+                bossName: ef.bossName ?? raw.name,
+                bossTitle: ef.bossTitle ?? raw.title,
+                bossTier: ef.bossTier,
+                victoryFlag: ef.victoryFlag ?? raw.completedIfFlag ?? `flag_${raw.id}_victory`,
+                phases: ef.phases,
+              },
+              origin,
+            );
+            for (const d of inlineRes.diagnostics) {
+              diags.push({ ...d, message: `entities[${i}] ("${raw.id}") 内联 start_battle: ${d.message}` });
+            }
+          }
           if (ef.type === "unlock_mechanic" && ef.mechanicId) {
             unlockedMechanicsByEntity.add(ef.mechanicId);
           }
@@ -427,6 +444,11 @@ export function compileAndValidateChunk(
           damage: typeof c.damage === "number" && Number.isFinite(c.damage) && c.damage > 0 ? Math.round(c.damage) : 1,
           ...(typeof c.defeatFlag === "string" && c.defeatFlag ? { defeatFlag: c.defeatFlag } : {}),
           ...(c.dropItem && typeof c.dropItem === "object" ? { dropItem: c.dropItem } : {}),
+          ...(Array.isArray(c.patterns) && c.patterns.some((pt) => VALID_ENEMY_PATTERNS.has(pt as OverworldEnemyPattern))
+            ? { patterns: c.patterns.filter((pt) => VALID_ENEMY_PATTERNS.has(pt as OverworldEnemyPattern)).slice(0, 6) as OverworldEnemyPattern[] }
+            : {}),
+          ...(typeof c.scale === "number" && Number.isFinite(c.scale) ? { scale: Math.max(1, Math.min(3, c.scale)) } : {}),
+          ...(c.elite === true ? { elite: true } : {}),
         };
       }
 
@@ -465,8 +487,8 @@ export function compileAndValidateChunk(
     data.entities = [];
   }
 
-  // 严格遵守 SEED_SCOPE.md 第 2 节：固定起始神社 (0,0) 的预设地形、景物与建筑不得被改写
-  if (cx === 0 && cy === 0) {
+  // 严格遵守 SEED_SCOPE.md 第 2 节：固定起始片区 (0,0)/(0,1)/(1,0) 的预设地形、景物与建筑不得被改写
+  if (isSeedStarterChunk(cx, cy)) {
     const terrainDiff = diffFixedShrineTerrain(data);
     if (terrainDiff) {
       err(terrainDiff);
@@ -679,12 +701,49 @@ export function validateStory(
       });
     }
   }
+  // 主线骨架硬约束（只约束「有没有一条走得通的主线」，不约束写什么）：
+  // ≥3 章；每章 ≥2 步主线；主线步骤按章节顺序排列；每步都指向真实存在的区域。
+  // 骨架诊断是 error（会拦截本次提交），但不会让已有剧本数据失效——旧存档/已上架剧本照常可读。
+  const skeletonDiags: Diagnostic[] = [];
+  const skelErr = (message: string) => skeletonDiags.push({ severity: "error", file, message });
+  if (origin === "agent") {
+    const chapterCount = s.chapters.length;
+    if (chapterCount < 3) {
+      skelErr(`chapters 至少需要 3 章（当前 ${chapterCount} 章）：一条完整的异变主线至少要有「起 · 承 · 结」三段，每段都给玩家明确的去处。`);
+    }
+    const quests = Array.isArray(normalizedQuests) ? normalizedQuests.filter((q) => q && q.id) : [];
+    const mains = quests.filter((q) => (q.track ?? "main") === "main");
+    if (mains.length === 0) {
+      skelErr(`questChain 必须包含 track: "main" 的主线步骤。玩家需要一条从神社出发、按章节推进到异变元凶的主线。`);
+    }
+    for (let ci = 0; ci < chapterCount; ci++) {
+      const n = mains.filter((q) => (q.chapterIndex ?? 0) === ci).length;
+      if (n < 2) {
+        skelErr(`第 ${ci} 章「${s.chapters[ci]?.title ?? ""}」只有 ${n} 步主线（至少 2 步）。每一章都要有「去哪里 → 做成什么」的连续主线步骤，玩家完成一步后会自动续接下一步。`);
+      }
+    }
+    let lastChapter = -1;
+    for (const q of mains) {
+      const ci = q.chapterIndex ?? 0;
+      if (ci < 0 || ci >= chapterCount) {
+        skelErr(`主线步骤 "${q.id}" 的 chapterIndex=${ci} 超出章节范围 0..${chapterCount - 1}`);
+      }
+      if (ci < lastChapter) {
+        skelErr(`主线步骤 "${q.id}"（第 ${ci} 章）排在第 ${lastChapter} 章之后：questChain 中的主线步骤必须按章节顺序排列，引擎按此顺序自动续接主线。`);
+      }
+      lastChapter = Math.max(lastChapter, ci);
+      if (regions?.regions?.length && (!q.targetRegion || !regions.regions.some((r) => r.id === q.targetRegion))) {
+        skelErr(`主线步骤 "${q.id}" 必须用 targetRegion 指向 map/regions.ts 中真实存在的区域（当前 ${JSON.stringify(q.targetRegion ?? null)}）。`);
+      }
+    }
+  }
+
   const out: StoryData = {
     ...(s as StoryData),
     ...(normalizedQuests ? { questChain: normalizedQuests } : {}),
     origin: s.origin ?? origin,
   };
-  return { data: diags.some((d) => d.severity === "error") ? null : out, diagnostics: diags };
+  return { data: diags.some((d) => d.severity === "error") ? null : out, diagnostics: [...diags, ...skeletonDiags] };
 }
 
 export interface MechanicMetaInput {
@@ -915,6 +974,29 @@ export function validateCustomAsset(
     }
   }
 
+  // 透明边距容错：手写像素图最常见的错误是行尾/末行多数或少数了几个透明 '.'。
+  // 只裁掉「多出来且全透明」的部分、只用透明补齐不足的部分；多出来的有色像素仍然报错。
+  if (Array.isArray(a.pixels) && typeof height === "number" && Number.isInteger(height) && typeof width === "number" && Number.isInteger(width)) {
+    const isClear = (str: string) => /^[. ]*$/.test(str);
+    let rows: unknown[] = [...a.pixels];
+    let fixedRows = 0;
+    rows = rows.map((r) => {
+      if (typeof r !== "string") return r;
+      if (r.length > width && isClear(r.slice(width))) { fixedRows++; return r.slice(0, width); }
+      if (r.length < width && r.length >= width - 2) { fixedRows++; return r + ".".repeat(width - r.length); }
+      return r;
+    });
+    while (rows.length > height && typeof rows[rows.length - 1] === "string" && isClear(rows[rows.length - 1] as string)) rows.pop();
+    if (rows.length < height && rows.length >= height - 2) {
+      while (rows.length < height) rows.push(".".repeat(width));
+      fixedRows++;
+    }
+    if (fixedRows > 0) {
+      diags.push({ severity: "warning", file, message: `asset.pixels 有 ${fixedRows} 处行宽/行数与 ${width}×${height} 相差 1~2 个透明像素，已按透明边距自动对齐（建议用 createPixelCanvas(${width}, ${height}) 绘制）` });
+    }
+    a.pixels = rows as string[];
+  }
+
   if (!Array.isArray(a.pixels)) {
     err("asset.pixels 必须是字符串数组");
   } else if (typeof height === "number" && Number.isInteger(height) && typeof width === "number" && Number.isInteger(width)) {
@@ -994,8 +1076,32 @@ export function validateCustomAsset(
 }
 
 const VALID_DANMAKU_PATTERNS = new Set<DanmakuPatternType>([
-  "ring", "spiral", "aimed", "fan", "laser", "rain", "burst", "freeze",
+  "ring", "spiral", "aimed", "fan", "laser", "curve_laser",
+  "rain", "burst", "freeze", "flower", "polygon", "cross",
+  "orbit_satellites", "homing_orb",
 ]);
+
+const VALID_BOSS_TIERS = new Set<BossTier>(["minor", "stage", "major", "final"]);
+
+const ADVANCED_PATTERN_TYPES = new Set<DanmakuPatternType>([
+  "curve_laser", "flower", "polygon", "cross", "orbit_satellites", "homing_orb",
+]);
+
+function hasAdvancedDanmakuModifier(pat: DanmakuPatternDef): boolean {
+  if (ADVANCED_PATTERN_TYPES.has(pat.type)) return true;
+  if (typeof pat.angularVelocity === "number" && Math.abs(pat.angularVelocity) > 0.01) return true;
+  if (typeof pat.accel === "number" && Math.abs(pat.accel) > 1) return true;
+  if (typeof pat.bounceCount === "number" && pat.bounceCount >= 1) return true;
+  if (pat.split && typeof pat.split === "object") return true;
+  if (pat.speedChange && typeof pat.speedChange === "object") return true;
+  if (pat.angleChange && typeof pat.angleChange === "object") return true;
+  if (typeof pat.burstCount === "number" && pat.burstCount >= 2) return true;
+  if (pat.doubleHelix || pat.alternateDir) return true;
+  if (typeof pat.laserSweepRate === "number" && Math.abs(pat.laserSweepRate) > 0.01) return true;
+  if (typeof pat.wobbleAmp === "number" && Math.abs(pat.wobbleAmp) > 0.01) return true;
+  if (pat.origin && pat.origin !== "boss") return true;
+  return false;
+}
 
 export function validateEncounter(
   file: string,
@@ -1019,9 +1125,25 @@ export function validateEncounter(
   if (!e.victoryFlag || typeof e.victoryFlag !== "string") {
     err("encounter 必须包含字符串 victoryFlag（胜利后设置的标记）");
   }
+
+  let bossTier: BossTier = "minor";
+  if (e.bossTier !== undefined) {
+    if (typeof e.bossTier !== "string" || !VALID_BOSS_TIERS.has(e.bossTier as BossTier)) {
+      err(`encounter.bossTier="${String(e.bossTier)}" 无效（必须为 "minor" | "stage" | "major" | "final"）`);
+    } else {
+      bossTier = e.bossTier as BossTier;
+    }
+  }
+  const minSpellCards = MIN_SPELL_CARDS_BY_TIER[bossTier];
+
   const normalizedPhases: SpellCardPhaseDef[] = [];
+  const seenSpellNames = new Set<string>();
+  const spellPatternTypes = new Set<DanmakuPatternType>();
+  let spellCardCount = 0;
+  let complexSpellCardCount = 0;
+
   if (!Array.isArray(e.phases) || e.phases.length === 0) {
-    err("encounter.phases 必须是非空数组（至少 1 个弹幕阶段/符卡）");
+    err(`encounter.phases 必须是非空数组（bossTier="${bossTier}" 至少需要 ${minSpellCards} 张符卡，可穿插非符阶段）`);
   } else {
     for (let i = 0; i < e.phases.length; i++) {
       const ph = e.phases[i];
@@ -1029,15 +1151,39 @@ export function validateEncounter(
         err(`encounter.phases[${i}] 必须是对象`);
         continue;
       }
+      const isSpell = Boolean(ph.isSpellCard);
+      const isSurvival = Boolean(ph.survival);
       const hp = typeof ph.hp === "number" && Number.isFinite(ph.hp) && ph.hp > 0 ? Math.round(ph.hp) : 0;
       if (hp <= 0) {
         err(`encounter.phases[${i}].hp 必须是正数`);
+      } else if (isSpell && !isSurvival && hp < 380) {
+        err(`encounter.phases[${i}] 为符卡阶段，hp=${hp} 过低（非耐久符卡至少 380 HP，建议 520–850 HP）`);
+      } else if (!isSpell && hp < 320) {
+        err(`encounter.phases[${i}] 为非符阶段，hp=${hp} 过低（至少 320 HP，建议 420–600 HP）`);
       }
-      const durationSec =
-        typeof ph.durationSec === "number" && Number.isFinite(ph.durationSec) && ph.durationSec > 0
-          ? ph.durationSec
-          : 30;
+
+      const rawDuration = typeof ph.durationSec === "number" && Number.isFinite(ph.durationSec) ? ph.durationSec : 0;
+      if (isSpell && rawDuration < 25) {
+        err(`encounter.phases[${i}] 为符卡阶段，durationSec=${rawDuration} 过短（每张符卡至少 25 秒，建议 35–55 秒）`);
+      } else if (!isSpell && rawDuration > 0 && rawDuration < 18) {
+        err(`encounter.phases[${i}] 为非符阶段，durationSec=${rawDuration} 过短（至少 18 秒，建议 25–35 秒）`);
+      }
+      const durationSec = rawDuration > 0 ? rawDuration : isSpell ? 40 : 28;
+
+      if (isSpell) {
+        spellCardCount += 1;
+        const trimmedName = typeof ph.name === "string" ? ph.name.trim() : "";
+        if (!trimmedName) {
+          err(`encounter.phases[${i}] 为符卡（isSpellCard: true），必须提供非空符卡名 name（例如 暗符「...」）`);
+        } else if (seenSpellNames.has(trimmedName)) {
+          err(`encounter.phases[${i}] 符卡名「${trimmedName}」重复，请为每张符卡设计独特的符卡名与弹幕主题`);
+        } else {
+          seenSpellNames.add(trimmedName);
+        }
+      }
+
       const patterns: DanmakuPatternDef[] = [];
+      let phaseHasAdvanced = Boolean(ph.satellites);
       if (!Array.isArray(ph.patterns) || ph.patterns.length === 0) {
         err(`encounter.phases[${i}] 必须包含非空 patterns 数组（至少 1 个弹幕原语）`);
       } else {
@@ -1050,20 +1196,61 @@ export function validateEncounter(
           if (!VALID_DANMAKU_PATTERNS.has(pat.type as DanmakuPatternType)) {
             warn(`encounter.phases[${i}].patterns[${pi}].type="${pat.type}" 非内置原语（支持：${[...VALID_DANMAKU_PATTERNS].join(", ")}），将回退为 "ring"`);
           }
-          patterns.push({
-            ...pat,
-            type: VALID_DANMAKU_PATTERNS.has(pat.type as DanmakuPatternType) ? (pat.type as DanmakuPatternType) : "ring",
-          });
+          if (pat.split !== undefined) {
+            const sp = pat.split;
+            if (!sp || typeof sp !== "object" || typeof sp.atSec !== "number" || sp.atSec <= 0 || typeof sp.count !== "number" || sp.count < 2) {
+              err(`encounter.phases[${i}].patterns[${pi}].split 格式无效（需提供 atSec > 0 且 count >= 2）`);
+              continue;
+            }
+          }
+          const resolvedType: DanmakuPatternType = VALID_DANMAKU_PATTERNS.has(pat.type as DanmakuPatternType)
+            ? (pat.type as DanmakuPatternType)
+            : "ring";
+          const normalizedPat: DanmakuPatternDef = { ...pat, type: resolvedType };
+          patterns.push(normalizedPat);
+          if (isSpell) {
+            spellPatternTypes.add(resolvedType);
+            if (hasAdvancedDanmakuModifier(normalizedPat)) phaseHasAdvanced = true;
+          }
         }
       }
+
+      if (isSpell && (patterns.length >= 2 || phaseHasAdvanced)) {
+        complexSpellCardCount += 1;
+      }
+
       normalizedPhases.push({
-        ...(typeof ph.name === "string" && ph.name ? { name: ph.name } : {}),
-        isSpellCard: Boolean(ph.isSpellCard),
-        hp: hp > 0 ? hp : 480,
+        ...(typeof ph.name === "string" && ph.name.trim() ? { name: ph.name.trim() } : {}),
+        isSpellCard: isSpell,
+        ...(isSurvival ? { survival: true } : {}),
+        hp: hp > 0 ? hp : isSpell ? 580 : 440,
         durationSec,
         patterns,
+        ...(ph.satellites ? { satellites: ph.satellites } : {}),
         ...(ph.moveStyle ? { moveStyle: ph.moveStyle } : {}),
+        ...(Array.isArray(ph.waypoints) && ph.waypoints.length > 0 ? { waypoints: ph.waypoints } : {}),
+        ...(typeof ph.enrageBelowHpRatio === "number" ? { enrageBelowHpRatio: ph.enrageBelowHpRatio } : {}),
+        ...(typeof ph.enrageRateMultiplier === "number" ? { enrageRateMultiplier: ph.enrageRateMultiplier } : {}),
+        ...(typeof ph.flavorText === "string" && ph.flavorText.trim() ? { flavorText: ph.flavorText.trim() } : {}),
       });
+    }
+
+    if (spellCardCount < minSpellCards) {
+      err(
+        `Boss 符卡数量不足：当前仅包含 ${spellCardCount} 张符卡（isSpellCard: true），而 bossTier="${bossTier}" 硬要求至少 ${minSpellCards} 张符卡（等级标准：minor>=4、stage>=5、major>=6、final>=8；可在符卡之间穿插非符阶段 isSpellCard: false）。请补全足够丰富且有递增节奏的多张符卡！`,
+      );
+    } else {
+      if (spellPatternTypes.size < 2) {
+        err(
+          `弹幕编排过于单一：${spellCardCount} 张符卡全部只使用了 1 种弹幕原语（${[...spellPatternTypes].join(", ") || "无"}）。请综合运用多种弹幕原语与组合（如 ring/spiral/aimed/fan/laser/curve_laser/flower/polygon/cross/freeze/rain/burst/orbit_satellites/homing_orb，以及曲线角速度、加减速、弹射、分裂、使魔等）。`,
+        );
+      }
+      const minComplexSpells = Math.ceil(spellCardCount / 2);
+      if (complexSpellCardCount < minComplexSpells) {
+        err(
+          `符卡复杂度不足：${spellCardCount} 张符卡中仅 ${complexSpellCardCount} 张具备多层弹幕或进阶曲线/分裂/弹射/使魔机制（至少需要 ${minComplexSpells} 张符卡叠加 >=2 个 patterns 或使用 curve_laser / flower / polygon / satellites / split / bounceCount / angularVelocity / accel / burstCount 等组合能力）。`,
+        );
+      }
     }
   }
   if (diags.some((d) => d.severity === "error")) {
@@ -1074,6 +1261,7 @@ export function validateEncounter(
       id: e.id!,
       bossName: e.bossName!,
       ...(e.bossTitle ? { bossTitle: e.bossTitle } : {}),
+      bossTier,
       ...(e.bossAppearance ? { bossAppearance: e.bossAppearance } : {}),
       ...(e.arenaTheme ? { arenaTheme: e.arenaTheme } : {}),
       phases: normalizedPhases,

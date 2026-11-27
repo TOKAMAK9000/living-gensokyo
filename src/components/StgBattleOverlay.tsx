@@ -18,9 +18,12 @@ import {
   StgSnapshot,
 } from "../engine/stgEngine";
 
+import { CombatRuleModifiers } from "../../shared/world/types";
+
 export interface StgBattleOverlayProps {
   encounter: StgEncounterInput;
   character: "reimu" | "marisa";
+  combatModifiers?: CombatRuleModifiers | null;
   onVictory: (result: StgBattleResult) => void;
   onRetreat: (result: StgBattleResult) => void;
   onSnapshotChange?: (snapshot: StgSnapshot) => void;
@@ -29,6 +32,7 @@ export interface StgBattleOverlayProps {
 export function StgBattleOverlay({
   encounter,
   character,
+  combatModifiers,
   onVictory,
   onRetreat,
   onSnapshotChange,
@@ -46,11 +50,17 @@ export function StgBattleOverlay({
 
   const [snap, setSnap] = useState<StgSnapshot>(() => {
     const tmp = new StgEngine(encounter, character);
+    tmp.setRuleModifiers(combatModifiers);
     return tmp.getSnapshot();
   });
 
   useEffect(() => {
+    engineRef.current?.setRuleModifiers(combatModifiers);
+  }, [combatModifiers]);
+
+  useEffect(() => {
     const engine = new StgEngine(encounter, character);
+    engine.setRuleModifiers(combatModifiers);
     engineRef.current = engine;
     const keys = keysRef.current;
     keys.clear();
@@ -246,9 +256,16 @@ export function StgBattleOverlay({
     }
   };
 
-  const hpPct = Math.max(0, Math.min(100, (snap.bossHp / Math.max(1, snap.bossMaxHp)) * 100));
+  const hpPct = snap.isSurvival ? 100 : Math.max(0, Math.min(100, (snap.bossHp / Math.max(1, snap.bossMaxHp)) * 100));
   const remainingPhases = Math.max(0, snap.phaseCount - snap.phaseIndex - 1);
-  const phaseStars = "★".repeat(remainingPhases);
+  const phaseStars =
+    snap.spellCardsRemaining > 8
+      ? `★×${snap.spellCardsRemaining}`
+      : snap.spellCardsRemaining > 0
+        ? "★".repeat(snap.spellCardsRemaining)
+        : remainingPhases > 0
+          ? "◇".repeat(Math.min(remainingPhases, 8))
+          : "";
   const livesPips = "♥".repeat(Math.max(0, snap.lives));
   const bombsPips = "✦".repeat(Math.max(0, snap.bombs));
 
@@ -293,15 +310,23 @@ export function StgBattleOverlay({
               />
             </div>
             {snap.isSpellCard && snap.phaseName && (
-              <div className="stg-spell-name-pill">{snap.phaseName}</div>
+              <div className="stg-spell-name-pill">
+                {snap.isSurvival ? "⏳ 耐久 · " : ""}
+                {snap.phaseName}
+              </div>
             )}
           </div>
 
           {/* 符卡宣言 Cut-In 横幅 */}
           {snap.spellCutInActive && snap.phaseName && (
             <div className="stg-cutin" data-testid="stg-spell-cutin">
-              <span className="stg-cutin-tag">SPELL CARD DECLARATION</span>
+              <span className="stg-cutin-tag">
+                {snap.isSurvival ? "SURVIVAL SPELL CARD" : "SPELL CARD DECLARATION"}
+              </span>
               <span className="stg-cutin-title">{snap.phaseName}</span>
+              {snap.flavorText && (
+                <span style={{ fontSize: "11px", opacity: 0.85, marginTop: "2px" }}>{snap.flavorText}</span>
+              )}
             </div>
           )}
 
@@ -462,9 +487,11 @@ export function StgBattleOverlay({
           </div>
 
           <div className="stg-status-pills">
+            {snap.isSurvival && <span className="stg-pill focus">⏳ 耐久符卡 · 撑过倒计时收卡</span>}
+            {snap.enraged && <span className="stg-pill bomb">🔥 终盘发狂 · 弹幕加速中</span>}
             {snap.focused && <span className="stg-pill focus">◉ FOCUS 低速判定显示</span>}
             {snap.bombActive && <span className="stg-pill bomb">✦ SPELL CARD 发动中</span>}
-            {!snap.focused && !snap.bombActive && (
+            {!snap.focused && !snap.bombActive && !snap.isSurvival && !snap.enraged && (
               <span className="stg-pill">
                 {character === "marisa" ? "✦ 雾雨魔理沙" : "⛩ 博丽灵梦"} · 出击中
               </span>

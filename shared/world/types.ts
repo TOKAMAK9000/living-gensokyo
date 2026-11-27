@@ -100,7 +100,23 @@ export interface OverworldEnemyCombatDef {
   damage: number;
   defeatFlag?: string;
   dropItem?: ItemDef;
+  /** 可选：多段弹幕循环（每次开火依次切换，组合出精英怪/中 Boss 的连段） */
+  patterns?: OverworldEnemyPattern[];
+  /** 可选：体型缩放 1~3（同时放大受击判定与接触判定） */
+  scale?: number;
+  /** 可选：精英/中 Boss —— 头顶显示名字与加长血条，血量低于一半时射速提升 */
+  elite?: boolean;
 }
+
+export type BossTier = "minor" | "stage" | "major" | "final";
+
+/** 按 Boss 重要度递增的最少符卡数量（硬校验底线，最轻量 Boss 也至少 4 张符卡） */
+export const MIN_SPELL_CARDS_BY_TIER: Record<BossTier, number> = {
+  minor: 4,
+  stage: 5,
+  major: 6,
+  final: 8,
+};
 
 export type DanmakuPatternType =
   | "ring"
@@ -108,9 +124,75 @@ export type DanmakuPatternType =
   | "aimed"
   | "fan"
   | "laser"
+  | "curve_laser"
   | "rain"
   | "burst"
-  | "freeze";
+  | "freeze"
+  | "flower"
+  | "polygon"
+  | "cross"
+  | "orbit_satellites"
+  | "homing_orb";
+
+export type DanmakuBulletShape =
+  | "orb"
+  | "rice"
+  | "needle"
+  | "star"
+  | "amulet"
+  | "crystal"
+  | "petal"
+  | "kunai"
+  | "knife"
+  | "butterfly"
+  | "ring_orb"
+  | "fireball"
+  | "laser";
+
+export type DanmakuOriginMode = "boss" | "satellites" | "top_edge" | "side_edges" | "corners" | "random_top";
+export type DanmakuAimMode = "fixed" | "aimed" | "snipe_offset" | "sweep" | "random";
+
+export interface DanmakuSplitDef {
+  /** 子弹飞行多少秒后触发分裂（0.25..4.5） */
+  atSec: number;
+  /** 分裂产生的子单数（2..16） */
+  count: number;
+  speed?: number;
+  spreadAngle?: number;
+  aimAtPlayer?: boolean;
+  color?: string;
+  bulletShape?: DanmakuBulletShape;
+  bulletRadius?: number;
+  angularVelocity?: number;
+  accel?: number;
+  /** 是否保留母弹（默认 false：分裂后母弹消失，仿 BulletML fire+vanish） */
+  keepParent?: boolean;
+}
+
+export interface DanmakuSpeedChangeDef {
+  atSec: number;
+  targetSpeed: number;
+  durationSec?: number;
+}
+
+export interface DanmakuAngleChangeDef {
+  atSec: number;
+  deltaAngle?: number;
+  aimAtPlayer?: boolean;
+  jitter?: number;
+}
+
+export interface StgSatelliteDef {
+  /** 使魔/子机数量（2..6） */
+  count: number;
+  /** 环绕半径（像素 28..140） */
+  orbitRadius: number;
+  /** 环绕角速度（rad/s，可为负反转） */
+  orbitSpeed: number;
+  color?: string;
+  /** 排布模式：环绕 Boss、双翼对称或战区四角 */
+  mode?: "orbit_boss" | "wings" | "arena_corners";
+}
 
 export interface DanmakuPatternDef {
   type: DanmakuPatternType;
@@ -118,27 +200,103 @@ export interface DanmakuPatternDef {
   intervalMs?: number;
   speed?: number;
   color?: string;
-  bulletShape?: "orb" | "rice" | "needle" | "star" | "amulet" | "laser";
+  secondaryColor?: string;
+  bulletShape?: DanmakuBulletShape;
   bulletRadius?: number;
   spreadAngle?: number;
   spinSpeed?: number;
+  /** 每次发射递增的旋转加速度（rad/emit²，制造先慢后快或反转螺旋） */
+  spinAccel?: number;
   layers?: number;
   delayMs?: number;
+  /** 发射源：Boss 本体、环绕使魔、顶边/侧边/四角 */
+  origin?: DanmakuOriginMode;
+  offsetX?: number;
+  offsetY?: number;
+  aimMode?: DanmakuAimMode;
+  aimAtPlayer?: boolean;
+  baseAngle?: number;
+  angleOffset?: number;
+  /** 每波正反交替旋转/弯曲方向（经典交叉交织弹幕） */
+  alternateDir?: boolean;
+  /** 双螺旋反向同步发射 */
+  doubleHelix?: boolean;
+  sweepAmp?: number;
+  sweepFreq?: number;
+  /** flower 花瓣数（如 5/6/8） */
+  petals?: number;
+  /** polygon 多边形边数（如 3/4/5/6） */
+  sides?: number;
+  /** 速差鞭弹梯度（如 0.45 让多层/连发速度拉开形成鞭状） */
+  speedGradient?: number;
+  /** 节拍连发：每轮快速连射次数与间隔 */
+  burstCount?: number;
+  burstGapMs?: number;
+  burstSpeedStep?: number;
+  burstAngleStep?: number;
+  /** 时间轴窗口与呼吸节拍 */
+  activeAfterSec?: number;
+  activeUntilSec?: number;
+  cycleOnSec?: number;
+  cycleOffSec?: number;
+  /** 曲线与变速物理（仿 LuaSTG / Danmakufu ObjMove） */
+  accel?: number;
+  minSpeed?: number;
+  maxSpeed?: number;
+  gravity?: number;
+  angularVelocity?: number;
+  angularAccel?: number;
+  wobbleAmp?: number;
+  wobbleFreq?: number;
+  homingTurnRate?: number;
+  homingDurationSec?: number;
+  /** 墙壁弹射（0..3 次） */
+  bounceCount?: number;
+  bounceWalls?: "sides" | "top" | "all";
+  postBounceColor?: string;
+  /** 空中分裂与二次变轨 */
+  split?: DanmakuSplitDef;
+  speedChange?: DanmakuSpeedChangeDef;
+  angleChange?: DanmakuAngleChangeDef;
+  /** 冻结重射参数（freeze 原语扩展） */
+  freezeAt?: number;
+  unfreezeAt?: number;
+  postFreezeSpeed?: number;
+  postFreezeAim?: "random" | "aimed" | "radial" | "tangent";
+  /** 直线激光与曲线激光（LuaSTG BentLaser）参数 */
+  laserWidth?: number;
+  laserLength?: number;
+  telegraphSec?: number;
+  activeSec?: number;
+  laserSweepRate?: number;
+  curveLength?: number;
 }
 
 export interface SpellCardPhaseDef {
   name?: string;
   isSpellCard: boolean;
+  /** 耐久符卡：Boss 免疫常规伤害，撑过 durationSec 即收卡 */
+  survival?: boolean;
   hp: number;
   durationSec: number;
   patterns: DanmakuPatternDef[];
-  moveStyle?: "hover" | "patrol" | "figure8" | "teleport" | "chase" | "center";
+  /** 可选：该阶段召唤的环绕使魔/子机，供 origin:"satellites" 或 orbit_satellites 发射 */
+  satellites?: StgSatelliteDef;
+  moveStyle?: "hover" | "patrol" | "figure8" | "orbit" | "teleport" | "chase" | "center" | "dash" | "waypoints";
+  /** moveStyle === "waypoints" 时的巡航路径点（0..1 归一化坐标或像素坐标） */
+  waypoints?: [number, number][];
+  /** 血量低于该比例（如 0.4）时进入发狂加速 */
+  enrageBelowHpRatio?: number;
+  enrageRateMultiplier?: number;
+  flavorText?: string;
 }
 
 export interface EncounterDef {
   id: string;
   bossName: string;
   bossTitle?: string;
+  /** Boss 重要度等级，决定硬校验的最少符卡数量：minor>=4, stage>=5, major>=6, final>=8 */
+  bossTier?: BossTier;
   bossAppearance?: WorldEntity["appearance"];
   arenaTheme?: string;
   phases: SpellCardPhaseDef[];
@@ -197,6 +355,7 @@ export type WorldEffect =
       encounterId?: string;
       bossName?: string;
       bossTitle?: string;
+      bossTier?: BossTier;
       bossAppearance?: WorldEntity["appearance"];
       victoryFlag?: string;
       phases?: SpellCardPhaseDef[];

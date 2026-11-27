@@ -4,7 +4,7 @@
  */
 
 import { TILE_BY_ID } from "../catalog/tiles";
-import { CHUNK_SIZE, ChunkData, MechanicDef, UIPanelDef } from "./types";
+import { CHUNK_SIZE, ChunkData, CustomAssetDef, EncounterDef, MechanicDef, UIPanelDef } from "./types";
 
 export function chunkDataToSourceTS(chunk: ChunkData): string {
   const groundRows: string[] = [];
@@ -57,5 +57,21 @@ export function uiPanelToSourceTS(panel: UIPanelDef): string {
   return `import { defineUI } from "../sdk";
 
 export default defineUI(${JSON.stringify(panel, null, 2)});
+`;
+}
+
+export function customAssetToSourceTS(asset: CustomAssetDef): string {
+  const { origin: _origin, ...rest } = asset;
+  return `import { defineAsset } from "../sdk";
+
+export default defineAsset(${JSON.stringify(rest, null, 2)});
+`;
+}
+
+export function encounterToSourceTS(encounter: EncounterDef): string {
+  const { origin: _origin, ...rest } = encounter;
+  return `import { defineEncounter } from "../sdk";
+
+export default defineEncounter(${JSON.stringify(rest, null, 2)});
 `;
 }
