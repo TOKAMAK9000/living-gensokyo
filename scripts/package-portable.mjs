@@ -19,16 +19,25 @@ const skipZip = hasFlag("--skip-zip");
 
 function resolvePlatformSpec() {
   if (process.platform === "win32" && process.arch === "x64") {
-    return { tag: "win-x64", archiveName: `node-v${nodeVersion}-win-x64.zip`, archiveKind: "zip", nodeBin: "node.exe" };
+    return {
+      tag: "win-x64",
+      downloadPath: "win-x64/node.exe",
+      cacheFileName: `node-v${nodeVersion}-win-x64.exe`,
+      archiveKind: "raw",
+      nodeBin: "node.exe",
+    };
   }
   if (process.platform === "darwin" && process.arch === "arm64") {
-    return { tag: "mac-arm64", archiveName: `node-v${nodeVersion}-darwin-arm64.tar.gz`, archiveKind: "tar.gz", nodeBin: "node" };
+    const archiveName = `node-v${nodeVersion}-darwin-arm64.tar.gz`;
+    return { tag: "mac-arm64", downloadPath: archiveName, cacheFileName: archiveName, archiveKind: "tar.gz", nodeBin: "node" };
   }
   if (process.platform === "darwin" && process.arch === "x64") {
-    return { tag: "mac-x64", archiveName: `node-v${nodeVersion}-darwin-x64.tar.gz`, archiveKind: "tar.gz", nodeBin: "node" };
+    const archiveName = `node-v${nodeVersion}-darwin-x64.tar.gz`;
+    return { tag: "mac-x64", downloadPath: archiveName, cacheFileName: archiveName, archiveKind: "tar.gz", nodeBin: "node" };
   }
   if (process.platform === "linux" && process.arch === "x64") {
-    return { tag: "linux-x64", archiveName: `node-v${nodeVersion}-linux-x64.tar.xz`, archiveKind: "tar.xz", nodeBin: "node" };
+    const archiveName = `node-v${nodeVersion}-linux-x64.tar.xz`;
+    return { tag: "linux-x64", downloadPath: archiveName, cacheFileName: archiveName, archiveKind: "tar.xz", nodeBin: "node" };
   }
   throw new Error(`Unsupported platform for portable packaging: ${process.platform}-${process.arch}`);
 }
@@ -63,32 +72,30 @@ async function ensureNodeBinary(spec, runtimeDir) {
 
   const cacheDir = path.join(rootDir, ".cache", "node-dist");
   fs.mkdirSync(cacheDir, { recursive: true });
-  const archivePath = path.join(cacheDir, spec.archiveName);
-  if (!fs.existsSync(archivePath)) {
-    const url = `https://nodejs.org/dist/v${nodeVersion}/${spec.archiveName}`;
+  const cachePath = path.join(cacheDir, spec.cacheFileName);
+  if (!fs.existsSync(cachePath)) {
+    const url = `https://nodejs.org/dist/v${nodeVersion}/${spec.downloadPath}`;
     console.log(`[package] downloading ${url}`);
     const res = await fetch(url);
     if (!res.ok) throw new Error(`Failed to download Node ${url}: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(archivePath, buf);
+    fs.writeFileSync(cachePath, buf);
+  }
+
+  if (spec.archiveKind === "raw") {
+    fs.copyFileSync(cachePath, targetBin);
+    if (process.platform !== "win32") fs.chmodSync(targetBin, 0o755);
+    return;
   }
 
   const extractTmp = path.join(cacheDir, `extract-${spec.tag}`);
   fs.rmSync(extractTmp, { recursive: true, force: true });
   fs.mkdirSync(extractTmp, { recursive: true });
-  const folderName = spec.archiveName.replace(/\.(zip|tar\.gz|tar\.xz)$/, "");
+  const folderName = spec.cacheFileName.replace(/\.(zip|tar\.gz|tar\.xz)$/, "");
 
-  if (spec.archiveKind === "zip") {
-    execFileSync("powershell", [
-      "-NoProfile", "-Command",
-      `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${extractTmp}' -Force`,
-    ], { stdio: "inherit" });
-    fs.copyFileSync(path.join(extractTmp, folderName, "node.exe"), targetBin);
-  } else {
-    execFileSync("tar", ["-xf", archivePath, "-C", extractTmp], { stdio: "inherit" });
-    fs.copyFileSync(path.join(extractTmp, folderName, "bin", "node"), targetBin);
-    fs.chmodSync(targetBin, 0o755);
-  }
+  execFileSync("tar", ["-xf", cachePath, "-C", extractTmp], { stdio: "inherit" });
+  fs.copyFileSync(path.join(extractTmp, folderName, "bin", "node"), targetBin);
+  fs.chmodSync(targetBin, 0o755);
   fs.rmSync(extractTmp, { recursive: true, force: true });
 }
 
@@ -151,11 +158,7 @@ function writeLaunchers(bundleDir) {
 function createZipArchive(stagingParent, zipPath) {
   fs.rmSync(zipPath, { force: true });
   if (process.platform === "win32") {
-    const src = path.join(stagingParent, "Living-Gensokyo");
-    execFileSync("powershell", [
-      "-NoProfile", "-Command",
-      `Compress-Archive -LiteralPath '${src}' -DestinationPath '${zipPath}' -Force`,
-    ], { stdio: "inherit" });
+    execFileSync("tar", ["-a", "-c", "-f", zipPath, "Living-Gensokyo"], { cwd: stagingParent, stdio: "inherit" });
   } else {
     execFileSync("zip", ["-r", "-q", zipPath, "Living-Gensokyo"], { cwd: stagingParent, stdio: "inherit" });
   }
