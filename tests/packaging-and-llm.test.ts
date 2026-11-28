@@ -1,8 +1,11 @@
-import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getCacheDir, getDataDir, getDistDir, getEnvFilePath, getSeedDir } from "../server/paths";
+import { saveWorldSnapshotToDisk } from "../server/saveStore";
+import type { RepoSnapshot } from "../server/repo";
 import {
   GENSOKYO_LLM_PROVIDER_ID,
   LLMConfig,
@@ -201,5 +204,76 @@ describe("HTTP /api/settings/llm/test & traversal guard", () => {
 
     const travRes = await fetch(`${baseUrl}/%2e%2e/%2e%2e/package.json`);
     expect(travRes.status).toBe(404);
+  });
+
+  it("persists checkpoint & world snapshot to GSK_DATA_DIR/saves and restores without client snapshot", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gsk-saves-test-"));
+    const prevDataDir = process.env.GSK_DATA_DIR;
+    process.env.GSK_DATA_DIR = tmpDir;
+    try {
+      const cp = {
+        gameId: "th06",
+        wx: 180,
+        wy: 210,
+        dir: "right",
+        character: "marisa",
+        safeWx: 180,
+        safeWy: 210,
+        headCommit: "test_head_1",
+        updatedAt: Date.now(),
+      };
+      const saveCpRes = await fetch(`${baseUrl}/api/save/checkpoint`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ checkpoint: cp }),
+      });
+      expect(saveCpRes.status).toBe(200);
+      expect(fs.existsSync(path.join(tmpDir, "saves", "checkpoint.json"))).toBe(true);
+
+      const getSaveRes = (await fetch(`${baseUrl}/api/save`).then((r) => r.json())) as {
+        ok: boolean;
+        hasSave: boolean;
+        checkpoint?: { wx: number; character: string };
+      };
+      expect(getSaveRes.ok).toBe(true);
+      expect(getSaveRes.hasSave).toBe(true);
+      expect(getSaveRes.checkpoint?.wx).toBe(180);
+      expect(getSaveRes.checkpoint?.character).toBe("marisa");
+
+      const stateRes = (await fetch(`${baseUrl}/api/state`).then((r) => r.json())) as {
+        savedCheckpoint?: { wx: number; wy: number };
+      };
+      expect(stateRes.savedCheckpoint?.wx).toBe(180);
+      expect(stateRes.savedCheckpoint?.wy).toBe(210);
+
+      const promoteRes = (await fetch(`${baseUrl}/api/repo/promote`, { method: "POST" }).then((r) => r.json())) as {
+        snapshot: RepoSnapshot;
+      };
+      expect(saveWorldSnapshotToDisk(promoteRes.snapshot, { gameId: "th06", character: "marisa" })).toBe(true);
+
+      const restoreRes = (await fetch(`${baseUrl}/api/repo/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gameId: "th06", character: "marisa", pauseAgents: true }),
+      }).then((r) => r.json())) as {
+        ok: boolean;
+        snapshotRestored?: boolean;
+        restoredFromDisk?: boolean;
+        snapshot?: RepoSnapshot;
+      };
+      expect(restoreRes.ok).toBe(true);
+      expect(restoreRes.snapshotRestored).toBe(true);
+      expect(restoreRes.restoredFromDisk).toBe(true);
+      expect(restoreRes.snapshot?.head).toBe(promoteRes.snapshot.head);
+
+      const delRes = await fetch(`${baseUrl}/api/save`, { method: "DELETE" });
+      expect(delRes.status).toBe(200);
+      const afterDel = (await fetch(`${baseUrl}/api/save`).then((r) => r.json())) as { hasSave: boolean };
+      expect(afterDel.hasSave).toBe(false);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.GSK_DATA_DIR;
+      else process.env.GSK_DATA_DIR = prevDataDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

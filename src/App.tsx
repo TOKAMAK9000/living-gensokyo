@@ -1336,6 +1336,22 @@ export function App() {
       if (sRes) {
         activeHeadForBoot = typeof sRes.head === "string" ? sRes.head : "init";
         applyServerState(sRes, engine, "instant");
+        const diskCp = (sRes.savedCheckpoint && typeof sRes.savedCheckpoint === "object")
+          ? (sRes.savedCheckpoint as PlayerCheckpoint)
+          : null;
+        const localCp = loadCheckpointSync();
+        if (diskCp && typeof diskCp.gameId === "string" && typeof diskCp.wx === "number" && typeof diskCp.wy === "number") {
+          if (!localCp || (typeof diskCp.updatedAt === "number" && diskCp.updatedAt > (localCp.updatedAt ?? 0))) {
+            saveCheckpointSync(diskCp);
+            setSavedCheckpoint(diskCp);
+          }
+        } else if (localCp && !diskCp) {
+          void fetch("/api/save/checkpoint", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ checkpoint: localCp }),
+          }).catch(() => {});
+        }
         const boot = checkAndArmBootSentinel(activeHeadForBoot);
         if (boot.crashLoopDetected) {
           showBanner("检测到上次启动异常崩溃，已自动安全回滚至 STABLE");
@@ -1762,24 +1778,46 @@ export function App() {
     };
   }
 
-  // 持久化玩家状态（A-5：完整保存运行态覆盖层与 BotW 任务发现记录；若处于陈旧快照恢复保护态，不覆写较新 headCommit）
+  // 持久化玩家状态（A-5：完整保存运行态覆盖层与 BotW 任务发现记录；同时节流同步至服务端磁盘防端口切换丢档）
   useEffect(() => {
     const cp = buildCurrentCheckpoint();
     if (!cp) return;
     saveCheckpointSync(cp);
     setSavedCheckpoint(cp);
+    const timer = window.setTimeout(() => {
+      void fetch("/api/save/checkpoint", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ checkpoint: cp }),
+      }).catch(() => {});
+    }, 500);
+    return () => window.clearTimeout(timer);
   }, [
     flags, inventory, clues, unlockedMechanics, unlockedPanels, dialogueLog,
     discoveredQuestIds, questProvenance, departedEntityIds, castRelocations, dynamicQuests, gaugeValues, pinnedQuestId,
     customState, combatModifiers, playerCoord, head, inTitle, character, selectedGameId,
   ]);
 
-  // 页面关闭/切出前同步落盘精确坐标、朝向、安全点与完整运行态快照，并刷新尚未落盘的世界快照到 IDB
+  // 页面关闭/切出前同步落盘精确坐标、朝向、安全点与完整运行态快照，并刷新尚未落盘的世界快照到 IDB 与服务端磁盘
   useEffect(() => {
     if (inTitle) return;
     const flushCheckpointOnExit = () => {
       const cp = buildCurrentCheckpoint();
-      if (cp) saveCheckpointSync(cp);
+      if (cp) {
+        saveCheckpointSync(cp);
+        const payload = JSON.stringify({ checkpoint: cp });
+        const beaconSent = typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function"
+          ? navigator.sendBeacon("/api/save/checkpoint", new Blob([payload], { type: "application/json" }))
+          : false;
+        if (!beaconSent) {
+          void fetch("/api/save/checkpoint", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload,
+            keepalive: true,
+          }).catch(() => {});
+        }
+      }
       const pendingSnap = latestRepoSnapshotRef.current;
       if (pendingSnap && !pendingSnap.flushed) {
         void saveRepoSnapshotToIDB(pendingSnap.snapshot).then((ok) => {
@@ -1998,6 +2036,10 @@ export function App() {
       return;
     }
 
+    if (savedCheckpoint && !window.confirm("已有未完成的存档，开始新游戏将覆盖当前进度，确定要重开新档吗？")) {
+      return;
+    }
+
     const res = await fetch("/api/campaign/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2098,6 +2140,7 @@ export function App() {
     }).then((r) => r.json()).catch(() => null);
     if (restoreRes?.ok) {
       applyServerState(restoreRes, engine, "instant");
+      if (restoreRes.snapshot) persistRepoSnapshot(restoreRes.snapshot);
     }
     lastChapterKeyRef.current = null;
     lastRegionKeyRef.current = null;
@@ -2112,7 +2155,7 @@ export function App() {
 
     const reconciled = reconcileLoadedWorldAndCheckpoint({
       checkpoint: cp,
-      snapshotPresent: Boolean(snap && restoreRes?.ok),
+      snapshotPresent: Boolean((snap || restoreRes?.snapshotRestored) && restoreRes?.ok),
       activeHead,
       loadedChunks,
       isPassable: (wx, wy) => engine.isPlayerBoxPassable(wx, wy),
@@ -2204,8 +2247,9 @@ export function App() {
     staleRestoreGuardRef.current = null;
     latestRepoSnapshotRef.current = null;
     clearSavedProgress();
+    void fetch("/api/save", { method: "DELETE" }).catch(() => {});
     setSavedCheckpoint(null);
-    showBanner("已清除本地浏览器存档");
+    showBanner("已清除本机磁盘与浏览器存档");
   }
 
   function choiceAvailable(choice: DialogueChoice): boolean {
@@ -3459,18 +3503,28 @@ export function App() {
             })()}
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 4 }}>
-              {savedCheckpoint && (
-                <button className="pixel-btn" onClick={() => void handleContinueSaved()}>
-                  继续存档
+              {savedCheckpoint ? (
+                <>
+                  <button className="pixel-btn" onClick={() => void handleStartNewCampaign()}>
+                    开始新游戏
+                  </button>
+                  <button
+                    className="pixel-btn primary"
+                    style={{ fontSize: 14.5, padding: "8px 22px" }}
+                    onClick={() => void handleContinueSaved()}
+                  >
+                    继续存档（{savedCheckpoint.character === "reimu" ? "博丽灵梦" : "雾雨魔理沙"}）
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="pixel-btn primary"
+                  style={{ fontSize: 14.5, padding: "8px 22px", opacity: canStartNew ? 1 : 0.6 }}
+                  onClick={() => void handleStartNewCampaign()}
+                >
+                  {canStartNew ? "开始游戏" : "请先配置 API Key"}
                 </button>
               )}
-              <button
-                className="pixel-btn primary"
-                style={{ fontSize: 14.5, padding: "8px 22px", opacity: canStartNew ? 1 : 0.6 }}
-                onClick={() => void handleStartNewCampaign()}
-              >
-                {canStartNew ? "开始游戏" : "请先配置 API Key"}
-              </button>
             </div>
           </div>
         </div>
@@ -3939,7 +3993,7 @@ export function App() {
               <div style={{ fontWeight: 700, color: "var(--gold)", marginBottom: 8 }}>存档管理</div>
               <div style={{ fontSize: 12, color: "var(--parchment-dim)", marginBottom: 10, lineHeight: 1.55 }}>
                 当前世界已挂载 {Object.keys(chunks).length} 个区块，提交指针 HEAD={head.slice(0, 8)}。
-                位置、状态与世界快照自动保存于浏览器本地存储（IndexedDB + localStorage）。
+                位置、状态与世界快照会自动同步保存至本机磁盘存档目录与浏览器本地存储（IndexedDB + localStorage）。
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {savedCheckpoint && (

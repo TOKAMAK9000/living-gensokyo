@@ -577,13 +577,13 @@ export class StgEngine {
         this.stars.push({
           x: b.x,
           y: b.y,
-          vx: (Math.random() - 0.5) * 40,
-          vy: -35 - Math.random() * 25,
+          vx: (Math.random() - 0.5) * 36,
+          vy: -42 - Math.random() * 24,
           value: valuePerBullet,
-          color: b.color,
+          color: "#38bdf8",
           age: 0,
         });
-        this.spawnParticles(b.x, b.y, "#fff1a8", 2, 50, 0.3);
+        this.spawnParticles(b.x, b.y, "#fff1a8", 2, 50, 0.28);
       } else {
         kept.push(b);
       }
@@ -600,10 +600,10 @@ export class StgEngine {
           this.stars.push({
             x: n.x,
             y: n.y,
-            vx: (Math.random() - 0.5) * 40,
-            vy: -30 - Math.random() * 20,
+            vx: (Math.random() - 0.5) * 36,
+            vy: -40 - Math.random() * 20,
             value: valuePerBullet,
-            color: cl.color,
+            color: "#38bdf8",
             age: 0,
           });
         }
@@ -1948,18 +1948,30 @@ export class StgEngine {
       const dx = this.playerX - s.x;
       const dy = this.playerY - s.y;
       const dist = Math.hypot(dx, dy);
-      if (dist <= 18) {
+      if (s.age < 0.07) {
+        if (dist <= 18) {
+          this.score += s.value;
+          continue;
+        }
+        const damp = Math.pow(0.05, dt);
+        s.vx *= damp;
+        s.vy *= damp;
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        nextStars.push(s);
+        continue;
+      }
+      const speed = Math.min(720, 440 + (s.age - 0.07) * 1100);
+      const pickupRadius = Math.max(22, speed * dt + 6);
+      if (dist <= pickupRadius) {
         this.score += s.value;
         continue;
       }
-      const pull = s.age > 0.2 ? 680 : 120;
-      s.vx += (dx / Math.max(1, dist)) * pull * dt;
-      s.vy += (dy / Math.max(1, dist)) * pull * dt;
-      s.vx *= 0.92;
-      s.vy *= 0.92;
+      s.vx = (dx / dist) * speed;
+      s.vy = (dy / dist) * speed;
       s.x += s.vx * dt;
       s.y += s.vy * dt;
-      if (s.age < 5) nextStars.push(s);
+      if (s.age < 4) nextStars.push(s);
     }
     this.stars = nextStars;
 
@@ -2182,12 +2194,36 @@ export class StgEngine {
       ctx.restore();
     }
 
-    // 4) 得分星道具
+    // 4) 得分点道具（经典东方正立带框「点」方章，与圆形发光敌弹彻底区分；且半透明置于弹幕层之下以免遮挡敌弹）
     for (const s of this.stars) {
-      ctx.fillStyle = s.color;
-      ctx.fillRect(s.x - 2, s.y - 2, 4, 4);
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(s.x - 1, s.y - 1, 2, 2);
+      ctx.save();
+      ctx.globalAlpha = 0.82;
+      if (s.age >= 0.07) {
+        const mag = Math.hypot(s.vx, s.vy);
+        if (mag > 40) {
+          ctx.strokeStyle = "rgba(125, 211, 252, 0.34)";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(s.x - (s.vx / mag) * 10, s.y - (s.vy / mag) * 10);
+          ctx.stroke();
+        }
+      }
+      const bx = Math.round(s.x) - 4;
+      const by = Math.round(s.y) - 4;
+      ctx.fillStyle = "#0c2a4d";
+      ctx.fillRect(bx, by, 9, 9);
+      ctx.strokeStyle = "#7dd3fc";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, 8, 8);
+      ctx.fillStyle = "#fde047";
+      ctx.fillRect(bx + 1, by + 1, 7, 1.5);
+      ctx.fillStyle = "#fef08a";
+      ctx.font = "bold 7px monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("点", bx + 4.5, by + 5.6);
+      ctx.restore();
     }
 
     // 5) 直线激光（预告线 + 实弹光柱）与曲线激光（LuaSTG BentLaser）

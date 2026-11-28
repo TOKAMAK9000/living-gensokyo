@@ -1251,4 +1251,79 @@ describe("Enhanced LuaSTG/Danmakufu-Grade STG Engine Primitives & Mechanics", ()
     expect(stg.lives).toBe(livesBefore + 1);
     expect(stg.status).toBe("victory");
   });
+
+  it("collects STG point tokens fast at 120Hz without inheriting enemy bullet colors", () => {
+    const stg = new StgEngine(makeTestEncounter(), "reimu");
+    stg.invulnTimer = 60;
+    stg.bullets = [
+      {
+        id: 7001,
+        owner: "enemy",
+        shape: "orb",
+        x: 64,
+        y: 64,
+        vx: 0,
+        vy: 0,
+        ax: 0,
+        ay: 0,
+        radius: 4,
+        damage: 1,
+        color: "#ff00aa",
+        coreColor: "#ffffff",
+        angle: 0,
+        grazed: false,
+        age: 0,
+      },
+    ];
+    const scoreBefore = stg.score;
+    stg.setInput({ bomb: true });
+    stg.update(1 / 120);
+    stg.setInput({ bomb: false });
+    expect(stg.stars.length).toBeGreaterThanOrEqual(1);
+    expect(stg.stars[0].color).not.toBe("#ff00aa");
+
+    // 停掉持续清弹以免 Boss 新弹被反复转成新星干扰计时，单测 337px 外点道具在 120Hz 下 0.83s 内吸完
+    stg.bombTimer = 0;
+    stg.stars = [
+      {
+        x: 64,
+        y: 64,
+        vx: 0,
+        vy: -42,
+        value: 100,
+        color: "#38bdf8",
+        age: 0,
+      },
+    ];
+    const scoreAtTrack = stg.score;
+    for (let i = 0; i < 100; i++) stg.update(1 / 120);
+    expect(stg.stars.length).toBe(0);
+    expect(stg.score).toBe(scoreAtTrack + 100);
+    expect(stg.score).toBeGreaterThan(scoreBefore);
+  });
+
+  it("collects Overworld spiritOrbs swiftly at 120Hz", () => {
+    const engine = new OverworldCombatEngine();
+    engine.spirit = 10;
+    let now = 1000;
+    engine.spiritOrbs.push({
+      wx: 250,
+      wy: 120,
+      vx: 0,
+      vy: 0,
+      value: 8,
+      bornAt: now,
+      maxLifeMs: 12_000,
+    });
+    const cb = {
+      isWorldPassable: () => true,
+      isEntityVisible: () => true,
+    };
+    for (let i = 0; i < 105; i++) {
+      now += 1000 / 120;
+      engine.update(1 / 120, now, { wx: 120, wy: 120, dir: "down", character: "reimu", inShrine: false }, cb);
+    }
+    expect(engine.spiritOrbs.length).toBe(0);
+    expect(engine.spirit).toBeGreaterThan(10);
+  });
 });

@@ -48,6 +48,10 @@ export function getCacheDir(): string {
   return path.join(getDataDir(), ".cache");
 }
 
+export function getSavesDir(): string {
+  return path.join(getDataDir(), "saves");
+}
+
 export function getSeedDir(): string {
   return path.join(getAppRoot(), "seed");
 }

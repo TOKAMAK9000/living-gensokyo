@@ -62,6 +62,14 @@ import {
 } from "../shared/world/types";
 import { getLLMConfigFromEnv, parseLLMApiMode, testLLMConnection } from "./llm";
 import { getCacheDir, getDataDir, getDistDir, getEnvFilePath, getSeedDir } from "./paths";
+import {
+  clearDiskSaves,
+  getDiskSaveSummary,
+  loadCheckpointFromDisk,
+  loadWorldSnapshotFromDisk,
+  saveCheckpointToDisk,
+  saveWorldSnapshotToDisk,
+} from "./saveStore";
 import { FreeDialogueTurn, generateLiveNpcReply } from "./dialogueRespond";
 
 // 加载本地 .env（若存在）
@@ -433,6 +441,13 @@ initWorldForGame("th06", "reimu");
 
 /* ───────── 单一事实来源：任何 Agent 提交后，都从仓库 HEAD 增量重编译被改动的文件 ───────── */
 
+function persistCurrentWorldSnapshotToDisk(): void {
+  saveWorldSnapshotToDisk(repo.snapshot(), {
+    gameId: currentGameId,
+    character: currentCharacter,
+  });
+}
+
 function worldPayload(changed: string[] = []) {
   return {
     character: currentCharacter,
@@ -465,6 +480,7 @@ function applyCommit(
     compiled = chk.compiled;
     worldRuntime.reconcileCastWithCompiled(compiled);
     worldRuntime.seedPrioritiesFromCompiled(compiled);
+    persistCurrentWorldSnapshotToDisk();
     broadcast("world", worldPayload(touched));
     if (opts?.triggerPrefetch) {
       pumpPriorityChunks();
@@ -1298,6 +1314,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/api/state" && req.method === "GET") {
+    const diskSave = getDiskSaveSummary();
     sendJson(res, 200, {
       gameId: currentGameId,
       character: currentCharacter,
@@ -1311,6 +1328,8 @@ const server = http.createServer(async (req, res) => {
       telemetry: telemetryLog.slice(-60),
       files: repo.listFiles(),
       llm: getPublicLLMInfo(),
+      savedCheckpoint: diskSave.checkpoint,
+      hasDiskSnapshot: diskSave.hasSnapshot,
     });
     return;
   }
@@ -1338,7 +1357,9 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    clearDiskSaves();
     initWorldForGame(gameId, character);
+    persistCurrentWorldSnapshotToDisk();
     kickOffDirectorAndShrineEntities(getCurrentCampaignContext());
 
     sendJson(res, 200, {
@@ -1365,6 +1386,9 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const result = await ensureChunk(cx, cy);
+    if (result.ok) {
+      persistCurrentWorldSnapshotToDisk();
+    }
     sendJson(res, 200, {
       ok: result.ok,
       chunk: result.chunk,
@@ -1407,6 +1431,7 @@ const server = http.createServer(async (req, res) => {
         action: `rollback -> ${rev.id.slice(0, 8)}`,
         detail: reason, status: "warn",
       });
+      persistCurrentWorldSnapshotToDisk();
       broadcast("world-reset", {
         character: currentCharacter,
         compiled,
@@ -1434,6 +1459,7 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === "/api/repo/promote" && req.method === "POST") {
     repo.promoteHeadToStable();
+    persistCurrentWorldSnapshotToDisk();
     sendJson(res, 200, {
       ok: true, head: repo.head, stable: repo.stable, commits: repo.log(25), snapshot: repo.snapshot(),
     });
@@ -1481,6 +1507,33 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === "/api/save" && req.method === "GET") {
+    sendJson(res, 200, { ok: true, ...getDiskSaveSummary() });
+    return;
+  }
+
+  if (url.pathname === "/api/save/checkpoint" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const rawCp = (body.checkpoint && typeof body.checkpoint === "object" && !Array.isArray(body.checkpoint))
+      ? (body.checkpoint as Record<string, unknown>)
+      : (typeof body.gameId === "string" && typeof body.wx === "number" && typeof body.wy === "number")
+        ? body
+        : null;
+    if (!rawCp) {
+      sendJson(res, 400, { ok: false, error: "Invalid checkpoint payload" });
+      return;
+    }
+    const saved = saveCheckpointToDisk(rawCp);
+    sendJson(res, 200, { ok: true, savedAt: saved.savedAt });
+    return;
+  }
+
+  if (url.pathname === "/api/save" && req.method === "DELETE") {
+    clearDiskSaves();
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
   if (url.pathname === "/api/repo/restore" && req.method === "POST") {
     const body = await readJsonBody(req);
     if (body.character === "reimu" || body.character === "marisa") {
@@ -1489,9 +1542,15 @@ const server = http.createServer(async (req, res) => {
     const requestedGameId = typeof body.gameId === "string" && body.gameId.trim() ? body.gameId.trim() : undefined;
     let openingResumed = false;
     let openingStage = resolveOpeningResumeStep(compiled);
+    const hasClientSnapshot = Boolean(body.snapshot && typeof body.snapshot === "object");
+    const diskSnapEnvelope = hasClientSnapshot ? null : loadWorldSnapshotFromDisk();
+    const effectiveSnapshot = (hasClientSnapshot
+      ? body.snapshot
+      : diskSnapEnvelope?.snapshot) as RepoSnapshot | undefined;
+    const restoredFromDisk = !hasClientSnapshot && Boolean(effectiveSnapshot);
 
-    if (body.snapshot && typeof body.snapshot === "object") {
-      repo = WorldRepo.fromSnapshot(body.snapshot as RepoSnapshot);
+    if (effectiveSnapshot && typeof effectiveSnapshot === "object") {
+      repo = WorldRepo.fromSnapshot(effectiveSnapshot);
       const wt = repo.checkoutWorkingTree(repo.head);
       const chk = await checkWorkingTree(wt);
       compiled = chk.compiled;
@@ -1525,6 +1584,7 @@ const server = http.createServer(async (req, res) => {
       if (body.pauseAgents === true) {
         worldRuntime.agentsPaused = true;
       }
+      persistCurrentWorldSnapshotToDisk();
       openingStage = resolveOpeningResumeStep(compiled);
       openingResumed = shouldResumeOpeningOnRestore(compiled, {
         hasApiKey: Boolean(getLLMConfigFromEnv().apiKey),
@@ -1538,7 +1598,7 @@ const server = http.createServer(async (req, res) => {
       pushTrace({
         id: `restore_${Date.now()}`, ts: Date.now(), agent: "system",
         action: `restore ${repo.head.slice(0, 8)}`,
-        detail: `已从本地持久化存档恢复世界仓库（主角：${hero.name}${worldRuntime.agentsPaused ? "，后台 Agent 已暂停" : ""}${openingResumed ? `，继续完成中断的开局阶段(${openingStage})` : ""}）与已有内容`, status: "ok",
+        detail: `已从${restoredFromDisk ? "本机磁盘" : "本地持久化"}存档恢复世界仓库（主角：${hero.name}${worldRuntime.agentsPaused ? "，后台 Agent 已暂停" : ""}${openingResumed ? `，继续完成中断的开局阶段(${openingStage})` : ""}）与已有内容`, status: "ok",
       });
       broadcastRuntimeState();
     } else {
@@ -1565,6 +1625,9 @@ const server = http.createServer(async (req, res) => {
       runtimeOverlay: worldRuntime.getRuntimeOverlay(),
       openingResumed,
       openingStage,
+      snapshotRestored: Boolean(effectiveSnapshot),
+      restoredFromDisk,
+      snapshot: repo.snapshot(),
       commits: repo.log(25),
       head: repo.head, stable: repo.stable, files: repo.listFiles(), llm: getPublicLLMInfo(),
     });

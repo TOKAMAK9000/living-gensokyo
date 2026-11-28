@@ -873,25 +873,36 @@ export class OverworldCombatEngine {
     }
     this.projectiles = nextProjectiles;
 
-    // 5) 灵力珠吸附回收
+    // 5) 灵力珠吸附回收（帧率无关高速磁吸，避免高刷屏阻尼卡住）
     const nextOrbs: SpiritOrb[] = [];
     for (const orb of this.spiritOrbs) {
       if (now - orb.bornAt > orb.maxLifeMs) continue;
+      const ageSec = Math.max(0, (now - orb.bornAt) / 1000);
       const dx = playerState.wx - orb.wx;
       const dy = (playerState.wy - 6) - orb.wy;
       const dist = Math.hypot(dx, dy);
-      if (dist <= 12) {
-        this.spirit = Math.min(this.maxSpirit, this.spirit + orb.value);
-        this.hp = Math.min(this.maxHp, this.hp + 2);
-        this.spawnParticles(orb.wx, orb.wy, "#9bf3ff", 4, 40, now, 200);
-        continue;
+      const pullRadius = ageSec > 0.35 ? 240 : 150;
+      if (ageSec >= 0.10 && dist < pullRadius) {
+        const speed = Math.min(420, 220 + (ageSec - 0.10) * 520);
+        if (dist <= Math.max(14, speed * dt + 5)) {
+          this.spirit = Math.min(this.maxSpirit, this.spirit + orb.value);
+          this.hp = Math.min(this.maxHp, this.hp + 2);
+          this.spawnParticles(orb.wx, orb.wy, "#9bf3ff", 4, 40, now, 200);
+          continue;
+        }
+        orb.vx = (dx / Math.max(1, dist)) * speed;
+        orb.vy = (dy / Math.max(1, dist)) * speed;
+      } else {
+        if (dist <= 14) {
+          this.spirit = Math.min(this.maxSpirit, this.spirit + orb.value);
+          this.hp = Math.min(this.maxHp, this.hp + 2);
+          this.spawnParticles(orb.wx, orb.wy, "#9bf3ff", 4, 40, now, 200);
+          continue;
+        }
+        const damp = Math.pow(0.06, dt);
+        orb.vx *= damp;
+        orb.vy *= damp;
       }
-      if (dist < 96) {
-        orb.vx += (dx / Math.max(1, dist)) * 320 * dt;
-        orb.vy += (dy / Math.max(1, dist)) * 320 * dt;
-      }
-      orb.vx *= 0.94;
-      orb.vy *= 0.94;
       orb.wx += orb.vx * dt;
       orb.wy += orb.vy * dt;
       nextOrbs.push(orb);
@@ -1182,15 +1193,40 @@ export class OverworldCombatEngine {
       ctx.restore();
     }
 
-    // 2) 灵力珠
+    // 2) 灵力晶石（正立翡翠金心菱形◇，与圆形高光敌弹彻底区分）
     for (const orb of this.spiritOrbs) {
       ctx.save();
-      ctx.fillStyle = "#6ee7ff";
+      const speed = Math.hypot(orb.vx, orb.vy);
+      if (speed > 90) {
+        ctx.strokeStyle = "rgba(110, 231, 183, 0.35)";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(orb.wx, orb.wy);
+        ctx.lineTo(orb.wx - (orb.vx / speed) * 8, orb.wy - (orb.vy / speed) * 8);
+        ctx.stroke();
+      }
+      const bob = Math.sin(now * 0.008 + orb.bornAt * 0.01) * 1.1;
+      const cx = orb.wx;
+      const cy = orb.wy + bob;
       ctx.beginPath();
-      ctx.arc(orb.wx, orb.wy, 2.8, 0, Math.PI * 2);
+      ctx.moveTo(cx, cy - 4.4);
+      ctx.lineTo(cx + 3.2, cy);
+      ctx.lineTo(cx, cy + 4.4);
+      ctx.lineTo(cx - 3.2, cy);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(52, 211, 153, 0.85)";
       ctx.fill();
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(Math.round(orb.wx - 1), Math.round(orb.wy - 1), 2, 2);
+      ctx.strokeStyle = "#064e3b";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 2.0);
+      ctx.lineTo(cx + 1.4, cy);
+      ctx.lineTo(cx, cy + 2.0);
+      ctx.lineTo(cx - 1.4, cy);
+      ctx.closePath();
+      ctx.fillStyle = "#fef08a";
+      ctx.fill();
       ctx.restore();
     }
 
