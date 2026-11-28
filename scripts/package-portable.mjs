@@ -158,7 +158,21 @@ function writeLaunchers(bundleDir) {
 function createZipArchive(stagingParent, zipPath) {
   fs.rmSync(zipPath, { force: true });
   if (process.platform === "win32") {
-    execFileSync("tar", ["-a", "-c", "-f", zipPath, "Living-Gensokyo"], { cwd: stagingParent, stdio: "inherit" });
+    const src = path.join(stagingParent, "Living-Gensokyo");
+    const esc = (p) => p.replace(/'/g, "''");
+    const psCmd = [
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+      `[System.IO.Compression.ZipFile]::CreateFromDirectory('${esc(src)}', '${esc(zipPath)}', [System.IO.Compression.CompressionLevel]::Optimal, $true, [System.Text.Encoding]::UTF8)`,
+    ].join("; ");
+    try {
+      execFileSync("pwsh", ["-NoProfile", "-Command", psCmd], { stdio: "inherit" });
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+        execFileSync("powershell", ["-NoProfile", "-Command", psCmd], { stdio: "inherit" });
+      } else {
+        throw err;
+      }
+    }
   } else {
     execFileSync("zip", ["-r", "-q", zipPath, "Living-Gensokyo"], { cwd: stagingParent, stdio: "inherit" });
   }
