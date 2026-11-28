@@ -178,10 +178,17 @@ async function main() {
   fs.mkdirSync(path.join(appDir, "dist-server"), { recursive: true });
   fs.copyFileSync(path.join(rootDir, "dist-server", "index.mjs"), path.join(appDir, "dist-server", "index.mjs"));
   copyFilteredDir(path.join(rootDir, "seed"), path.join(appDir, "seed"), new Set());
-  fs.copyFileSync(path.join(rootDir, "package.json"), path.join(appDir, "package.json"));
-  fs.copyFileSync(path.join(rootDir, "package-lock.json"), path.join(appDir, "package-lock.json"));
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+  const prodPkg = {
+    name: rootPkg.name,
+    version: rootPkg.version,
+    private: true,
+    type: rootPkg.type ?? "module",
+    dependencies: rootPkg.dependencies ?? {},
+  };
+  fs.writeFileSync(path.join(appDir, "package.json"), JSON.stringify(prodPkg, null, 2) + "\n", "utf8");
 
-  run("npm ci --omit=dev", appDir);
+  run("npm install --omit=dev --no-audit --no-fund", appDir);
   await ensureNodeBinary(spec, path.join(appDir, "runtime"));
   writeLaunchers(bundleDir);
 

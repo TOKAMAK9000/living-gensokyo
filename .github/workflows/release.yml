@@ -18,7 +18,7 @@ jobs:
           - os: windows-latest
             tag: win-x64
             optional: false
-          - os: macos-14
+          - os: macos-15
             tag: mac-arm64
             optional: false
           - os: macos-15-intel
@@ -37,7 +37,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
       - name: Typecheck and run tests
         run: npm run typecheck && npm test
