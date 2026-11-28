@@ -1,55 +1,135 @@
 /**
  * 基于 @earendil-works/pi-ai 的 LLM Provider 工厂与配置层。
  *
- * 支持 DeepSeek 与任意 OpenAI 兼容端点：
+ * 支持 DeepSeek、任意 OpenAI 兼容端点与 Google Gemini 原生 API：
  * - `LLM_API=chat`（默认）：使用 `openai-completions` 协议（DeepSeek 官方原生支持 `deepseek-chat` + tool calls）
  * - `LLM_API=responses`：使用 `openai-responses` 协议
+ * - `LLM_API=google`：使用 `google-generative-ai` 原生协议（完整透传 `thoughtSignature` 与 `thinkingLevel`）
  *
- * 注意：`pi-ai@1.5.2` 内置的 `deepseekProvider()` 仅列出 `deepseek-flash` 与 `deepseek-v4-pro`，
+ * 注意：`pi-ai@1.5.2` 内置的 catalog 未包含所有新模型（如 `gemini-4-neon`），
  * 因此这里按 `cfg.model` 动态构造模型定义并注册为 `gensokyo-llm` provider。
  */
 
-import type { Model } from "@earendil-works/pi-ai";
+import type { Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
+import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 
 export const GENSOKYO_LLM_PROVIDER_ID = "gensokyo-llm";
+export const GOOGLE_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+export const GOOGLE_DEFAULT_MODEL = "gemini-4-neon";
+
+export type LLMApiMode = "chat" | "responses" | "google";
 
 export interface LLMConfig {
   apiKey: string;
   baseUrl: string;
   model: string;
-  apiMode: "chat" | "responses";
+  apiMode: LLMApiMode;
   contextWindow: number;
   /** 单次回复的最大输出 token（受模型服务端上限约束，可用 LLM_MAX_OUTPUT_TOKENS 覆盖） */
   maxOutputTokens: number;
 }
 
+/**
+ * 解析当前协议模式；若未显式指定且 baseUrl 指向原生 Google Gemini 端点（非 `/openai`），自动切为 `google`。
+ */
+export function parseLLMApiMode(raw?: string | null, baseUrl?: string): LLMApiMode {
+  const mode = (raw ?? "").trim().toLowerCase();
+  if (mode === "google" || mode === "responses" || mode === "chat") return mode;
+  const normUrl = (baseUrl ?? "").trim().toLowerCase();
+  if (normUrl.includes("generativelanguage.googleapis.com") && !normUrl.includes("/openai")) {
+    return "google";
+  }
+  return "chat";
+}
+
+/** 判断 Gemini/Gemma 模型是否使用离散 `thinkingLevel`（Gemini 3+ / 4+ / Gemma 4）而非 `thinkingBudget` */
+export function usesGoogleThinkingLevelModel(modelId: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  return (
+    /gemini-3(?:\.\d+)?-(?:pro|flash)/.test(id) ||
+    /gemini-(?:[4-9]|[1-9]\d)/.test(id) ||
+    id === "gemini-flash-latest" ||
+    id === "gemini-flash-lite-latest" ||
+    id === "gemini-pro-latest" ||
+    /gemma-?4/.test(id)
+  );
+}
+
+/** 构造 Gemini `thinkingLevelMap`，防止不支持 `off` 的思考模型（如 `gemini-4-neon`）被传入 `thinkingBudget: 0` */
+export function buildGoogleThinkingLevelMap(modelId: string): ThinkingLevelMap | undefined {
+  if (!usesGoogleThinkingLevelModel(modelId)) return undefined;
+  const id = modelId.trim().toLowerCase();
+  if (/gemma-?4/.test(id)) {
+    return { off: null, minimal: "MINIMAL", low: null, medium: null, high: "HIGH" };
+  }
+  if (/gemini-3(?:\.\d+)?-flash/.test(id) || id === "gemini-flash-latest" || id === "gemini-flash-lite-latest") {
+    return { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null };
+  }
+  return { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null };
+}
+
+/** 判断 Google 模型是否具备思考输出能力 */
+export function isGoogleReasoningModel(modelId: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  if (!id) return true;
+  if (/gemini-(?:1\.5|1\.0)|gemini-2\.0-(?:flash|pro)(?!.*thinking)/.test(id)) return false;
+  return (
+    usesGoogleThinkingLevelModel(id) ||
+    /gemini-2\.5/.test(id) ||
+    /deep-research/.test(id) ||
+    /thinking/.test(id)
+  );
+}
+
 export function getLLMConfigFromEnv(): LLMConfig {
-  const apiKey = process.env.DEEPSEEK_API_KEY?.trim() ?? "";
-  const baseUrl = (process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com").replace(/\/+$/, "");
-  const model = process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat";
-  const apiMode = process.env.LLM_API?.trim() === "responses" ? "responses" : "chat";
+  const deepseekKey = process.env.DEEPSEEK_API_KEY?.trim() ?? "";
+  const geminiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
+  const apiKey = deepseekKey || geminiKey;
+  const usingGeminiEnvOnly = !deepseekKey && Boolean(geminiKey);
+  const rawBaseUrl =
+    process.env.DEEPSEEK_BASE_URL?.trim() ||
+    (usingGeminiEnvOnly ? GOOGLE_DEFAULT_BASE_URL : "https://api.deepseek.com");
+  const baseUrl = rawBaseUrl.replace(/\/+$/, "");
+  let apiMode = parseLLMApiMode(process.env.LLM_API?.trim(), rawBaseUrl);
+  if (usingGeminiEnvOnly && !process.env.LLM_API?.trim()) {
+    apiMode = "google";
+  }
+  const model =
+    process.env.DEEPSEEK_MODEL?.trim() ||
+    (apiMode === "google" ? GOOGLE_DEFAULT_MODEL : "deepseek-chat");
   const parsedWindow = Number(process.env.LLM_CONTEXT_WINDOW);
   const contextWindow = Number.isFinite(parsedWindow) && parsedWindow >= 16_000
     ? Math.floor(parsedWindow)
-    : 128_000;
+    : apiMode === "google" ? 1_048_576 : 128_000;
   const parsedOut = Number(process.env.LLM_MAX_OUTPUT_TOKENS);
-  // deepseek-chat 服务端上限为 8K；reasoner 类模型上限更高。其他端点请用 LLM_MAX_OUTPUT_TOKENS 显式设置。
+  // deepseek-chat 服务端上限为 8K；Gemini/reasoner 类模型思考与输出共享 64K 默认上限。
   const maxOutputTokens = Number.isFinite(parsedOut) && parsedOut >= 1024
     ? Math.floor(parsedOut)
-    : model.includes("reasoner") ? 65_536 : 8_192;
+    : (apiMode === "google" || model.includes("reasoner")) ? 65_536 : 8_192;
   return { apiKey, baseUrl, model, apiMode, contextWindow, maxOutputTokens };
 }
 
 /**
- * 规范化 OpenAI 兼容端点的 baseUrl：
- * - 去除末尾斜杠及误填的 `/chat/completions` / `/responses`
- * - `https://api.deepseek.com` 与 `https://api.deepseek.com/v1` 均可直接由 OpenAI SDK 拼接端点
- * - `https://api.openai.com` 若缺少 `/v1` 则自动补齐 `/v1`
+ * 规范化 LLM 端点的 baseUrl：
+ * - `google` 模式：去除误填的 `/openai`、`/chat/completions`、`/responses` 或 `/models/...`，裸域名自动补齐 `/v1beta`
+ * - OpenAI 兼容模式：去除末尾斜杠及误填的 `/chat/completions` / `/responses`，裸 `api.openai.com` 自动补齐 `/v1`
  */
-export function normalizeLLMBaseUrl(rawBaseUrl: string): string {
+export function normalizeLLMBaseUrl(rawBaseUrl: string, apiMode: LLMApiMode = "chat"): string {
+  if (apiMode === "google") {
+    let url = (rawBaseUrl.trim() || GOOGLE_DEFAULT_BASE_URL).replace(/\/+$/, "");
+    url = url
+      .replace(/\/chat\/completions$/i, "")
+      .replace(/\/responses$/i, "")
+      .replace(/\/openai$/i, "")
+      .replace(/\/models\/.*$/i, "");
+    if (/^https?:\/\/generativelanguage\.googleapis\.com$/i.test(url)) {
+      url = `${url}/v1beta`;
+    }
+    return url;
+  }
   let url = (rawBaseUrl.trim() || "https://api.deepseek.com").replace(/\/+$/, "");
   url = url.replace(/\/chat\/completions$/i, "").replace(/\/responses$/i, "");
   if (/^https?:\/\/api\.openai\.com$/i.test(url)) {
@@ -59,7 +139,7 @@ export function normalizeLLMBaseUrl(rawBaseUrl: string): string {
 }
 
 export function configureModelsProvider(models: MutableModels, cfg: LLMConfig): MutableModels {
-  const normalizedBaseUrl = normalizeLLMBaseUrl(cfg.baseUrl);
+  const normalizedBaseUrl = normalizeLLMBaseUrl(cfg.baseUrl, cfg.apiMode);
   const apiKey = cfg.apiKey.trim();
   const isReasoning = cfg.model.includes("reasoner");
 
@@ -78,6 +158,35 @@ export function configureModelsProvider(models: MutableModels, cfg: LLMConfig): 
       },
     },
   };
+
+  if (cfg.apiMode === "google") {
+    const thinkingLevelMap = buildGoogleThinkingLevelMap(cfg.model);
+    const googleModel: Model<"google-generative-ai"> = {
+      id: cfg.model,
+      name: cfg.model,
+      type: "chat",
+      api: "google-generative-ai",
+      baseUrl: normalizedBaseUrl,
+      provider: GENSOKYO_LLM_PROVIDER_ID,
+      reasoning: isGoogleReasoningModel(cfg.model),
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: cfg.contextWindow,
+      maxTokens: cfg.maxOutputTokens,
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    };
+    models.setProvider(
+      createProvider({
+        id: GENSOKYO_LLM_PROVIDER_ID,
+        name: "Configured LLM (Google Gemini)",
+        baseUrl: normalizedBaseUrl,
+        auth,
+        models: [googleModel],
+        api: googleGenerativeAIApi(),
+      }),
+    );
+    return models;
+  }
 
   if (cfg.apiMode === "responses") {
     const responsesModel: Model<"openai-responses"> = {
@@ -162,24 +271,37 @@ export async function testLLMConnection(
   if (!apiKey) {
     return { ok: false, status: 400, error: "请先粘贴 API Key。" };
   }
-  const base = normalizeLLMBaseUrl(cfg.baseUrl);
-  const model = (cfg.model.trim() || "deepseek-chat");
+  const base = normalizeLLMBaseUrl(cfg.baseUrl, cfg.apiMode);
+  const model = cfg.model.trim() || (cfg.apiMode === "google" ? GOOGLE_DEFAULT_MODEL : "deepseek-chat");
+  const isGoogle = cfg.apiMode === "google";
   const isResponses = cfg.apiMode === "responses";
-  const endpoint = isResponses ? `${base}/responses` : `${base}/chat/completions`;
-  const body = isResponses
-    ? { model, input: "hi", max_output_tokens: 16 }
-    : { model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 };
+  const endpoint = isGoogle
+    ? `${base}/models/${encodeURIComponent(model)}:generateContent`
+    : isResponses
+      ? `${base}/responses`
+      : `${base}/chat/completions`;
+  const headers: Record<string, string> = isGoogle
+    ? { "Content-Type": "application/json", "x-goog-api-key": apiKey }
+    : { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
+  const body = isGoogle
+    ? {
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        generationConfig: {
+          maxOutputTokens: 256,
+          ...(usesGoogleThinkingLevelModel(model) ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+        },
+      }
+    : isResponses
+      ? { model, input: "hi", max_output_tokens: 16 }
+      : { model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 };
 
   const started = Date.now();
   try {
     const res = await fetchImpl(endpoint, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(20_000),
     });
     const latencyMs = Date.now() - started;
     if (res.ok) {
@@ -194,11 +316,18 @@ export async function testLLMConnection(
 
     const rawText = (await res.text().catch(() => "")).slice(0, 400);
     const shortDetail = rawText.replace(/\s+/g, " ").trim().slice(0, 140);
-    if (res.status === 401) {
+    if (res.status === 401 || (res.status === 400 && /API_KEY_INVALID|API key not valid/i.test(rawText))) {
       return {
         ok: false,
         status: 401,
         error: "API Key 无效或已过期，请检查是否复制完整（注意首尾不要有多余空格）。",
+      };
+    }
+    if (res.status === 403) {
+      return {
+        ok: false,
+        status: 403,
+        error: "API Key 权限不足或当前地区/账号层级受限（例如 gemini-4-neon 需要开启 Gemini API 付费层级 Paid tier）。",
       };
     }
     if (res.status === 402 || /insufficient_balance|insufficient_quota|余额不足|payment/i.test(rawText)) {
@@ -231,7 +360,7 @@ export async function testLLMConnection(
     return {
       ok: false,
       status: 502,
-      error: "连不上接口服务器，请检查网络（若使用 OpenAI 等海外平台，请确认网络代理已开启）。",
+      error: "连不上接口服务器，请检查网络（若使用 Gemini / OpenAI 等海外平台，请确认网络代理已开启）。",
     };
   }
 }

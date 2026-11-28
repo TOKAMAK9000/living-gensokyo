@@ -1,6 +1,6 @@
 {
   "name": "gensokyo-growth",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "幻想乡生长 —— 由 Agent 边玩边生成世界的东方Project 同人 2D RPG（非商业）",
   "type": "module",

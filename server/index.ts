@@ -60,7 +60,7 @@ import {
   chunkKey,
   normalizePlayerCharacter,
 } from "../shared/world/types";
-import { getLLMConfigFromEnv, testLLMConnection } from "./llm";
+import { getLLMConfigFromEnv, parseLLMApiMode, testLLMConnection } from "./llm";
 import { getCacheDir, getDataDir, getDistDir, getEnvFilePath, getSeedDir } from "./paths";
 import { FreeDialogueTurn, generateLiveNpcReply } from "./dialogueRespond";
 
@@ -2035,7 +2035,11 @@ const server = http.createServer(async (req, res) => {
     if (typeof body.apiKey === "string") process.env.DEEPSEEK_API_KEY = body.apiKey.trim();
     if (typeof body.baseUrl === "string" && body.baseUrl.trim()) process.env.DEEPSEEK_BASE_URL = body.baseUrl.trim();
     if (typeof body.model === "string" && body.model.trim()) process.env.DEEPSEEK_MODEL = body.model.trim();
-    if (body.apiMode === "chat" || body.apiMode === "responses") process.env.LLM_API = body.apiMode;
+    if (body.apiMode === "chat" || body.apiMode === "responses" || body.apiMode === "google") {
+      process.env.LLM_API = body.apiMode;
+    } else if (typeof body.baseUrl === "string" && body.baseUrl.trim()) {
+      process.env.LLM_API = parseLLMApiMode(undefined, body.baseUrl);
+    }
     refreshPiModels();
     if (worldRuntime.llmError?.fatal) {
       worldRuntime.llmError = null;
@@ -2078,9 +2082,11 @@ const server = http.createServer(async (req, res) => {
     const model = typeof body.model === "string" && body.model.trim()
       ? body.model.trim()
       : current.model;
-    const apiMode = body.apiMode === "chat" || body.apiMode === "responses"
+    const apiMode = body.apiMode === "chat" || body.apiMode === "responses" || body.apiMode === "google"
       ? body.apiMode
-      : current.apiMode;
+      : typeof body.baseUrl === "string" && body.baseUrl.trim()
+        ? parseLLMApiMode(undefined, body.baseUrl)
+        : current.apiMode;
     const testRes = await testLLMConnection({
       ...current,
       apiKey,

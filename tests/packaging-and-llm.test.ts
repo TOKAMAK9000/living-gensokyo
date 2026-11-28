@@ -3,8 +3,14 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getCacheDir, getDataDir, getDistDir, getEnvFilePath, getSeedDir } from "../server/paths";
-import { LLMConfig, testLLMConnection } from "../server/llm";
-import { detectLLMPresetId } from "../src/lib/llmPresets";
+import {
+  GENSOKYO_LLM_PROVIDER_ID,
+  LLMConfig,
+  createConfiguredModels,
+  normalizeLLMBaseUrl,
+  testLLMConnection,
+} from "../server/llm";
+import { LLM_PRESETS, detectLLMPresetId } from "../src/lib/llmPresets";
 import { server } from "../server/index";
 
 const BASE_CFG: LLMConfig = {
@@ -33,12 +39,92 @@ describe("server/paths", () => {
 });
 
 describe("testLLMConnection & presets", () => {
-  it("detects provider presets from baseUrl", () => {
+  it("detects provider presets from baseUrl and normalizes Gemini baseUrl", () => {
     expect(detectLLMPresetId("https://api.deepseek.com")).toBe("deepseek");
+    expect(detectLLMPresetId("https://generativelanguage.googleapis.com/v1beta")).toBe("google");
+    expect(detectLLMPresetId("https://generativelanguage.googleapis.com/v1beta/openai")).toBe("custom");
     expect(detectLLMPresetId("https://api.siliconflow.cn/v1")).toBe("siliconflow");
     expect(detectLLMPresetId("https://openrouter.ai/api/v1")).toBe("openrouter");
     expect(detectLLMPresetId("https://api.openai.com/v1")).toBe("openai");
     expect(detectLLMPresetId("https://my-proxy.example.com/v1")).toBe("custom");
+
+    expect(normalizeLLMBaseUrl("https://generativelanguage.googleapis.com", "google"))
+      .toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(normalizeLLMBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai", "google"))
+      .toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(normalizeLLMBaseUrl("https://generativelanguage.googleapis.com/v1beta", "google"))
+      .toBe("https://generativelanguage.googleapis.com/v1beta");
+  });
+
+  it("registers native google-generative-ai model with gemini-4-neon and gemini-4-hydrogen thinkingLevelMap", () => {
+    const googlePreset = LLM_PRESETS.find((p) => p.id === "google");
+    expect(googlePreset?.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]),
+    );
+
+    for (const modelId of ["gemini-4-neon", "gemini-4-hydrogen"]) {
+      const models = createConfiguredModels({
+        apiKey: "AIza-test-key",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        model: modelId,
+        apiMode: "google",
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+      });
+      const model = models.getModel(GENSOKYO_LLM_PROVIDER_ID, modelId);
+      expect(model).toBeDefined();
+      expect(model?.api).toBe("google-generative-ai");
+      expect(model?.reasoning).toBe(true);
+      expect(model?.thinkingLevelMap).toEqual({
+        off: null,
+        minimal: null,
+        low: "low",
+        medium: "medium",
+        high: "high",
+        xhigh: null,
+        max: null,
+      });
+    }
+  });
+
+  it("tests native Gemini connection with x-goog-api-key and maps 400 API_KEY_INVALID / 403", async () => {
+    let seenUrl = "";
+    let seenHeaders: Record<string, string> = {};
+    let seenBody: Record<string, unknown> = {};
+    const geminiCfg: LLMConfig = {
+      apiKey: "AIza-test-key",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-4-neon",
+      apiMode: "google",
+      contextWindow: 1_048_576,
+      maxOutputTokens: 65_536,
+    };
+    const okRes = await testLLMConnection(geminiCfg, (async (url, init) => {
+      seenUrl = String(url);
+      seenHeaders = (init?.headers ?? {}) as Record<string, string>;
+      seenBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch);
+    expect(okRes.ok).toBe(true);
+    expect(seenUrl).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent");
+    expect(seenHeaders["x-goog-api-key"]).toBe("AIza-test-key");
+    expect(seenHeaders.Authorization).toBeUndefined();
+    expect((seenBody.generationConfig as { thinkingConfig?: { thinkingLevel?: string } })?.thinkingConfig?.thinkingLevel).toBe("LOW");
+
+    const invalidKey = await testLLMConnection(
+      geminiCfg,
+      (async () => new Response(JSON.stringify({ error: { status: "INVALID_ARGUMENT", message: "API key not valid." } }), { status: 400 })) as typeof fetch,
+    );
+    expect(invalidKey.ok).toBe(false);
+    expect(invalidKey.status).toBe(401);
+
+    const forbidden = await testLLMConnection(
+      geminiCfg,
+      (async () => new Response("Permission denied", { status: 403 })) as typeof fetch,
+    );
+    expect(forbidden.ok).toBe(false);
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.error).toContain("付费层级");
   });
 
   it("handles empty key, 200, 401, 402, 404, 429, and network failures", async () => {
@@ -105,6 +191,13 @@ describe("HTTP /api/settings/llm/test & traversal guard", () => {
     expect(testRes.status).toBe(400);
     const json = (await testRes.json()) as { ok: boolean; error: string };
     expect(json.ok).toBe(false);
+
+    const geminiEmptyRes = await fetch(`${baseUrl}/api/settings/llm/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apiMode: "google", model: "gemini-4-neon" }),
+    });
+    expect(geminiEmptyRes.status).toBe(400);
 
     const travRes = await fetch(`${baseUrl}/%2e%2e/%2e%2e/package.json`);
     expect(travRes.status).toBe(404);

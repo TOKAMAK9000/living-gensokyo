@@ -36,6 +36,7 @@ import {
   createConfiguredModels,
   GENSOKYO_LLM_PROVIDER_ID,
   getLLMConfigFromEnv,
+  type LLMApiMode,
 } from "./llm";
 import { AgentRole, canWrite, describeNeighborSeams, resolveSafeWorkspacePath } from "./tools";
 import { WorkingTree, WorldRepo } from "./repo";
@@ -63,7 +64,7 @@ export function detectFatalLlmError(raw: string): LlmErrorNotice | null {
       fatal: true,
     };
   }
-  const is401 = /\b401\b|invalid[_\s-]?api[_\s-]?key|authentication\s+fail|unauthorized|无效的\s*api\s*key/i.test(msg);
+  const is401 = /\b401\b|invalid[_\s-]?api[_\s-]?key|api[_\s-]?key[_\s-]?invalid|api\s+key\s+not\s+valid|authentication\s+fail|unauthorized|无效的\s*api\s*key/i.test(msg);
   if (is401) {
     return {
       code: 401,
@@ -288,6 +289,7 @@ interface RoleSession {
   workspaceDir: string;
   conversationId: ConversationId | null;
   modelId: string;
+  apiMode?: LLMApiMode;
   instructions: string;
   queue: Promise<void>;
   pending: number;
@@ -1434,8 +1436,9 @@ export async function runPiAgentTask(opts: {
         );
         session.conversationId = conversation.id;
         session.modelId = latestCfg.model;
+        session.apiMode = latestCfg.apiMode;
         conversationId = conversation.id;
-      } else if (session.modelId !== latestCfg.model) {
+      } else if (session.modelId !== latestCfg.model || session.apiMode !== latestCfg.apiMode) {
         await conversation.configure(
           {
             model: { provider: GENSOKYO_LLM_PROVIDER_ID, modelId: latestCfg.model },
@@ -1443,6 +1446,7 @@ export async function runPiAgentTask(opts: {
           BACKGROUND_CONTEXT,
         );
         session.modelId = latestCfg.model;
+        session.apiMode = latestCfg.apiMode;
       }
 
       if (opts.isStale?.() || startAbortEpoch !== abortEpoch || session.disposed) {

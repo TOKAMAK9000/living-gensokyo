@@ -73,7 +73,7 @@ jobs:
                - Windows：`living-gensokyo-win-x64.zip` → 双击 `开始游戏.bat`
                - Mac (Apple Silicon M1/M2/M3/M4)：`living-gensokyo-mac-arm64.zip` → 首次**右键 → 打开** `开始游戏.command`
                - Mac (Intel)：`living-gensokyo-mac-x64.zip`
-            2. 自动弹出浏览器窗口后，在标题页填入自己的 **API Key**（推荐 DeepSeek，国内直连无需代理）即可开玩。
+            2. 自动弹出浏览器窗口后，在标题页填入自己的 **API Key**（推荐 DeepSeek / Google Gemini 等）即可开玩。
 
             ---
 

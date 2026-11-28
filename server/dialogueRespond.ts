@@ -6,7 +6,7 @@
  */
 
 import { CompiledWorld } from "./compiler";
-import { getLLMConfigFromEnv, normalizeLLMBaseUrl } from "./llm";
+import { getLLMConfigFromEnv, normalizeLLMBaseUrl, usesGoogleThinkingLevelModel } from "./llm";
 import { WorldRuntimeState } from "./worldRuntime";
 import { PLAYER_CHARACTERS, WorldEffect, WorldEntity, chunkKey } from "../shared/world/types";
 
@@ -75,33 +75,77 @@ ${baseDialogue}
   }));
 
   try {
-    const baseUrl = normalizeLLMBaseUrl(cfg.baseUrl);
-    const endpoint = `${baseUrl}/chat/completions`;
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${cfg.apiKey}`,
-      },
-      signal: opts.signal,
-      body: JSON.stringify({
-        model: cfg.model,
-        temperature: 0.8,
-        max_tokens: 420,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: systemPrompt },
-          ...historyMessages,
-          { role: "user", content: `${hero.name}说：${opts.message}` },
-        ],
-      }),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => "");
-      return { ok: false, error: `模型接口返回 ${resp.status}: ${txt.slice(0, 120)}` };
+    let raw = "";
+    if (cfg.apiMode === "google") {
+      const baseUrl = normalizeLLMBaseUrl(cfg.baseUrl, "google");
+      const endpoint = `${baseUrl}/models/${encodeURIComponent(cfg.model)}:generateContent`;
+      const contents = [
+        ...historyMessages.map((m) => ({
+          role: m.role === "assistant" ? "model" : "user",
+          parts: [{ text: m.content }],
+        })),
+        { role: "user", parts: [{ text: `${hero.name}说：${opts.message}` }] },
+      ];
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": cfg.apiKey,
+        },
+        signal: opts.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          generationConfig: {
+            temperature: 0.8,
+            maxOutputTokens: 1024,
+            responseMimeType: "application/json",
+            ...(usesGoogleThinkingLevelModel(cfg.model) ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+          },
+        }),
+      });
+      if (!resp.ok) {
+        const txt = await resp.text().catch(() => "");
+        return { ok: false, error: `模型接口返回 ${resp.status}: ${txt.slice(0, 120)}` };
+      }
+      const json = (await resp.json()) as {
+        candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+      };
+      const parts = json.candidates?.[0]?.content?.parts ?? [];
+      raw = parts
+        .filter((p) => !p.thought && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("")
+        .trim();
+    } else {
+      const baseUrl = normalizeLLMBaseUrl(cfg.baseUrl, cfg.apiMode);
+      const endpoint = `${baseUrl}/chat/completions`;
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        signal: opts.signal,
+        body: JSON.stringify({
+          model: cfg.model,
+          temperature: 0.8,
+          max_tokens: 420,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: systemPrompt },
+            ...historyMessages,
+            { role: "user", content: `${hero.name}说：${opts.message}` },
+          ],
+        }),
+      });
+      if (!resp.ok) {
+        const txt = await resp.text().catch(() => "");
+        return { ok: false, error: `模型接口返回 ${resp.status}: ${txt.slice(0, 120)}` };
+      }
+      const json = (await resp.json()) as { choices?: { message?: { content?: string } }[] };
+      raw = json.choices?.[0]?.message?.content?.trim() ?? "";
     }
-    const json = (await resp.json()) as { choices?: { message?: { content?: string } }[] };
-    const raw = json.choices?.[0]?.message?.content?.trim() ?? "";
     if (!raw) return { ok: false, error: "模型未返回回应内容" };
 
     let parsed: {

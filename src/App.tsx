@@ -255,13 +255,14 @@ export function App() {
   const [repoFiles, setRepoFiles] = useState<string[]>([]);
   const [viewingFile, setViewingFile] = useState<{ path: string; content: string } | null>(null);
 
-  const [llmCfg, setLlmCfg] = useState<{ hasKey: boolean; baseUrl: string; model: string; apiMode: "chat" | "responses" }>({
+  const [llmCfg, setLlmCfg] = useState<{ hasKey: boolean; baseUrl: string; model: string; apiMode: "chat" | "responses" | "google" }>({
     hasKey: false, baseUrl: "https://api.deepseek.com", model: "deepseek-chat", apiMode: "chat",
   });
   const [selectedPresetId, setSelectedPresetId] = useState<string>("deepseek");
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
   const [showAdvancedLlm, setShowAdvancedLlm] = useState(false);
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [showKeyGuide, setShowKeyGuide] = useState(true);
   const [llmTestState, setLlmTestState] = useState<{ status: "idle" | "testing" | "ok" | "err"; message?: string }>({ status: "idle" });
   const [titleError, setTitleError] = useState<string | null>(null);
@@ -1863,7 +1864,7 @@ export function App() {
     if (s.llm) {
       const nextCfg = s.llm as typeof llmCfg;
       setLlmCfg(nextCfg);
-      const detected = detectLLMPresetId(nextCfg.baseUrl);
+      const detected = detectLLMPresetId(nextCfg.baseUrl, nextCfg.apiMode);
       setSelectedPresetId(detected);
       if (detected === "custom") setShowAdvancedLlm(true);
       if (nextCfg.hasKey) setShowKeyGuide(false);
@@ -1910,6 +1911,7 @@ export function App() {
 
   function handleSelectLLMPreset(presetId: string) {
     setSelectedPresetId(presetId);
+    setCustomModelMode(false);
     setLlmTestState({ status: "idle" });
     setTitleError(null);
     const preset = LLM_PRESETS.find((p) => p.id === presetId);
@@ -1965,7 +1967,7 @@ export function App() {
     }).then((r) => r.json()).catch(() => null);
     if (res?.llm) {
       setLlmCfg(res.llm);
-      setSelectedPresetId(detectLLMPresetId(res.llm.baseUrl));
+      setSelectedPresetId(detectLLMPresetId(res.llm.baseUrl, res.llm.apiMode));
       setApiKeyInput("");
       setTitleError(null);
       setLlmError(null);
@@ -3310,10 +3312,51 @@ export function App() {
                     </button>
                   </div>
 
+                  {activePreset.models.length > 0 && (() => {
+                    const isPresetModel = !customModelMode && activePreset.models.some((m) => m.id === llmCfg.model);
+                    return (
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                        <select
+                          className="pixel-select"
+                          style={{ flex: 1, minWidth: 200, fontSize: 12, padding: "5px 8px" }}
+                          value={isPresetModel ? llmCfg.model : "__custom__"}
+                          onChange={(e) => {
+                            const val = (e.target as HTMLSelectElement).value;
+                            setLlmTestState({ status: "idle" });
+                            if (val === "__custom__") {
+                              setCustomModelMode(true);
+                              setShowAdvancedLlm(true);
+                            } else {
+                              setCustomModelMode(false);
+                              setLlmCfg((prev) => ({ ...prev, model: val }));
+                            }
+                          }}
+                        >
+                          {activePreset.models.map((m) => (
+                            <option key={m.id} value={m.id}>{m.label}</option>
+                          ))}
+                          <option value="__custom__">自定义模型 ID…</option>
+                        </select>
+                        {!isPresetModel && (
+                          <input
+                            className="pixel-input"
+                            style={{ flex: 1, minWidth: 160, fontSize: 12, padding: "5px 8px" }}
+                            placeholder="输入模型 ID，如 gemini-4-hydrogen"
+                            value={llmCfg.model}
+                            onInput={(e) => {
+                              setLlmCfg((prev) => ({ ...prev, model: (e.target as HTMLInputElement).value }));
+                              setLlmTestState({ status: "idle" });
+                            }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {showKeyGuide && (
                     <div className="llm-guide-steps">
                       <div>1. 点上方「去获取 Key ↗」登录/注册（{activePreset.guide}）</div>
-                      <div>2. 在平台页面新建一个密钥并复制（通常以 <code>sk-</code> 开头）</div>
+                      <div>2. 在平台页面新建一个密钥并复制（如 <code>sk-...</code> 或 <code>AIza...</code>）</div>
                       <div>3. 粘贴到下方输入框，点「测试连接」通过即可点「开始游戏」</div>
                       <div className="llm-guide-note">密钥只保存在你自己的电脑本地，不会上传给开发者。</div>
                     </div>
@@ -3325,7 +3368,7 @@ export function App() {
                       type={showApiKey ? "text" : "password"}
                       className="pixel-input"
                       style={{ flex: 2, minWidth: 190, fontSize: 12, padding: "6px 8px" }}
-                      placeholder={llmCfg.hasKey ? "已配置 API Key（留空保持不变）" : "粘贴 API Key（sk-...）"}
+                      placeholder={llmCfg.hasKey ? "已配置 API Key（留空保持不变）" : "粘贴 API Key（sk-... 或 AIza...）"}
                       value={apiKeyInput}
                       onInput={(e) => {
                         setApiKeyInput((e.target as HTMLInputElement).value);
@@ -3388,13 +3431,26 @@ export function App() {
                         <input
                           className="pixel-input"
                           style={{ flex: 1, minWidth: 130, fontSize: 11.5, padding: "5px 7px" }}
-                          placeholder="模型名，如 deepseek-chat"
+                          placeholder="模型名，如 deepseek-chat / gemini-4-neon"
                           value={llmCfg.model}
                           onInput={(e) => {
                             setLlmCfg({ ...llmCfg, model: (e.target as HTMLInputElement).value });
                             setLlmTestState({ status: "idle" });
                           }}
                         />
+                        <select
+                          className="pixel-select"
+                          style={{ fontSize: 11.5, padding: "5px 7px" }}
+                          value={llmCfg.apiMode}
+                          onChange={(e) => {
+                            setLlmCfg({ ...llmCfg, apiMode: (e.target as HTMLSelectElement).value as "chat" | "responses" | "google" });
+                            setLlmTestState({ status: "idle" });
+                          }}
+                        >
+                          <option value="chat">/chat/completions</option>
+                          <option value="responses">/responses</option>
+                          <option value="google">Gemini 原生 API</option>
+                        </select>
                       </div>
                     )}
                   </div>
@@ -3953,6 +4009,33 @@ export function App() {
                 </div>
                 <div>
                   <div>模型与接口模式：</div>
+                  {(() => {
+                    const settingsPreset = LLM_PRESETS.find((p) => p.id === selectedPresetId);
+                    if (!settingsPreset || settingsPreset.models.length === 0) return null;
+                    const matched = !customModelMode && settingsPreset.models.some((m) => m.id === llmCfg.model);
+                    return (
+                      <select
+                        className="pixel-select"
+                        style={{ width: "100%", marginTop: 4 }}
+                        value={matched ? llmCfg.model : "__custom__"}
+                        onChange={(e) => {
+                          const val = (e.target as HTMLSelectElement).value;
+                          setLlmTestState({ status: "idle" });
+                          if (val === "__custom__") {
+                            setCustomModelMode(true);
+                          } else {
+                            setCustomModelMode(false);
+                            setLlmCfg({ ...llmCfg, model: val });
+                          }
+                        }}
+                      >
+                        {settingsPreset.models.map((m) => (
+                          <option key={m.id} value={m.id}>{m.label}</option>
+                        ))}
+                        <option value="__custom__">自定义模型 ID…</option>
+                      </select>
+                    );
+                  })()}
                   <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
                     <input
                       className="pixel-input"
@@ -3966,10 +4049,11 @@ export function App() {
                     <select
                       className="pixel-select"
                       value={llmCfg.apiMode}
-                      onChange={(e) => setLlmCfg({ ...llmCfg, apiMode: (e.target as HTMLSelectElement).value as "chat" | "responses" })}
+                      onChange={(e) => setLlmCfg({ ...llmCfg, apiMode: (e.target as HTMLSelectElement).value as "chat" | "responses" | "google" })}
                     >
                       <option value="chat">/chat/completions</option>
                       <option value="responses">/responses</option>
+                      <option value="google">Gemini 原生 API</option>
                     </select>
                   </div>
                 </div>
@@ -3979,7 +4063,7 @@ export function App() {
                     type={showApiKey ? "text" : "password"}
                     className="pixel-input"
                     style={{ width: "100%", marginTop: 4 }}
-                    placeholder={llmCfg.hasKey ? "输入新值可覆盖" : "必填：sk-..."}
+                    placeholder={llmCfg.hasKey ? "输入新值可覆盖" : "必填：sk-... 或 AIza..."}
                     value={apiKeyInput}
                     onInput={(e) => {
                       setApiKeyInput((e.target as HTMLInputElement).value);
