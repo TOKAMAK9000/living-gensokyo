@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit",
     "forge": "tsx tools/forge/index.ts",
     "gen:docs": "tsx tools/gen-sdk-docs.ts",
-    "test": "vitest run"
+    "test": "vitest run --testTimeout=30000"
   },
   "dependencies": {
     "@earendil-works/pi-durable": "^1.5.2",

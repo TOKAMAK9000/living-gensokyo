@@ -637,8 +637,10 @@ export default defineUI({
     // 搭一个纯本地延迟响应 mock LLM 端点（零外部网络/零 API 费用）
     const replyHolder: { fn: (() => void) | null } = { fn: null };
     let mockRequestSeen: (() => void) | null = null;
-    const mockLlm = http.createServer((_req, res) => {
+    let mockRequestClosed: (() => void) | null = null;
+    const mockLlm = http.createServer((req, res) => {
       mockRequestSeen?.();
+      req.on("close", () => mockRequestClosed?.());
       const sendReply = () => {
         if (res.writableEnded || res.destroyed) return;
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -686,11 +688,12 @@ export default defineUI({
         body: JSON.stringify({ cx: 0, cy: 0, entityId: "ent_marisa_opening", message: "你好" }),
       }).catch(() => null);
       await seenA;
+      const closedA = new Promise<void>((resolve) => { mockRequestClosed = resolve; });
       ac.abort();
-      await new Promise((r) => setTimeout(r, 30));
-      replyHolder.fn?.();
       await reqA;
-      await new Promise((r) => setTimeout(r, 30));
+      await Promise.race([closedA, new Promise((r) => setTimeout(r, 400))]);
+      replyHolder.fn?.();
+      await new Promise((r) => setTimeout(r, 50));
 
       const stateAfterAbort = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
       const dlgEventsA = (stateAfterAbort.eventQueue ?? []).filter((e: { type?: string }) => e.type === "dialogue_free_input");
