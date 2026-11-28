@@ -18,7 +18,8 @@ Press **`T`** anytime in-game to watch the agents code live, inspect the `.ts` f
 
 ## Quick Start
 
-Requires **Node.js 22+** and a **DeepSeek** (or OpenAI-compatible) API key.
+- **Zero-install desktop bundle**: Download the latest zip from [Releases](https://github.com/TOKAMAK9000/living-gensokyo/releases), extract it, double-click `开始游戏.bat` (Windows) or right-click → Open `开始游戏.command` (Mac), then paste your API key in the browser.
+- **From source** (requires **Node.js 22+** and a **DeepSeek** or OpenAI-compatible API key):
 
 ```bash
 npm install

@@ -18,7 +18,8 @@
 
 ## 快速开始
 
-需要 **Node.js 22+** 和 **DeepSeek**（或 OpenAI 兼容）API Key。
+- **开箱即玩版（无需安装任何环境）**：前往 [Releases](https://github.com/TOKAMAK9000/living-gensokyo/releases) 下载对应系统压缩包并**完整解压**，Windows 双击 `开始游戏.bat`、Mac 首次右键打开 `开始游戏.command`，浏览器弹出后粘入自己的 API Key 即可开玩。
+- **源码运行**（需要 **Node.js 22+** 和 **DeepSeek** 或 OpenAI 兼容 API Key）：
 
 ```bash
 npm install

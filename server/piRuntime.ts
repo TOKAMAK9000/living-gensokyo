@@ -39,6 +39,7 @@ import {
 } from "./llm";
 import { AgentRole, canWrite, describeNeighborSeams, resolveSafeWorkspacePath } from "./tools";
 import { WorkingTree, WorldRepo } from "./repo";
+import { getAppRoot, getCacheDir } from "./paths";
 import { CompiledWorld, checkWorkingTree, formatDiagnosticsReport } from "./compiler";
 import { WorldRuntimeState } from "./worldRuntime";
 import { WireDialogueInput, formatWireDialogueReport, wireDialogueForAgent } from "./dialogueTool";
@@ -513,7 +514,7 @@ export function disposeCampaignSessions(campaignId: string): void {
       roleSessions.delete(key);
     }
   }
-  const campaignDir = path.join(process.cwd(), ".cache", "worlds", "campaigns", campaignId);
+  const campaignDir = path.join(getCacheDir(), "worlds", "campaigns", campaignId);
   try {
     fs.rmSync(campaignDir, { recursive: true, force: true });
   } catch {
@@ -959,7 +960,7 @@ function createGensokyoExtension() {
 
       if (call.name === "bash") {
         const cmd = String(args.command ?? "");
-        const safeBash = checkBashCommandSafety(cmd, runCtx.runDir, process.cwd());
+        const safeBash = checkBashCommandSafety(cmd, runCtx.runDir, getAppRoot());
         if (!safeBash.ok) {
           emitTrace(runCtx.sink, runCtx.role, `bash(${cmd.slice(0, 60)})`, safeBash.reason, "warn");
           return { block: safeBash.reason };
@@ -1206,7 +1207,7 @@ async function getHarness(): Promise<Harness> {
     const storage = isTestEnv
       ? new MemoryStorage()
       : await (async () => {
-          const dir = path.join(process.cwd(), ".cache", "pi-durable");
+          const dir = path.join(getCacheDir(), "pi-durable");
           fs.mkdirSync(dir, { recursive: true });
           return openNodeJsonlStorage(dir, BACKGROUND_CONTEXT);
         })();
@@ -1268,7 +1269,7 @@ function getOrCreateRoleSession(
         campaignId,
         role,
         slot,
-        workspaceDir: path.join(process.cwd(), ".cache", "worlds", "campaigns", campaignId, `${role}-${slot}`),
+        workspaceDir: path.join(getCacheDir(), "worlds", "campaigns", campaignId, `${role}-${slot}`),
         conversationId: null,
         modelId,
         instructions,

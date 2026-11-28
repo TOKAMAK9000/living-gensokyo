@@ -1,0 +1,81 @@
+name: Build Portable Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            tag: win-x64
+            optional: false
+          - os: macos-14
+            tag: mac-arm64
+            optional: false
+          - os: macos-15-intel
+            tag: mac-x64
+            optional: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional || false }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and run tests
+        run: npm run typecheck && npm test
+
+      - name: Package portable bundle (${{ matrix.tag }})
+        run: npm run package:portable
+
+      - name: Upload portable archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: living-gensokyo-${{ matrix.tag }}
+          path: release/living-gensokyo-${{ matrix.tag }}.zip
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
+          body: |
+            ### 东方幻想乡生长谭 · 桌面便携版（解压双击即可玩）
+
+            1. 下载对应系统压缩包并**完整解压**：
+               - Windows：`living-gensokyo-win-x64.zip` → 双击 `开始游戏.bat`
+               - Mac (Apple Silicon M1/M2/M3/M4)：`living-gensokyo-mac-arm64.zip` → 首次**右键 → 打开** `开始游戏.command`
+               - Mac (Intel)：`living-gensokyo-mac-x64.zip`
+            2. 自动弹出浏览器窗口后，在标题页填入自己的 **API Key**（推荐 DeepSeek，国内直连无需代理）即可开玩。
+
+            ---
+
+            ### Portable Desktop Builds
+            Extract the zip for your OS, double-click the launcher (`开始游戏.bat` / `开始游戏.command`), paste your own API Key in the browser, and play.

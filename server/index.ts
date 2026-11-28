@@ -10,6 +10,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { WorldRepo, RepoSnapshot } from "./repo";
 import { CompiledWorld, checkWorkingTree } from "./compiler";
 import {
@@ -59,11 +60,12 @@ import {
   chunkKey,
   normalizePlayerCharacter,
 } from "../shared/world/types";
-import { getLLMConfigFromEnv } from "./llm";
+import { getLLMConfigFromEnv, testLLMConnection } from "./llm";
+import { getCacheDir, getDataDir, getDistDir, getEnvFilePath, getSeedDir } from "./paths";
 import { FreeDialogueTurn, generateLiveNpcReply } from "./dialogueRespond";
 
 // 加载本地 .env（若存在）
-const envPath = path.join(process.cwd(), ".env");
+const envPath = getEnvFilePath();
 if (fs.existsSync(envPath)) {
   for (const line of fs.readFileSync(envPath, "utf8").split("\n")) {
     const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
@@ -72,7 +74,7 @@ if (fs.existsSync(envPath)) {
 }
 
 function loadSeedFiles(): Record<string, string> {
-  const seedRoot = path.join(process.cwd(), "seed");
+  const seedRoot = getSeedDir();
   const out: Record<string, string> = {};
   const walk = (dir: string) => {
     if (!fs.existsSync(dir)) return;
@@ -90,7 +92,7 @@ function loadSeedFiles(): Record<string, string> {
 }
 
 function loadGamesIndex(): GameIndexEntry[] {
-  const p = path.join(process.cwd(), "seed", "lore", "games", "index.json");
+  const p = path.join(getSeedDir(), "lore", "games", "index.json");
   if (fs.existsSync(p)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
@@ -250,7 +252,7 @@ function scheduleReactiveDirector(reason: string, delayMs = 2800) {
 const sseClients = new Set<http.ServerResponse>();
 const activeDialogueAborts = new Set<AbortController>();
 let disconnectCleanupSeq = 0;
-const TRACE_LOG_FILE = path.join(process.cwd(), ".cache", "traces.jsonl");
+const TRACE_LOG_FILE = path.join(getCacheDir(), "traces.jsonl");
 
 const disconnectGraceMs = resolveDisconnectAbortMs();
 const disconnectCleanup = createDisconnectCleanupController({
@@ -2049,7 +2051,9 @@ const server = http.createServer(async (req, res) => {
           `DEEPSEEK_MODEL=${cfg.model}`,
           `LLM_API=${cfg.apiMode}`,
         ];
-        fs.writeFileSync(path.join(process.cwd(), ".env"), envLines.join("\n") + "\n", "utf8");
+        const envFile = getEnvFilePath();
+        fs.mkdirSync(path.dirname(envFile), { recursive: true });
+        fs.writeFileSync(envFile, envLines.join("\n") + "\n", "utf8");
       } catch { /* ignore */ }
     }
     pushTrace({
@@ -2062,14 +2066,174 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === "/api/settings/llm/test" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const current = getLLMConfigFromEnv();
+    const apiKey = typeof body.apiKey === "string" && body.apiKey.trim()
+      ? body.apiKey.trim()
+      : current.apiKey;
+    const baseUrl = typeof body.baseUrl === "string" && body.baseUrl.trim()
+      ? body.baseUrl.trim()
+      : current.baseUrl;
+    const model = typeof body.model === "string" && body.model.trim()
+      ? body.model.trim()
+      : current.model;
+    const apiMode = body.apiMode === "chat" || body.apiMode === "responses"
+      ? body.apiMode
+      : current.apiMode;
+    const testRes = await testLLMConnection({
+      ...current,
+      apiKey,
+      baseUrl,
+      model,
+      apiMode,
+    });
+    sendJson(res, testRes.status, testRes);
+    return;
+  }
+
+  if ((req.method === "GET" || req.method === "HEAD") && !url.pathname.startsWith("/api/")) {
+    if (tryServeStaticDist(req, res, url.pathname)) return;
+  }
+
   sendJson(res, 404, { error: "Not found" });
 });
 
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".wasm": "application/wasm",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+function tryServeStaticDist(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean {
+  const distRoot = path.resolve(getDistDir());
+  const indexHtml = path.join(distRoot, "index.html");
+  if (!fs.existsSync(indexHtml)) return false;
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  if (decoded.includes("\0")) return false;
+  const rel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+  const resolved = path.resolve(distRoot, rel);
+  if (resolved !== distRoot && !resolved.startsWith(distRoot + path.sep)) {
+    return false;
+  }
+
+  let filePath = resolved;
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    if (path.extname(rel)) return false;
+    filePath = indexHtml;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
+  const cacheControl = ext === ".html"
+    ? "no-cache"
+    : rel.startsWith("assets/")
+      ? "public, max-age=31536000, immutable"
+      : "public, max-age=3600";
+  const data = fs.readFileSync(filePath);
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": String(data.length),
+    "Cache-Control": cacheControl,
+  });
+  res.end(req.method === "HEAD" ? undefined : data);
+  return true;
+}
+
 export { server };
+
+function openBrowserUrl(targetUrl: string): void {
+  try {
+    if (process.platform === "darwin") {
+      const child = spawn("open", [targetUrl], { detached: true, stdio: "ignore" });
+      child.unref();
+      return;
+    }
+    if (process.platform === "win32") {
+      const child = spawn("cmd", ["/c", "start", "", targetUrl], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.unref();
+      return;
+    }
+    const child = spawn("xdg-open", [targetUrl], { detached: true, stdio: "ignore" });
+    child.unref();
+  } catch { /* ignore */ }
+}
+
+function startServerWithFallback(basePort: number, autoPort: boolean, shouldOpenBrowser: boolean): void {
+  let candidate = basePort;
+  let usedEphemeral = false;
+
+  const tryListen = (p: number) => {
+    server.listen(p, "127.0.0.1");
+  };
+
+  const onError = (err: NodeJS.ErrnoException) => {
+    if (autoPort && err.code === "EADDRINUSE") {
+      if (candidate < basePort + 20) {
+        candidate += 1;
+        tryListen(candidate);
+        return;
+      }
+      if (!usedEphemeral) {
+        usedEphemeral = true;
+        tryListen(0);
+        return;
+      }
+    }
+    console.error("[gensokyo-server] failed to listen:", err.message);
+    process.exitCode = 1;
+  };
+
+  server.on("error", onError);
+  server.once("listening", () => {
+    server.off("error", onError);
+    const addr = server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : candidate;
+    const gameUrl = `http://127.0.0.1:${actualPort}`;
+    if (process.env.GSK_PACKAGED === "1") {
+      console.log("");
+      console.log("==================================================");
+      console.log("  東方幻想郷生長譚 ～ Living Gensokyo 已启动");
+      console.log(`  游戏地址: ${gameUrl}`);
+      console.log(`  存档配置目录: ${getDataDir()}`);
+      console.log("  游玩期间请勿关闭此窗口；按 Ctrl+C 或直接关闭窗口即可退出。");
+      console.log("==================================================");
+      console.log("");
+    } else {
+      console.log(`[gensokyo-server] listening on ${gameUrl}`);
+    }
+    if (shouldOpenBrowser) {
+      openBrowserUrl(gameUrl);
+    }
+  });
+
+  tryListen(candidate);
+}
 
 const port = Number(process.env.PORT || 8787);
 if (!process.env.VITEST) {
-  server.listen(port, "127.0.0.1", () => {
-    console.log(`[gensokyo-server] listening on http://127.0.0.1:${port}`);
-  });
+  const autoPort = process.env.GSK_AUTO_PORT === "1" || process.env.GSK_PACKAGED === "1";
+  const shouldOpen = process.env.GSK_OPEN_BROWSER === "1";
+  startServerWithFallback(port, autoPort, shouldOpen);
 }

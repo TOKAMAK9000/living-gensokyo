@@ -44,6 +44,7 @@ import { SEED_PROLOGUE_QUESTS } from "../shared/world/seedQuests";
 import { computeQuestFlow } from "../shared/world/questFlow";
 import { TILE_BY_ID } from "../shared/catalog/tiles";
 import { PREFAB_BY_ID } from "../shared/catalog/prefabs";
+import { LLM_PRESETS, detectLLMPresetId } from "./lib/llmPresets";
 
 interface GameEntry {
   id: string;
@@ -257,7 +258,12 @@ export function App() {
   const [llmCfg, setLlmCfg] = useState<{ hasKey: boolean; baseUrl: string; model: string; apiMode: "chat" | "responses" }>({
     hasKey: false, baseUrl: "https://api.deepseek.com", model: "deepseek-chat", apiMode: "chat",
   });
+  const [selectedPresetId, setSelectedPresetId] = useState<string>("deepseek");
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [showAdvancedLlm, setShowAdvancedLlm] = useState(false);
+  const [showKeyGuide, setShowKeyGuide] = useState(true);
+  const [llmTestState, setLlmTestState] = useState<{ status: "idle" | "testing" | "ok" | "err"; message?: string }>({ status: "idle" });
   const [titleError, setTitleError] = useState<string | null>(null);
 
   const rendezvousQuests: QuestStepWithProvenance[] = castRelocations
@@ -1854,7 +1860,14 @@ export function App() {
     if (typeof s.stable === "string") setStable(s.stable);
     if (Array.isArray(s.traces)) setTraces(s.traces as TraceItem[]);
     if (Array.isArray(s.files)) setRepoFiles(s.files as string[]);
-    if (s.llm) setLlmCfg(s.llm as typeof llmCfg);
+    if (s.llm) {
+      const nextCfg = s.llm as typeof llmCfg;
+      setLlmCfg(nextCfg);
+      const detected = detectLLMPresetId(nextCfg.baseUrl);
+      setSelectedPresetId(detected);
+      if (detected === "custom") setShowAdvancedLlm(true);
+      if (nextCfg.hasKey) setShowKeyGuide(false);
+    }
     if (s.snapshot) persistRepoSnapshot(s.snapshot);
   }
 
@@ -1895,6 +1908,50 @@ export function App() {
     }
   }
 
+  function handleSelectLLMPreset(presetId: string) {
+    setSelectedPresetId(presetId);
+    setLlmTestState({ status: "idle" });
+    setTitleError(null);
+    const preset = LLM_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (preset.id === "custom") {
+      setShowAdvancedLlm(true);
+      return;
+    }
+    setLlmCfg((prev) => ({
+      ...prev,
+      baseUrl: preset.baseUrl,
+      model: preset.model,
+      apiMode: preset.apiMode,
+    }));
+  }
+
+  async function handleTestLLMConnection() {
+    const candidateKey = apiKeyInput.trim();
+    if (!candidateKey && !llmCfg.hasKey) {
+      setLlmTestState({ status: "err", message: "请先在上方粘贴你的 API Key。" });
+      apiKeyInputRef.current?.focus();
+      return;
+    }
+    setLlmTestState({ status: "testing", message: "正在尝试连接模型接口，请稍候…" });
+    const res = await fetch("/api/settings/llm/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        apiKey: candidateKey || undefined,
+        baseUrl: llmCfg.baseUrl,
+        model: llmCfg.model,
+        apiMode: llmCfg.apiMode,
+      }),
+    }).then((r) => r.json()).catch(() => null);
+    if (res?.ok) {
+      setLlmTestState({ status: "ok", message: res.message ?? "连接成功！可以开始游玩。" });
+      setTitleError(null);
+    } else {
+      setLlmTestState({ status: "err", message: res?.error ?? "连接测试失败，请检查网络与 API Key。" });
+    }
+  }
+
   async function handleSaveLLMSettings(silent = false): Promise<boolean> {
     const res = await fetch("/api/settings/llm", {
       method: "POST",
@@ -1908,11 +1965,13 @@ export function App() {
     }).then((r) => r.json()).catch(() => null);
     if (res?.llm) {
       setLlmCfg(res.llm);
+      setSelectedPresetId(detectLLMPresetId(res.llm.baseUrl));
       setApiKeyInput("");
       setTitleError(null);
       setLlmError(null);
       setLlmErrorDismissed(false);
       if (res.llm.hasKey) {
+        setShowKeyGuide(false);
         engineRef.current?.clearFailedChunks();
         if (!noPrefetchRef.current) engineRef.current?.checkFrontierPrefetch();
       }
@@ -3216,37 +3275,132 @@ export function App() {
               </div>
             )}
 
-            {(!llmCfg.hasKey || showTitleConfig) && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "10px 12px", border: "1px solid var(--gold-dim)", background: "rgba(18,10,28,0.7)" }}>
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                  <input
-                    ref={apiKeyInputRef}
-                    type="password"
-                    className="pixel-input"
-                    style={{ flex: 2, minWidth: 200, fontSize: 12, padding: "6px 8px" }}
-                    placeholder={llmCfg.hasKey ? "已配置 API Key（留空保持不变）" : "填入 API Key（sk-...）"}
-                    value={apiKeyInput}
-                    onInput={(e) => {
-                      setApiKeyInput((e.target as HTMLInputElement).value);
-                      setTitleError(null);
-                    }}
-                  />
-                  <input
-                    className="pixel-input"
-                    style={{ flex: 1, minWidth: 130, fontSize: 12, padding: "6px 8px" }}
-                    value={llmCfg.model}
-                    placeholder="deepseek-chat"
-                    onInput={(e) => setLlmCfg({ ...llmCfg, model: (e.target as HTMLInputElement).value })}
-                  />
-                  <button className="pixel-btn" onClick={() => void handleSaveLLMSettings(false)}>保存</button>
-                </div>
-                {titleError && (
-                  <div style={{ fontSize: 12, color: "#ff758f", fontWeight: 700 }}>
-                    ⚠ {titleError}
+            {(!llmCfg.hasKey || showTitleConfig) && (() => {
+              const activePreset = LLM_PRESETS.find((p) => p.id === selectedPresetId) ?? LLM_PRESETS[0];
+              return (
+                <div className="llm-onboarding-box">
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <select
+                      className="pixel-select"
+                      style={{ flex: 1, minWidth: 210, fontSize: 12, padding: "5px 8px" }}
+                      value={selectedPresetId}
+                      onChange={(e) => handleSelectLLMPreset((e.target as HTMLSelectElement).value)}
+                    >
+                      {LLM_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>{p.label}</option>
+                      ))}
+                    </select>
+                    {activePreset.keyUrl && (
+                      <a
+                        className="pixel-btn llm-link-btn"
+                        href={activePreset.keyUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        去获取 Key ↗
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      className="pixel-btn"
+                      style={{ fontSize: 11.5, padding: "5px 9px" }}
+                      onClick={() => setShowKeyGuide((v) => !v)}
+                    >
+                      {showKeyGuide ? "收起教程" : "新手教程"}
+                    </button>
                   </div>
-                )}
-              </div>
-            )}
+
+                  {showKeyGuide && (
+                    <div className="llm-guide-steps">
+                      <div>1. 点上方「去获取 Key ↗」登录/注册（{activePreset.guide}）</div>
+                      <div>2. 在平台页面新建一个密钥并复制（通常以 <code>sk-</code> 开头）</div>
+                      <div>3. 粘贴到下方输入框，点「测试连接」通过即可点「开始游戏」</div>
+                      <div className="llm-guide-note">密钥只保存在你自己的电脑本地，不会上传给开发者。</div>
+                    </div>
+                  )}
+
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                    <input
+                      ref={apiKeyInputRef}
+                      type={showApiKey ? "text" : "password"}
+                      className="pixel-input"
+                      style={{ flex: 2, minWidth: 190, fontSize: 12, padding: "6px 8px" }}
+                      placeholder={llmCfg.hasKey ? "已配置 API Key（留空保持不变）" : "粘贴 API Key（sk-...）"}
+                      value={apiKeyInput}
+                      onInput={(e) => {
+                        setApiKeyInput((e.target as HTMLInputElement).value);
+                        setTitleError(null);
+                        setLlmTestState({ status: "idle" });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="pixel-btn"
+                      style={{ fontSize: 11.5, padding: "5px 8px" }}
+                      onClick={() => setShowApiKey((v) => !v)}
+                    >
+                      {showApiKey ? "隐藏" : "显示"}
+                    </button>
+                    <button
+                      type="button"
+                      className="pixel-btn"
+                      disabled={llmTestState.status === "testing"}
+                      onClick={() => void handleTestLLMConnection()}
+                    >
+                      {llmTestState.status === "testing" ? "测试中…" : "测试连接"}
+                    </button>
+                    <button type="button" className="pixel-btn" onClick={() => void handleSaveLLMSettings(false)}>保存</button>
+                  </div>
+
+                  {llmTestState.status !== "idle" && llmTestState.message && (
+                    <div className={llmTestState.status === "ok" ? "llm-test-ok" : llmTestState.status === "err" ? "llm-test-err" : "llm-guide-note"}>
+                      {llmTestState.status === "ok" ? "✔ " : llmTestState.status === "err" ? "⚠ " : ""}
+                      {llmTestState.message}
+                    </div>
+                  )}
+                  {titleError && (
+                    <div className="llm-test-err">
+                      ⚠ {titleError}
+                    </div>
+                  )}
+
+                  <div>
+                    <button
+                      type="button"
+                      className="quest-board-icon-btn"
+                      onClick={() => setShowAdvancedLlm((v) => !v)}
+                    >
+                      {showAdvancedLlm ? "▾ 收起高级设置" : "▸ 高级设置（接口地址 / 模型名）"}
+                    </button>
+                    {(showAdvancedLlm || selectedPresetId === "custom") && (
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                        <input
+                          className="pixel-input"
+                          style={{ flex: 2, minWidth: 180, fontSize: 11.5, padding: "5px 7px" }}
+                          placeholder="接口地址，如 https://api.deepseek.com"
+                          value={llmCfg.baseUrl}
+                          onInput={(e) => {
+                            const nextUrl = (e.target as HTMLInputElement).value;
+                            setLlmCfg({ ...llmCfg, baseUrl: nextUrl });
+                            setLlmTestState({ status: "idle" });
+                          }}
+                        />
+                        <input
+                          className="pixel-input"
+                          style={{ flex: 1, minWidth: 130, fontSize: 11.5, padding: "5px 7px" }}
+                          placeholder="模型名，如 deepseek-chat"
+                          value={llmCfg.model}
+                          onInput={(e) => {
+                            setLlmCfg({ ...llmCfg, model: (e.target as HTMLInputElement).value });
+                            setLlmTestState({ status: "idle" });
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 4 }}>
               {savedCheckpoint && (
@@ -3773,12 +3927,28 @@ export function App() {
                   </button>
                 </div>
                 <div>
+                  <div>模型平台预设：</div>
+                  <select
+                    className="pixel-select"
+                    style={{ width: "100%", marginTop: 4 }}
+                    value={selectedPresetId}
+                    onChange={(e) => handleSelectLLMPreset((e.target as HTMLSelectElement).value)}
+                  >
+                    {LLM_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>{p.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
                   <div>API Base URL：</div>
                   <input
                     className="pixel-input"
                     style={{ width: "100%", marginTop: 4 }}
                     value={llmCfg.baseUrl}
-                    onInput={(e) => setLlmCfg({ ...llmCfg, baseUrl: (e.target as HTMLInputElement).value })}
+                    onInput={(e) => {
+                      setLlmCfg({ ...llmCfg, baseUrl: (e.target as HTMLInputElement).value });
+                      setLlmTestState({ status: "idle" });
+                    }}
                   />
                 </div>
                 <div>
@@ -3788,7 +3958,10 @@ export function App() {
                       className="pixel-input"
                       style={{ flex: 1 }}
                       value={llmCfg.model}
-                      onInput={(e) => setLlmCfg({ ...llmCfg, model: (e.target as HTMLInputElement).value })}
+                      onInput={(e) => {
+                        setLlmCfg({ ...llmCfg, model: (e.target as HTMLInputElement).value });
+                        setLlmTestState({ status: "idle" });
+                      }}
                     />
                     <select
                       className="pixel-select"
@@ -3803,15 +3976,34 @@ export function App() {
                 <div>
                   <div>API Key（{llmCfg.hasKey ? "已配置" : "未配置"}）：</div>
                   <input
-                    type="password"
+                    type={showApiKey ? "text" : "password"}
                     className="pixel-input"
                     style={{ width: "100%", marginTop: 4 }}
                     placeholder={llmCfg.hasKey ? "输入新值可覆盖" : "必填：sk-..."}
                     value={apiKeyInput}
-                    onInput={(e) => setApiKeyInput((e.target as HTMLInputElement).value)}
+                    onInput={(e) => {
+                      setApiKeyInput((e.target as HTMLInputElement).value);
+                      setLlmTestState({ status: "idle" });
+                    }}
                   />
                 </div>
-                <button className="pixel-btn primary" onClick={() => void handleSaveLLMSettings(false)}>保存配置</button>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="pixel-btn"
+                    disabled={llmTestState.status === "testing"}
+                    onClick={() => void handleTestLLMConnection()}
+                  >
+                    {llmTestState.status === "testing" ? "测试中…" : "测试连接"}
+                  </button>
+                  <button type="button" className="pixel-btn primary" style={{ flex: 1 }} onClick={() => void handleSaveLLMSettings(false)}>保存配置</button>
+                </div>
+                {llmTestState.status !== "idle" && llmTestState.message && (
+                  <div className={llmTestState.status === "ok" ? "llm-test-ok" : llmTestState.status === "err" ? "llm-test-err" : "llm-guide-note"}>
+                    {llmTestState.status === "ok" ? "✔ " : llmTestState.status === "err" ? "⚠ " : ""}
+                    {llmTestState.message}
+                  </div>
+                )}
 
                 <div style={{ borderTop: "1px dashed rgba(255,255,255,0.15)", paddingTop: 8, marginTop: 4 }}>
                   <div style={{ fontWeight: 700, color: "var(--gold)", marginBottom: 6 }}>

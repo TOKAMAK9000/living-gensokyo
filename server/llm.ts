@@ -141,3 +141,97 @@ export function createConfiguredModels(cfg: LLMConfig): MutableModels {
   const models = createModels();
   return configureModelsProvider(models, cfg);
 }
+
+export interface LLMConnectionTestResult {
+  ok: boolean;
+  status: number;
+  latencyMs?: number;
+  model?: string;
+  message?: string;
+  error?: string;
+}
+
+/**
+ * 使用极小请求探测当前 API Key / 接口地址 / 模型名是否可用，并返回通俗中文诊断信息。
+ */
+export async function testLLMConnection(
+  cfg: LLMConfig,
+  fetchImpl: typeof fetch = fetch,
+): Promise<LLMConnectionTestResult> {
+  const apiKey = cfg.apiKey.trim();
+  if (!apiKey) {
+    return { ok: false, status: 400, error: "请先粘贴 API Key。" };
+  }
+  const base = normalizeLLMBaseUrl(cfg.baseUrl);
+  const model = (cfg.model.trim() || "deepseek-chat");
+  const isResponses = cfg.apiMode === "responses";
+  const endpoint = isResponses ? `${base}/responses` : `${base}/chat/completions`;
+  const body = isResponses
+    ? { model, input: "hi", max_output_tokens: 16 }
+    : { model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 };
+
+  const started = Date.now();
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const latencyMs = Date.now() - started;
+    if (res.ok) {
+      return {
+        ok: true,
+        status: 200,
+        latencyMs,
+        model,
+        message: `连接成功！（${latencyMs}ms）模型 ${model} 响应正常，可以开始游玩。`,
+      };
+    }
+
+    const rawText = (await res.text().catch(() => "")).slice(0, 400);
+    const shortDetail = rawText.replace(/\s+/g, " ").trim().slice(0, 140);
+    if (res.status === 401) {
+      return {
+        ok: false,
+        status: 401,
+        error: "API Key 无效或已过期，请检查是否复制完整（注意首尾不要有多余空格）。",
+      };
+    }
+    if (res.status === 402 || /insufficient_balance|insufficient_quota|余额不足|payment/i.test(rawText)) {
+      return {
+        ok: false,
+        status: 402,
+        error: "账户余额不足，请先到对应平台充值（DeepSeek 充 5~10 元就能玩很久）。",
+      };
+    }
+    if (res.status === 404) {
+      return {
+        ok: false,
+        status: 404,
+        error: "接口地址或模型名称不存在，请核对平台和模型名。",
+      };
+    }
+    if (res.status === 429) {
+      return {
+        ok: false,
+        status: 429,
+        error: "请求过于频繁或额度受限，请稍后再试或检查平台额度。",
+      };
+    }
+    return {
+      ok: false,
+      status: res.status || 502,
+      error: `接口返回错误 (HTTP ${res.status})${shortDetail ? `：${shortDetail}` : ""}`,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      error: "连不上接口服务器，请检查网络（若使用 OpenAI 等海外平台，请确认网络代理已开启）。",
+    };
+  }
+}
